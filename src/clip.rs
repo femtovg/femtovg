@@ -116,6 +116,7 @@ pub(crate) struct ClipPlaneState {
     pub(crate) count: usize,
     pub(crate) dirty: bool,
     pub(crate) armed: Rect,
+    pass_local: bool,
 }
 
 impl<T> Canvas<T>
@@ -164,6 +165,12 @@ where
         self.replay_clip_stack();
         if self.clip_planes.get(&target).is_some_and(|plane| plane.count == 0) {
             self.clip_planes.remove(&target);
+        }
+    }
+
+    pub(crate) fn end_clip_pass(&mut self) {
+        if let Some(plane) = self.clip_planes.get_mut(&self.current_render_target) {
+            plane.dirty |= plane.pass_local;
         }
     }
 
@@ -235,9 +242,9 @@ where
     /// `clearRect` under a clip is a fill of the rect with an opaque paint
     /// under [`CompositeOperation::DestinationOut`].
     pub fn clip_path(&mut self, path: &Path, fill_rule: FillRule) {
-        if self.saturated() {
-            // Nothing draws past the depth limit, so nothing to gate; the
-            // clip would only cost geometry.
+        if self.commands_suppressed() {
+            // No draw will use this clip. A suppressed layer also shares the
+            // parent's target, whose stencil reservation must stay untouched.
             return;
         }
         if self.clip_to_shape(path) || self.clip_to_mask(&[(path, fill_rule)]) {
@@ -262,7 +269,7 @@ where
         if let [(path, fill_rule)] = paths {
             return self.clip_path(path, *fill_rule);
         }
-        if self.saturated() || self.clip_to_mask(paths) {
+        if self.commands_suppressed() || self.clip_to_mask(paths) {
             return;
         }
         let transform = self.state().transform;
@@ -318,6 +325,29 @@ where
         self.fill_masks.set_enabled(enabled);
     }
 
+    fn stencil_plane(&mut self, target_rect: Rect) -> &mut ClipPlaneState {
+        let target = self.current_render_target;
+        self.clip_planes.entry(target).or_insert_with(|| {
+            // Keep the decision while this plane is live. Promoting it on a later
+            // replay could use the room a nested layer needs again after a flush.
+            let pass_local = match target {
+                RenderTarget::Screen => false,
+                RenderTarget::Image(id) => {
+                    let info = self.images.info(id).expect("the clip target exists");
+                    !self
+                        .transients
+                        .reserve_clip(id, self.renderer.persistent_clip_cost(info))
+                }
+            };
+            ClipPlaneState {
+                count: 0,
+                dirty: false,
+                armed: target_rect,
+                pass_local,
+            }
+        })
+    }
+
     /// Intersects the stencil clip plane of the current render target with
     /// `geometry`, the winding fans of a clip, under `fill_rule`.
     fn clip_to_stencil(&mut self, geometry: Rc<ClipGeometry>, bounds: Bounds, fill_rule: FillRule) {
@@ -325,13 +355,17 @@ where
         let target = self.current_render_target;
         let target_rect = self.render_target_rect();
         let path_rect = Self::clip_bounds(bounds, target_rect);
-        let previous_armed = self.clip_planes.get(&target).map_or(target_rect, |plane| plane.armed);
+        let plane = self.stencil_plane(target_rect);
+        let previous_armed = plane.armed;
+        let armed = previous_armed.intersect(path_rect);
+        let first = plane.count == 0;
+        plane.count += 1;
+        plane.armed = armed;
 
-        if !self.clip_active() {
+        if first {
             self.emit_clip_reset(true);
         }
         self.emit_clip_fill(&geometry, fill_rule, previous_armed);
-        let armed = previous_armed.intersect(path_rect);
         self.clip_stack.push(ClipEntry {
             target,
             kind: ClipKind::Stencil {
@@ -342,13 +376,6 @@ where
                 armed,
             },
         });
-        let plane = self.clip_planes.entry(target).or_insert(ClipPlaneState {
-            count: 0,
-            dirty: false,
-            armed: target_rect,
-        });
-        plane.count += 1;
-        plane.armed = armed;
         self.state_mut().clip_depth = self.clip_stack.len();
     }
 
@@ -1001,11 +1028,7 @@ where
                 armed: Rect::default(),
             };
             let armed = self.render_target_rect();
-            let plane = self.clip_planes.entry(target).or_insert(ClipPlaneState {
-                count: 0,
-                dirty: false,
-                armed,
-            });
+            let plane = self.stencil_plane(armed);
             plane.count += 1;
             plane.dirty = true;
             moved = true;
@@ -1177,6 +1200,11 @@ where
 
     pub(crate) fn emit_clip_reset(&mut self, visible: bool) {
         let mut cmd = Command::new(CommandType::ClipReset { visible });
+        cmd.pass_local_clip = visible
+            && self
+                .clip_planes
+                .get(&self.current_render_target)
+                .is_some_and(|plane| plane.pass_local);
         cmd.triangles_verts = Some(self.push_target_quad());
         self.append_cmd(cmd);
     }

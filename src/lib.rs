@@ -691,9 +691,8 @@ where
         ];
 
         cmd.triangles_verts = Some((self.verts.len(), verts.len()));
-        self.append_cmd(cmd);
-
         self.verts.extend_from_slice(&verts);
+        self.append_cmd(cmd);
     }
 
     /// Returns the width of the current render target.
@@ -896,20 +895,22 @@ where
             return;
         }
         let mut cmd = cmd;
-        // Stencil bookkeeping commands and target switches carry no fragments
-        // to gate; clear_rect is a raw write that neither backend clips; a
-        // filter pass or a blur's first draw writes its own target image,
-        // not the clipped one.
-        if !matches!(
-            cmd.cmd_type,
-            CommandType::ClipFill
-                | CommandType::ClipReset { .. }
-                | CommandType::SetRenderTarget(_)
-                | CommandType::ClearRect { .. }
-                | CommandType::RenderFilteredImage { .. }
-                | CommandType::StartBlur { .. }
-        ) {
-            cmd.clip_active = self.clip_active();
+        match cmd.cmd_type {
+            CommandType::SetRenderTarget(_)
+            | CommandType::RenderFilteredImage { .. }
+            | CommandType::StartBlur { .. } => {
+                self.end_clip_pass();
+            }
+            CommandType::ClipFill | CommandType::ClipReset { .. } | CommandType::ClearRect { .. } => {}
+            _ => {
+                if let Some(&plane) = self.clip_planes.get(&self.current_render_target) {
+                    cmd.clip_active = plane.count != 0;
+                    // A side pass (a shadow or background blur) can interrupt even a single draw.
+                    if plane.dirty {
+                        self.reconcile_current_clip_plane();
+                    }
+                }
+            }
         }
         self.commands.push(cmd);
     }
@@ -1828,9 +1829,8 @@ where
         }
 
         cmd.triangles_verts = Some((self.verts.len(), verts.len()));
-        self.append_cmd(cmd);
-
         self.verts.extend_from_slice(&verts);
+        self.append_cmd(cmd);
     }
 
     // Text
@@ -2607,9 +2607,8 @@ where
         }
 
         cmd.triangles_verts = Some((self.verts.len(), verts.len()));
-        self.append_cmd(cmd);
-
         self.verts.extend_from_slice(verts);
+        self.append_cmd(cmd);
     }
 
     fn font_scale(&self) -> f32 {
