@@ -14,6 +14,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Antialiased fills keep their edge at acute convex corners and no longer
+  draw spikes where a flattened curve doubles back. Thin compound fills such
+  as rings use the coverage mask up to the two-pixel threshold.
 - OpenGL: `Canvas::create_image` and `Canvas::update_image` upload a strided
   source (such as `ImgRef::sub_image`) correctly; its rows were read the image's
   width apart instead of the stride apart, which skewed the image.
