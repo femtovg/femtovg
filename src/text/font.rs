@@ -359,12 +359,28 @@ impl fmt::Debug for Font {
 /// The hash covers all normalized variation coordinates, or 0 for defaults.
 type GlyphCacheKey = (u16, u64);
 
+#[cfg(feature = "textlayout")]
+self_cell::self_cell!(
+    struct ParsedFont {
+        owner: Box<dyn AsRef<[u8]>>,
+        #[covariant]
+        dependent: TtfFont,
+    }
+);
+
 pub struct Font {
+    #[cfg(feature = "textlayout")]
+    data: ParsedFont,
+    #[cfg(all(feature = "swash", not(feature = "textlayout")))]
     data: Box<dyn AsRef<[u8]>>,
     face_index: u32,
     // swash's table-directory offset and cache key; `None` if swash can't parse the face.
     #[cfg(feature = "swash")]
     swash_identity: Option<(u32, swash::CacheKey)>,
+    #[cfg(all(feature = "swash", not(feature = "textlayout")))]
+    has_color_strikes: bool,
+    #[cfg(feature = "swash")]
+    has_colr: bool,
     units_per_em: u16,
     metrics: FontMetrics,
     glyphs: RefCell<FnvHashMap<GlyphCacheKey, Glyph>>,
@@ -379,8 +395,12 @@ impl Font {
         face_index: u32,
         _text_context: &super::TextContextImpl,
     ) -> Result<Self, ErrorKind> {
-        let ttf_font = TtfFont::parse(data.as_ref(), face_index).map_err(|_| ErrorKind::FontParseError)?;
+        let data = ParsedFont::try_new(Box::new(data), |bytes| {
+            TtfFont::parse(bytes.as_ref().as_ref(), face_index)
+        })
+        .map_err(|_| ErrorKind::FontParseError)?;
 
+        let ttf_font = data.borrow_dependent();
         let units_per_em = ttf_font.units_per_em();
 
         let ascender = ttf_font.ascender() as f32;
@@ -460,11 +480,15 @@ impl Font {
             weight: ttf_font.weight().to_number(),
         };
 
+        #[cfg(feature = "swash")]
+        let swash_face = swash::FontRef::from_index(ttf_font.raw_face().data, face_index as usize);
+
         Ok(Self {
             #[cfg(feature = "swash")]
-            swash_identity: swash::FontRef::from_index(data.as_ref(), face_index as usize)
-                .map(|font_ref| (font_ref.offset, font_ref.key)),
-            data: Box::new(data),
+            has_colr: swash_face.is_some_and(|face| face.table(swash::tag_from_bytes(b"COLR")).is_some()),
+            #[cfg(feature = "swash")]
+            swash_identity: swash_face.map(|face| (face.offset, face.key)),
+            data,
             face_index,
             units_per_em,
             metrics,
@@ -573,6 +597,8 @@ impl Font {
         };
 
         Ok(Self {
+            has_color_strikes: swash::proxy::BitmapStrikesProxy::from_font(&font_ref).has_color(),
+            has_colr: font_ref.table(swash::tag_from_bytes(b"COLR")).is_some(),
             swash_identity: Some((font_ref.offset, font_ref.key)),
             data: Box::new(data),
             face_index,
@@ -593,18 +619,13 @@ impl Font {
     }
 
     #[allow(dead_code)]
-    pub fn data(&self) -> &[u8] {
-        (*self.data).as_ref()
-    }
-
-    #[allow(dead_code)]
     pub fn face_index(&self) -> u32 {
         self.face_index
     }
 
     #[cfg(feature = "textlayout")]
     pub(crate) fn face_ref(&self) -> FontFaceRef<'_> {
-        FontFaceRef(ttf_parser::Face::parse(self.data.as_ref().as_ref(), self.face_index).unwrap())
+        FontFaceRef(self.data.borrow_dependent().clone())
     }
 
     #[cfg(not(feature = "textlayout"))]
@@ -617,11 +638,11 @@ impl Font {
         // swash caches per-font scaler data and hinting instances by key, and every
         // `FontRef` constructor mints a new key, so reuse the one minted at load.
         let (offset, key) = self.swash_identity?;
-        Some(swash::FontRef {
-            data: self.data.as_ref().as_ref(),
-            offset,
-            key,
-        })
+        #[cfg(feature = "textlayout")]
+        let data = self.data.borrow_dependent().raw_face().data;
+        #[cfg(not(feature = "textlayout"))]
+        let data = (*self.data).as_ref();
+        Some(swash::FontRef { data, offset, key })
     }
 
     #[cfg(all(feature = "swash", not(feature = "textlayout")))]
@@ -732,9 +753,9 @@ impl Font {
 
     #[cfg(feature = "textlayout")]
     pub fn variation_axes(&self) -> Vec<VariationAxisInfo> {
-        let face = self.face_ref();
+        let face = self.data.borrow_dependent();
         let mut axes = Vec::new();
-        if let Some(table) = face.0.tables().fvar {
+        if let Some(table) = face.tables().fvar {
             for axis in table.axes {
                 axes.push(VariationAxisInfo {
                     tag: axis.tag.to_bytes(),
@@ -965,6 +986,9 @@ impl Font {
     /// The palette indices of the glyph's color layers (COLR version 0), if it has any.
     #[cfg(feature = "swash")]
     fn color_layers(&self, glyph_id: u16) -> Option<impl Iterator<Item = u16> + '_> {
+        if !self.has_colr {
+            return None;
+        }
         let colr = self.swash_font_ref()?.table(swash::tag_from_bytes(b"COLR"))?;
         let read_u16 = move |at: usize| colr.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
         let read_u32 = |at: usize| {
@@ -996,6 +1020,10 @@ impl Font {
 
     /// Returns true if the glyph has no path, so that the atlas draws it as an image (e.g., a PNG color emoji).
     pub(crate) fn is_bitmap_glyph(&self, face: &FontFaceRef<'_>, codepoint: u16, normalized_coords: &[i16]) -> bool {
+        #[cfg(all(feature = "swash", not(feature = "textlayout")))]
+        if !self.has_color_strikes {
+            return false;
+        }
         self.glyph(face, codepoint, normalized_coords)
             .is_some_and(|glyph| glyph.path.is_none())
     }
