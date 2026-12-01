@@ -109,6 +109,8 @@ pub(crate) struct TransientPool {
     /// Images already referenced by a recorded command in this frame. A
     /// failed reservation may delete only images absent from this set.
     recorded: HashSet<ImageId>,
+    // A promoted stencil stays on its store, including while it is free.
+    persistent_clips: HashMap<ImageId, usize>,
     /// Backend-estimated allocation charged for `images`.
     bytes: usize,
     budget: usize,
@@ -120,6 +122,7 @@ impl TransientPool {
             images: Vec::new(),
             free: FreeImages::default(),
             recorded: HashSet::new(),
+            persistent_clips: HashMap::new(),
             bytes: 0,
             budget,
         }
@@ -136,6 +139,20 @@ impl TransientPool {
 
     pub(crate) fn set_budget(&mut self, bytes: usize) {
         self.budget = bytes;
+    }
+
+    /// Reserves a persistent clip for a pooled store when it fits. Otherwise
+    /// the canvas replays the clip into a memoryless attachment each pass.
+    pub(crate) fn reserve_clip(&mut self, id: ImageId, cost: usize) -> bool {
+        if cost == 0 || !self.owns(id) || self.persistent_clips.contains_key(&id) {
+            return true;
+        }
+        if cost > self.budget.saturating_sub(self.bytes) {
+            return false;
+        }
+        self.bytes += cost;
+        self.persistent_clips.insert(id, cost);
+        true
     }
 
     /// A pooled image of exactly `width` x `height` with `flags` if one is
@@ -209,7 +226,7 @@ impl TransientPool {
         }
         if let Some(at) = self.images.iter().position(|&image| image == id) {
             self.images.swap_remove(at);
-            self.bytes = self.bytes.saturating_sub(image_cost(images, renderer, id));
+            self.refund(images, renderer, id);
             images.remove(renderer, id);
         }
     }
@@ -229,12 +246,17 @@ impl TransientPool {
             if held.contains(&id) {
                 kept.push(id);
             } else {
-                self.bytes = self.bytes.saturating_sub(image_cost(images, renderer, id));
+                self.refund(images, renderer, id);
                 self.recorded.remove(&id);
                 images.remove(renderer, id);
             }
         }
         self.images = kept;
+    }
+
+    fn refund<T: Renderer>(&mut self, images: &ImageStore<T::Image>, renderer: &T, id: ImageId) {
+        self.bytes = self.bytes.saturating_sub(image_cost(images, renderer, id));
+        self.bytes -= self.persistent_clips.remove(&id).unwrap_or(0);
     }
 }
 

@@ -93,7 +93,7 @@ impl AxisTurns {
 }
 
 /// An outline's mean width under a fill rule (see [`PathCache::mean_width`])
-/// and whether each of its contours is convex.
+/// and whether it draws with the single convex contour's half fringe.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OutlineWidth {
     pub(crate) mean: f32,
@@ -180,6 +180,43 @@ impl Contour {
 
     fn point_count(&self) -> usize {
         self.point_range.end - self.point_range.start
+    }
+
+    /// The inside of a convex fringe is the fan's rim. Emit both from the
+    /// same inset, so they meet even at the tip of a sliver.
+    fn expand_convex_fill(&mut self, points: &[Point], half_fringe: f32) {
+        self.fill.reserve(self.point_count());
+        self.stroke.reserve((self.point_count() + self.bevel + 1) * 2);
+        for (prev, point) in self.point_pairs(points) {
+            if point.flags.contains(PointFlags::BEVEL) {
+                let before = prev.dpos.orthogonal() * half_fringe;
+                let after = point.dpos.orthogonal() * half_fringe;
+                let mut rim = point.pos + point.dmpos * half_fringe;
+                let (mut inner0, mut inner1) = (point.pos + before, point.pos + after);
+                if !point.flags.contains(PointFlags::INNERBEVEL) {
+                    // Intersect the two inset lines. At a near reversal, roundoff in the
+                    // normals used for INNERBEVEL can admit a miter past the shorter edge.
+                    let offset = (point.dpos - prev.dpos) * (half_fringe / prev.dpos.cross(point.dpos));
+                    if offset.x.hypot(offset.y) <= 0.5 * prev.len.min(point.len) {
+                        rim = point.pos + offset;
+                        (inner0, inner1) = (rim, rim);
+                    }
+                }
+                self.fill.push(Vertex::pos(rim, 0.5, 1.0));
+                self.stroke.extend([
+                    Vertex::pos(inner0, 0.5, 1.0),
+                    Vertex::pos(point.pos - before, 1.0, 1.0),
+                    Vertex::pos(inner1, 0.5, 1.0),
+                    Vertex::pos(point.pos - after, 1.0, 1.0),
+                ]);
+            } else {
+                let offset = point.dmpos * half_fringe;
+                let inset = Vertex::pos(point.pos + offset, 0.5, 1.0);
+                self.fill.push(inset);
+                self.stroke.extend([inset, Vertex::pos(point.pos - offset, 1.0, 1.0)]);
+            }
+        }
+        self.stroke.extend_from_within(..2);
     }
 
     /// Reverses a contour whose points know the edge that leaves each one:
@@ -435,18 +472,9 @@ impl PathCache {
     /// out, as [`Self::expand_fill`] leaves it: the mask is of what the fill
     /// would draw.
     pub(crate) fn outlines(&mut self, fill_rule: FillRule) -> impl Iterator<Item = Vec<[f32; 2]>> + '_ {
-        let reverse: Vec<bool> = if fill_rule == FillRule::EvenOdd && self.contours.len() > 1 {
-            let hole = self.hole_contours(fill_rule);
-            // As `expand_fill` winds them: what is filled as `polygon_area`
-            // calls positive (own -1), a hole the other way.
-            self.contour_sides()
-                .iter()
-                .zip(hole)
-                .map(|(&(_, _, own), hole)| own == if hole { -1 } else { 1 })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        if fill_rule == FillRule::EvenOdd {
+            self.ensure_contour_sides();
+        }
         let cache = &*self;
         let drawn = cache
             .contours
@@ -456,7 +484,13 @@ impl PathCache {
         drawn.map(move |(i, contour)| {
             let points = cache.points[contour.point_range.clone()].iter();
             let outline = points.map(|point| [point.pos.x, point.pos.y]);
-            if reverse.get(i) == Some(&true) {
+            // Wind the solid and hole boundaries in opposite directions for the area rasterizer.
+            let reverse = fill_rule == FillRule::EvenOdd
+                && cache.contour_sides.as_ref().is_some_and(|sides| {
+                    let (_, crossings, own) = sides[i];
+                    own == if crossings % 2 == 1 { -1 } else { 1 }
+                });
+            if reverse {
                 outline.rev().collect()
             } else {
                 outline.collect()
@@ -469,24 +503,18 @@ impl PathCache {
     /// radius. Each contour adds the area inside it, or takes it off if it
     /// bounds a hole, however it is wound. A degenerate contour, of which the
     /// fill draws nothing, adds no perimeter either, and a path of them alone
-    /// has no width to measure: it fills nothing, and needs no mask. Each
-    /// contour is convex when it turns the same way at every point and back
-    /// twice along each axis, as [`Self::calculate_joins`] finds once the
-    /// contours are oriented. Worked out once a cache, which a path keeps
-    /// while its transform does.
+    /// has no width to measure. Only a single convex contour draws with the
+    /// narrower half fringe. It turns the same way at every point and back
+    /// twice along each axis, as [`Self::calculate_joins`] finds after orientation.
     pub(crate) fn mean_width(&mut self, fill_rule: FillRule) -> OutlineWidth {
         if let Some((rule, width)) = self.mean_width {
             if rule == fill_rule {
                 return width;
             }
         }
-        // One contour bounds no hole: no need to ask which do.
-        let hole = if self.contours.len() > 1 {
-            self.hole_contours(fill_rule)
-        } else {
-            Vec::new()
-        };
-        let (mut area, mut perimeter, mut convex) = (0.0, 0.0, true);
+        self.ensure_contour_sides();
+        let (mut area, mut perimeter) = (0.0, 0.0);
+        let mut convex = self.contours.len() == 1;
         for (i, contour) in self.contours.iter().enumerate() {
             let points = &self.points[contour.point_range.clone()];
             let (Some(first), Some(last)) = (points.first(), points.last()) else {
@@ -507,15 +535,21 @@ impl PathCache {
                 // Each point knows the length of the edge that leaves it.
                 perimeter += point.len;
                 from = to;
-                let cross = leaving.cross(point.dpos);
-                left += usize::from(cross > 0.0);
-                right += usize::from(cross < 0.0);
-                x.add(point.dpos.x);
-                y.add(point.dpos.y);
-                leaving = point.dpos;
+                if convex {
+                    let cross = leaving.cross(point.dpos);
+                    left += usize::from(cross > 0.0);
+                    right += usize::from(cross < 0.0);
+                    x.add(point.dpos.x);
+                    y.add(point.dpos.y);
+                    leaving = point.dpos;
+                }
             }
             convex &= (left == points.len() || right == points.len()) && x.total() == 2 && y.total() == 2;
-            area += if hole.get(i) == Some(&true) {
+            area += if self
+                .contour_sides
+                .as_ref()
+                .is_some_and(|sides| Self::is_hole(sides[i], fill_rule))
+            {
                 -twice.abs()
             } else {
                 twice.abs()
@@ -832,8 +866,8 @@ impl PathCache {
     /// it gets an empty box and counts nowhere: a sliver within the band
     /// could otherwise wind once around a sample point on its line and turn
     /// the contour that owns the point inside out.
-    fn contour_sides(&mut self) -> &[(i32, u32, i32)] {
-        if self.contour_sides.is_none() {
+    fn ensure_contour_sides(&mut self) {
+        if self.contours.len() > 1 && self.contour_sides.is_none() {
             let n = self.contours.len();
             let boxes: Vec<Bounds> = self
                 .contours
@@ -855,7 +889,7 @@ impl PathCache {
             let sides = (0..n)
                 .map(|i| {
                     let points = &self.points[self.contours[i].point_range.clone()];
-                    if n < 2 || points.len() < 3 {
+                    if points.len() < 3 {
                         return (0, 0, 0);
                     }
                     let (a, b) = (points[0].pos, points[1].pos);
@@ -884,22 +918,13 @@ impl PathCache {
                 .collect();
             self.contour_sides = Some(sides);
         }
-        self.contour_sides.as_deref().unwrap_or(&[])
     }
 
-    /// For each contour, whether the region just inside it is unfilled under
-    /// `fill_rule` - a hole boundary. A path with one contour has none.
-    fn hole_contours(&mut self, fill_rule: FillRule) -> Vec<bool> {
-        if self.contours.len() < 2 {
-            return vec![false; self.contours.len()];
+    fn is_hole((winding, crossings, own): (i32, u32, i32), fill_rule: FillRule) -> bool {
+        match fill_rule {
+            FillRule::NonZero => own != 0 && winding + own == 0,
+            FillRule::EvenOdd => own != 0 && crossings % 2 == 1,
         }
-        self.contour_sides()
-            .iter()
-            .map(|&(winding, crossings, own)| match fill_rule {
-                FillRule::NonZero => own != 0 && winding + own == 0,
-                FillRule::EvenOdd => own != 0 && crossings % 2 == 1,
-            })
-            .collect()
     }
 
     pub(crate) fn expand_fill(
@@ -915,7 +940,7 @@ impl PathCache {
         // fill rule, so the fringe must extrude away from it. Sampled at the
         // midpoint of each contour's first edge, which is adjacent to its
         // interior, against every other contour of the path.
-        let hole = self.hole_contours(fill_rule);
+        self.ensure_contour_sides();
 
         // Every offset below is taken along a point's miter vector, and that
         // vector's direction follows the order the contour's points are in. A
@@ -936,7 +961,11 @@ impl PathCache {
         // lands in the fill on the far side of the edge rather than in the
         // hole - nanovg's NVG_SOLID / NVG_HOLE distinction, derived here from
         // the winding the caller authored instead of declared.
-        for (contour, is_hole) in self.contours.iter_mut().zip(hole) {
+        for (i, contour) in self.contours.iter_mut().enumerate() {
+            let is_hole = self
+                .contour_sides
+                .as_ref()
+                .is_some_and(|sides| Self::is_hole(sides[i], fill_rule));
             let points = &mut self.points[contour.point_range.clone()];
             contour.reversed = !contour.degenerate && (Contour::polygon_area(points) < 0.0) != is_hole;
             if contour.reversed {
@@ -944,7 +973,7 @@ impl PathCache {
             }
         }
 
-        self.calculate_joins(fringe_width, line_join, miter_limit);
+        self.calculate_joins::<true>(fringe_width, line_join, miter_limit);
 
         let convex = self.is_convex();
 
@@ -952,6 +981,10 @@ impl PathCache {
             contour.stroke.clear();
             contour.fill.clear();
             if contour.degenerate {
+                continue;
+            }
+            if convex && has_fringe {
+                contour.expand_convex_fill(&self.points, 0.5 * fringe_width);
                 continue;
             }
 
@@ -1007,13 +1040,7 @@ impl PathCache {
                 let rw = fringe_width - woff;
                 let ru = 1.0;
 
-                let (lw, lu) = if convex {
-                    // Create only half a fringe for convex shapes so that
-                    // the shape can be rendered without stenciling.
-                    (woff, 0.5)
-                } else {
-                    (fringe_width + woff, 0.0)
-                };
+                let (lw, lu) = (fringe_width + woff, 0.0);
 
                 for (p0, p1) in contour.point_pairs(&self.points) {
                     if p1.flags.contains(PointFlags::BEVEL | PointFlags::INNERBEVEL) {
@@ -1059,7 +1086,7 @@ impl PathCache {
         // Disable the gradient used for antialiasing when antialiasing is not enabled.
         let (u0, u1) = if fringe_width == 0.0 { (0.5, 0.5) } else { (0.0, 1.0) };
 
-        self.calculate_joins(stroke_width, line_join, stroke.miter_limit);
+        self.calculate_joins::<false>(stroke_width, line_join, stroke.miter_limit);
 
         for contour in &mut self.contours {
             contour.stroke.clear();
@@ -1188,7 +1215,7 @@ impl PathCache {
         }
     }
 
-    fn calculate_joins(&mut self, stroke_width: f32, line_join: LineJoin, miter_limit: f32) {
+    fn calculate_joins<const FILL: bool>(&mut self, stroke_width: f32, line_join: LineJoin, miter_limit: f32) {
         let inv_stroke_width = if stroke_width > 0.0 { 1.0 / stroke_width } else { 0.0 };
 
         for contour in &mut self.contours {
@@ -1214,9 +1241,15 @@ impl PathCache {
                 // Calculate extrusions
                 p1.dmpos = (dlpos0 + dlpos1) * 0.5;
                 let dmr2 = p1.dmpos.mag2();
+                let past_miter_limit = dmr2 * miter_limit * miter_limit < 1.0;
 
                 if dmr2 > 0.000_001 {
-                    let scale = (1.0 / dmr2).min(600.0);
+                    let mut scale = (1.0 / dmr2).min(600.0);
+                    // A turn inside a flattened curve has no authored corner to bevel.
+                    // Bound its fill fringe when the curve doubles back on itself.
+                    if FILL && past_miter_limit && !p1.flags.contains(PointFlags::CORNER) {
+                        scale = scale.min(miter_limit / dmr2.sqrt());
+                    }
 
                     p1.dmpos *= scale;
                 }
@@ -1250,10 +1283,7 @@ impl PathCache {
                 #[allow(clippy::collapsible_if)]
                 // Check to see if the corner needs to be beveled.
                 if p1.flags.contains(PointFlags::CORNER) {
-                    if (dmr2 * miter_limit * miter_limit) < 1.0
-                        || line_join == LineJoin::Bevel
-                        || line_join == LineJoin::Round
-                    {
+                    if past_miter_limit || line_join == LineJoin::Bevel || line_join == LineJoin::Round {
                         p1.flags |= PointFlags::BEVEL;
                     }
                 }
@@ -1684,6 +1714,99 @@ mod tests {
             "the fill has to reverse this contour for the test to mean anything"
         );
         assert_eq!(snapshot(&cache), before);
+    }
+
+    #[test]
+    fn a_curve_reversal_keeps_the_fill_fringe_near_the_outline() {
+        // The last cubic runs past the start point and turns back to it.
+        let mut path = Path::new();
+        path.move_to(252.0, 465.0);
+        path.bezier_to(218.0, 465.0, 218.0, 535.0, 252.0, 535.0);
+        path.bezier_to(278.0, 535.0, 285.0, 500.0, 272.0, 478.0);
+        path.bezier_to(260.0, 460.0, 242.0, 465.0, 252.0, 465.0);
+        path.close();
+        let transform = Transform2D::new(0.390625, 0.0, 0.0, 0.390625, 30.0, -70.0);
+        let mut cache = PathCache::new(path.verbs(), &transform, 0.125, 0.01);
+        assert!(cache
+            .points
+            .windows(2)
+            .any(|p| { !p[1].flags.contains(PointFlags::CORNER) && p[0].dpos.dot(p[1].dpos) < -0.9 }));
+        cache.expand_fill(1.0, LineJoin::Miter, 2.4, FillRule::NonZero);
+        let contour = &cache.contours[0];
+        for vertex in contour.fill.iter().chain(&contour.stroke) {
+            let pos = Position {
+                x: vertex.x,
+                y: vertex.y,
+            };
+            assert!(
+                cache
+                    .points
+                    .iter()
+                    .any(|p| (pos - p.pos).mag2() <= (1.5_f32 * 2.4).powi(2)),
+                "vertex {pos:?} extends beyond the fringe's miter limit"
+            );
+        }
+    }
+
+    #[test]
+    fn an_acute_convex_fill_insets_both_edges_and_bevels_the_outside() {
+        // Both end angles are below the historical 4.7 degree miter cap.
+        for scale in [1.0, 2.0, 4.0] {
+            let mut path = Path::new();
+            path.move_to(-10.0, 130.0);
+            path.line_to(470.0, 130.0);
+            path.line_to(230.0, 133.0);
+            path.close();
+            let transform = Transform2D::new(scale, 0.0, 0.0, scale, 0.25, 0.25);
+            let mut cache = PathCache::new(path.verbs(), &transform, 0.25, 0.01);
+            cache.expand_fill(1.0, LineJoin::Miter, 2.4, FillRule::NonZero);
+            assert!(cache.is_convex());
+            let contour = &cache.contours[0];
+            // Each fan corner is the intersection of two half-pixel insets.
+            for vertex in &contour.fill {
+                let pos = Position {
+                    x: vertex.x,
+                    y: vertex.y,
+                };
+                assert!(cache.contains_point(pos.x, pos.y, FillRule::NonZero));
+                let inset_edges = contour
+                    .point_pairs(&cache.points)
+                    .filter(|(a, b)| (Position::segment_distance(pos, a.pos, b.pos) - 0.25).abs() < 0.001)
+                    .count();
+                assert_eq!(inset_edges, 2, "fan corner at {pos:?}");
+            }
+            // Each tip's two outer endpoints lie half a pixel from the tip;
+            // extending the outer miter would run past it by 80 pixels.
+            for tip_x in [-10.0, 470.0] {
+                let tip = Position {
+                    x: tip_x * scale + 0.25,
+                    y: 130.0 * scale + 0.25,
+                };
+                let outer = |dy: f32| {
+                    contour.stroke.iter().any(|v| {
+                        v.u == 1.0
+                            && (v.y - tip.y) * dy > 0.0
+                            && ((Position { x: v.x, y: v.y } - tip).mag2() - 0.25).abs() < 0.001
+                    })
+                };
+                assert!(outer(-1.0) && outer(1.0), "missing outer bevel at {tip:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nearly_retraced_convex_tip_keeps_its_inset_on_the_path() {
+        let mut path = Path::new();
+        path.move_to(-323_341_280.0, -5_417_486.5);
+        path.line_to(0.0, 0.0);
+        path.line_to(-158_655_330.0, -2_658_223.0);
+        path.close();
+        let mut cache = PathCache::new(path.verbs(), &Transform2D::identity(), 0.25, 0.01);
+        cache.expand_fill(1.0, LineJoin::Miter, 2.4, FillRule::NonZero);
+        assert!(cache.is_convex());
+        for vertex in &cache.contours[0].fill {
+            assert!(cache.bounds.contains(vertex.x, vertex.y), "inset at {vertex:?}");
+        }
     }
 
     #[test]
