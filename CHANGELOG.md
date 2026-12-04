@@ -3,6 +3,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `OpenGl::new` builds 3 shader programs instead of 27. Each other program is
+  built by the first draw that needs it, in the frame that draws it: start-up is
+  faster on drivers with a slow shader compiler, at the cost of a one-time stall
+  in the first frame that draws each new kind of paint (gradient, image, text,
+  filter). Programs that are never drawn with take no driver memory. A draw whose
+  program fails to build is skipped and the error is logged.
+
 ## [0.29.1] - 2026-12-05
 
 ### Changed
