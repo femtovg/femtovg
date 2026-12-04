@@ -41,10 +41,11 @@ pub struct OpenGl {
     is_opengles_2_0: bool,
     view: [f32; 2],
     screen_view: [f32; 2],
-    // All types of the vertex/fragment shader, indexed by shader_type when has_glyph_texture is true
-    main_programs_with_glyph_texture: [Option<MainProgram>; 19],
+    // The programs of draws with no clip, by shader type, each built when first drawn with (`Some(None)` if that
+    // failed): a canvas draws few of the 19 types, and some drivers take 100 ms or more to build one.
+    main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 19],
     // Same shader programs but with has_glyph_texture being false
-    main_programs_without_glyph_texture: [Option<MainProgram>; 19],
+    main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 19],
     // The programs of draws under a clip shape, by shader type and glyph texture use, each built when first drawn
     // with (None if that failed): no other program evaluates a shape, and few of them are ever drawn under one.
     clip_programs: FnvHashMap<(u8, bool, (bool, bool)), Option<MainProgram>>,
@@ -154,153 +155,14 @@ impl OpenGl {
             _ => 2048,
         };
 
-        let generate_shader_program_variants = |with_glyph_texture| -> Result<_, ErrorKind> {
-            Ok([
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillGradient,
-                    with_glyph_texture,
-                )?),
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillImage,
-                    with_glyph_texture,
-                )?),
-                if with_glyph_texture {
-                    // No stencil fill with glyph texture
-                    None
-                } else {
-                    Some(MainProgram::new(&context, antialias, ShaderType::Stencil, false)?)
-                },
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillImageGradient,
-                    with_glyph_texture,
-                )?),
-                if with_glyph_texture {
-                    // Image filter is unrelated to glyph rendering
-                    None
-                } else {
-                    Some(MainProgram::new(&context, antialias, ShaderType::FilterImage, false)?)
-                },
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillColor,
-                    with_glyph_texture,
-                )?),
-                if with_glyph_texture {
-                    // Texture blitting is unrelated to glyph rendering
-                    None
-                } else {
-                    Some(MainProgram::new(
-                        &context,
-                        antialias,
-                        ShaderType::TextureCopyUnclipped,
-                        false,
-                    )?)
-                },
-                None,
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillGradientConic,
-                    with_glyph_texture,
-                )?),
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillImageGradientConic,
-                    with_glyph_texture,
-                )?),
-                if with_glyph_texture {
-                    // Image filter is unrelated to glyph rendering
-                    None
-                } else {
-                    Some(MainProgram::new(
-                        &context,
-                        antialias,
-                        ShaderType::FilterImageColorMatrix,
-                        false,
-                    )?)
-                },
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillGradientTwoPointRadial,
-                    with_glyph_texture,
-                )?),
-                Some(MainProgram::new(
-                    &context,
-                    antialias,
-                    ShaderType::FillImageGradientTwoPointRadial,
-                    with_glyph_texture,
-                )?),
-                if with_glyph_texture {
-                    None
-                } else {
-                    Some(MainProgram::new(
-                        &context,
-                        antialias,
-                        ShaderType::FilterImageTurbulence,
-                        false,
-                    )?)
-                },
-                if with_glyph_texture {
-                    None
-                } else {
-                    Some(MainProgram::new(
-                        &context,
-                        antialias,
-                        ShaderType::FilterImageTransfer,
-                        false,
-                    )?)
-                },
-                // The blend pass samples its backdrop through the glyph
-                // texture, so it only exists in that variant.
-                if with_glyph_texture {
-                    Some(MainProgram::new(
-                        &context,
-                        antialias,
-                        ShaderType::FilterImageBlend,
-                        true,
-                    )?)
-                } else {
-                    None
-                },
-                if with_glyph_texture {
-                    None
-                } else {
-                    Some(MainProgram::new(
-                        &context,
-                        antialias,
-                        ShaderType::FilterImageMorphology,
-                        false,
-                    )?)
-                },
-                if with_glyph_texture {
-                    None
-                } else {
-                    Some(MainProgram::new(
-                        &context,
-                        antialias,
-                        ShaderType::FilterImageOffset,
-                        false,
-                    )?)
-                },
-                if with_glyph_texture {
-                    None
-                } else {
-                    Some(MainProgram::new(&context, antialias, ShaderType::FillBlur, false)?)
-                },
-            ])
-        };
-
-        let main_programs_with_glyph_texture = generate_shader_program_variants(true)?;
-        let main_programs_without_glyph_texture = generate_shader_program_variants(false)?;
+        // `render` binds program 0 before any draw selects one.
+        let fill_gradient =
+            |with_glyph_texture| MainProgram::new(&context, antialias, ShaderType::FillGradient, with_glyph_texture);
+        let mut main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 19] = Default::default();
+        main_programs_with_glyph_texture[ShaderType::FillGradient.to_u8() as usize] = Some(Some(fill_gradient(true)?));
+        let mut main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 19] = Default::default();
+        main_programs_without_glyph_texture[ShaderType::FillGradient.to_u8() as usize] =
+            Some(Some(fill_gradient(false)?));
         // One of them now: a driver that cannot build the clip shape's code fails here, not at a draw.
         let mut clip_programs = FnvHashMap::default();
         clip_programs.insert(
@@ -1324,7 +1186,8 @@ impl OpenGl {
         };
         programs[self.current_program as usize]
             .as_ref()
-            .expect("internal error: invalid shader program selected for given paint")
+            .and_then(Option::as_ref)
+            .expect("internal error: program selected before it was built")
     }
 
     /// Whether the program for `params` under `clips` - a clip shape, a coverage mask - is there, building it when
@@ -1343,11 +1206,34 @@ impl OpenGl {
             .is_some()
     }
 
+    /// Whether the program for `params` with no clip is there, building it when first asked for. As with
+    /// `has_clip_program`, start-up built one, so what fails later is a lost context.
+    fn has_main_program(&mut self, params: &Params) -> bool {
+        let (context, antialias) = (&self.context, self.antialias);
+        let (shader_type, with_glyph_texture) = (params.shader_type, params.uses_glyph_texture());
+        let programs = if with_glyph_texture {
+            &mut self.main_programs_with_glyph_texture
+        } else {
+            &mut self.main_programs_without_glyph_texture
+        };
+        programs[shader_type.to_u8() as usize]
+            .get_or_insert_with(|| {
+                MainProgram::new(context, antialias, shader_type, with_glyph_texture)
+                    .map_err(|error| log::error!("main program for {shader_type:?}: {error}"))
+                    .ok()
+            })
+            .is_some()
+    }
+
     fn select_main_program(&mut self, params: &Params) {
         let program_index = params.shader_type.to_u8();
         let mut clips = (params.clip.is_some(), params.clip_mask.is_some());
         if clips != (false, false) && !self.has_clip_program(params, clips) {
             clips = (false, false);
+        }
+        // The draw keeps the bound program, and with a lost context draws nothing.
+        if clips == (false, false) && !self.has_main_program(params) {
+            return;
         }
         if program_index != self.current_program
             || params.uses_glyph_texture() != self.current_program_needs_glyph_texture
