@@ -10,7 +10,7 @@ So, how do we get this OpenGL context? We'll use the winit library to create a w
 
 ```toml
 [dependencies]
-femtovg = "0.28"
+femtovg = "0.29"
 winit = "0.30"
 glutin = "0.32"
 glutin-winit = "0.5"

@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-05
+
 ### Breaking changes
 
 - Bumped the WGPU renderer to WGPU 31.x. femtovg no longer enables wgpu's
@@ -17,6 +19,7 @@ All notable changes to this project will be documented in this file.
 - `Canvas::draw_glyph_commands`: the images of `GlyphDrawCommands::color_glyphs`
   must now hold premultiplied alpha, and are drawn with the paint's opacity.
   A custom rasterizer that uploads straight alpha gets dark edges.
+- Faster drawing of solid fills, disjoint axis-aligned strokes and text.
 
 ### Fixed
 
@@ -24,13 +27,9 @@ All notable changes to this project will be documented in this file.
   source (such as `ImgRef::sub_image`) correctly; its rows were read the image's
   width apart instead of the stride apart, which skewed the image.
 - A `Canvas::create_image` that fails after allocating no longer leaks the image.
-- Complex-script text shaping: the shaped glyph output is no longer truncated
-  when a font emits more glyphs than the input has chars (mark-splitting faces
-  such as Noto Sans Arabic) — the dropped tail is an RTL word's first letters,
-  so e.g. "مرحبا" rendered without its م. Mark attachments also land on the
-  correct side of the baseline: HarfBuzz `y_offset` is Y-up (+ toward the
-  ascender) while glyph positions here are Y-down, so the unflipped offset
-  drew ي's two dots above the letter instead of below it.
+- Complex-script text: right-to-left words in fonts that split off marks (such
+  as Noto Sans Arabic) no longer lose their first letters, and marks that
+  belong below the baseline are no longer drawn above it.
 - Color emoji: now drawn with the paint's opacity and global alpha instead of
   fully opaque; COLR glyphs no longer have dark edges, take the paint's color
   for layers that use the text's color (palette index 0xFFFF) instead of grey,
@@ -623,3 +622,4 @@ All notable changes to this project will be documented in this file.
 [0.26.0]: https://github.com/femtovg/femtovg/releases/tag/v0.26.0
 [0.27.0]: https://github.com/femtovg/femtovg/releases/tag/v0.27.0
 [0.28.0]: https://github.com/femtovg/femtovg/releases/tag/v0.28.0
+[0.29.0]: https://github.com/femtovg/femtovg/releases/tag/v0.29.0
