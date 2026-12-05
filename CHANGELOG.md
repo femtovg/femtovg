@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.29.1] - 2026-12-05
+
 ### Changed
 
 - Lowered MSRV to 1.92. 0.29.0 declared 1.96, which only the examples need.
@@ -627,3 +629,4 @@ All notable changes to this project will be documented in this file.
 [0.27.0]: https://github.com/femtovg/femtovg/releases/tag/v0.27.0
 [0.28.0]: https://github.com/femtovg/femtovg/releases/tag/v0.28.0
 [0.29.0]: https://github.com/femtovg/femtovg/releases/tag/v0.29.0
+[0.29.1]: https://github.com/femtovg/femtovg/releases/tag/v0.29.1
