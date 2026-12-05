@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Bumped MSRV to 1.96.
 - `Canvas::create_image` on OpenGL uploads the pixels once instead of twice and no
   longer allocates a zeroed buffer as large as the image, which lowers peak memory.
   A strided source (such as `ImgRef::sub_image`) is still uploaded twice.

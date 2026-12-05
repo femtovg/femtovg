@@ -13,7 +13,7 @@ categories = ["graphics"]
 repository = "https://github.com/femtovg/femtovg"
 edition = "2021"
 exclude = ["assets", "examples", "tests/svg", "tools"]
-rust-version = "1.88"
+rust-version = "1.96"
 
 [workspace]
 members = ["tools/svg-harness"]
