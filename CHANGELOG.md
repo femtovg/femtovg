@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
+  to the first draw, and returns the error of the first that fails to build: call
+  it after `new` to fall back to another renderer, or to build them ahead of time.
+
 ### Changed
 
 - `OpenGl::new` builds 3 shader programs instead of 27. Each other program is
@@ -10,7 +16,7 @@ All notable changes to this project will be documented in this file.
   faster on drivers with a slow shader compiler, at the cost of a one-time stall
   in the first frame that draws each new kind of paint (gradient, image, text,
   filter). Programs that are never drawn with take no driver memory. A draw whose
-  program fails to build is skipped and the error is logged.
+  program fails to build is skipped, and the error is logged.
 
 ## [0.29.1] - 2026-12-05
 
