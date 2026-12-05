@@ -603,6 +603,7 @@ impl WGPURenderer {
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             self.queue.copy_external_image_to_texture(
                 &wgpu::CopyExternalImageSourceInfo {
@@ -677,6 +678,7 @@ impl WGPURenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             label: None,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         };
         // A dynamic offset must be a multiple of this, usually 256.
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
@@ -698,6 +700,7 @@ impl WGPURenderer {
         let empty_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("empty"),
             view_formats: &[],
+            texture_binding_view_dimension: None,
             ..texture_descriptor
         });
 
@@ -1088,7 +1091,7 @@ impl RenderTargetReader {
         }
         // Draws through an sRGB view are encoded on write, so the copy
         // decodes on read: drawing it back then encodes once.
-        let format = if render_pass_builder.screen_surface_format.is_srgb() {
+        let format = if render_pass_builder.screen_surface_format.has_srgb_suffix() {
             surface.format().add_srgb_suffix()
         } else {
             surface.format().remove_srgb_suffix()
@@ -1111,6 +1114,7 @@ impl RenderTargetReader {
                 format,
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         });
         let origin = wgpu::Origin3d { x, y, z: 0 };
@@ -1518,6 +1522,7 @@ impl Renderer for WGPURenderer {
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })),
             info,
             owned: true,
@@ -3270,6 +3275,7 @@ fn create_stencil(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textu
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Stencil8,
         view_formats: &[],
+        texture_binding_view_dimension: None,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
     })
 }

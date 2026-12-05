@@ -3,6 +3,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Bumped the WGPU renderer to WGPU 31.x. femtovg no longer enables wgpu's
+  `std` feature, which it needed only for `wgpu::util::StagingBelt` on the web.
+
 ### Changed
 
 - Bumped MSRV to 1.96.

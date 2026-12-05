@@ -78,6 +78,7 @@ fn headless_device_with_texture_limit(limit: Option<u32>) -> Option<(wgpu::Devic
             limits
         },
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        default_queue: wgpu::QueueDescriptor::default(),
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         trace: wgpu::Trace::default(),
     })) {
@@ -211,6 +212,7 @@ pub fn render_frames_on(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let mut canvas = Canvas::new(renderer).expect("canvas");
     canvas.set_size(width, height, 1.0);

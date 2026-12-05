@@ -9,6 +9,6 @@ publish = false
 [dependencies]
 femtovg = { path = "../..", features = ["wgpu"] }
 usvg = "0.49.0"
-wgpu = "30.0.0"
+wgpu = "31.0.1"
 pollster = "1.0"
 image = { version = "0.25.0", default-features = false, features = ["png"] }
