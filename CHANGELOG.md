@@ -3,6 +3,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Lowered MSRV to 1.92. 0.29.0 declared 1.96, which only the examples need.
+
 ## [0.29.0] - 2026-12-05
 
 ### Breaking changes
