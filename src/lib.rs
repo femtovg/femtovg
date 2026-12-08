@@ -1469,27 +1469,41 @@ where
         shared: &'a mut Option<Path>,
     ) -> (DrawClip, RefMut<'a, PathCache>, f32) {
         let mut path_cache = path.cache(transform, self.tess_tol, self.dist_tol);
+        let unit = self.fringe_width;
+        let fringe_width = if anti_alias { unit } else { 0.0 };
+        let mut expanded = false;
         let (clip, rect) = self.fill_clip(
-            || path_cache.bounds,
-            Some((&path_cache, 0.0)),
+            |coverage| {
+                if !holds_draw(coverage, &path_cache.bounds, Some((&path_cache, 0.0)), unit) {
+                    return false;
+                }
+                // A concave fill's fringe reaches past its outline, across a
+                // section narrower than the fringe: a box holds it only with that.
+                if !expanded {
+                    path_cache.expand_fill(fringe_width, LineJoin::Miter, 2.4, fill_rule);
+                    expanded = true;
+                }
+                path_cache.is_convex() || coverage.holds(&path_cache.fill_reach())
+            },
             anti_alias.then_some((path, transform)),
         );
         // An upright rect under an upright clip shape is filled as the rect
         // the two share, or as the shape it covers: an edge they have in
         // common is antialiased once, by the rect's fringe or by the shape.
-        let (rect, fringed) = match rect {
-            Some(RectFill::Shared(rect)) => (Some(rect), anti_alias),
-            Some(RectFill::Covered(rect)) => (Some(rect), false),
-            None => (None, anti_alias),
+        let (rect, fringe_width) = match rect {
+            Some(RectFill::Shared(rect)) => (rect, fringe_width),
+            Some(RectFill::Covered(rect)) => (rect, 0.0),
+            None => {
+                if !expanded {
+                    path_cache.expand_fill(fringe_width, LineJoin::Miter, 2.4, fill_rule);
+                }
+                return (clip, path_cache, fringe_width);
+            }
         };
-        if let Some(rect) = rect {
-            drop(path_cache);
-            path_cache = shared
-                .insert(rect.path())
-                .cache(&rect.frame, self.tess_tol, self.dist_tol);
-        }
-
-        let fringe_width = if fringed { self.fringe_width } else { 0.0 };
+        drop(path_cache);
+        path_cache = shared
+            .insert(rect.path())
+            .cache(&rect.frame, self.tess_tol, self.dist_tol);
         path_cache.expand_fill(fringe_width, LineJoin::Miter, 2.4, fill_rule);
         (clip, path_cache, fringe_width)
     }

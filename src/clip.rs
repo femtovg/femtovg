@@ -828,16 +828,22 @@ where
         bounds: impl FnOnce() -> Bounds,
         outline: Option<(&PathCache, f32)>,
     ) -> DrawClip {
-        self.fill_clip(bounds, outline, None).0
+        let fringe_width = self.fringe_width;
+        let (mut bounds, mut asked) = (Some(bounds), None);
+        let holds = |coverage: &ClipCoverage| {
+            let bounds = asked.get_or_insert_with(|| (bounds.take().expect("bounds are asked for once"))());
+            holds_draw(coverage, bounds, outline, fringe_width)
+        };
+        self.fill_clip(holds, None).0
     }
 
-    /// What clips a draw over `bounds`, and for an antialiased fill -
-    /// `fill`, its path and transform - what to fill in the path's place
-    /// when it is an upright rect ([`RectFill`]).
+    /// What clips a draw that `holds` says whether a box holds whole, and
+    /// for an antialiased fill - `fill`, its path and transform - what to
+    /// fill in the path's place when it is an upright rect ([`RectFill`]).
+    /// `holds` is asked only under a shape or a scissor.
     ///
     /// A box - the shape, the scissor, or the one the two make - takes
-    /// nothing from a draw it holds whole - by its bounds or, failing that,
-    /// by the points of its outline - or from the rect such a fill shares
+    /// nothing from a draw it holds whole ([`holds_draw`]) or from the rect such a fill shares
     /// with it, so an edge the draw has in common with the box is
     /// antialiased once. Such a draw carries no scissor, and no shape - or,
     /// after a draw that carried one, a coverage of one everywhere, so that
@@ -848,8 +854,7 @@ where
     /// move to the stencil, and a mask takes each pixel whole or not at all.
     pub(crate) fn fill_clip(
         &mut self,
-        bounds: impl FnOnce() -> Bounds,
-        outline: Option<(&PathCache, f32)>,
+        mut holds: impl FnMut(&ClipCoverage) -> bool,
         fill: Option<(&Path, &Transform2D)>,
     ) -> (DrawClip, Option<RectFill>) {
         if self.state().scissor.extent.is_none() && self.clip_stack.is_empty() {
@@ -875,19 +880,6 @@ where
             };
             return (clip, None);
         }
-        let bounds = bounds();
-        let fringe_width = self.fringe_width;
-        let holds = |coverage: &ClipCoverage| {
-            coverage.holds(&bounds)
-                || outline.is_some_and(|(path, spread)| {
-                    coverage.holds_outline(
-                        &bounds,
-                        path.positions_between_chords(),
-                        spread / fringe_width,
-                        path.straddle() / fringe_width,
-                    )
-                })
-        };
         let mut scissor = boxes.scissor;
         // The fill as an upright rect: worked out for a box that cuts it, once.
         let mut upright: Option<Option<RoundedBox>> = None;
@@ -1197,6 +1189,26 @@ where
         cmd.triangles_verts = Some(self.push_clip_quad(resolve));
         self.append_cmd(cmd);
     }
+}
+
+/// Whether `coverage` holds a draw over `bounds` whole: by its bounds or,
+/// failing that, by the points of its `outline` - the draw's path,
+/// flattened, and how far the draw reaches around it.
+pub(crate) fn holds_draw(
+    coverage: &ClipCoverage,
+    bounds: &Bounds,
+    outline: Option<(&PathCache, f32)>,
+    fringe_width: f32,
+) -> bool {
+    coverage.holds(bounds)
+        || outline.is_some_and(|(path, spread)| {
+            coverage.holds_outline(
+                bounds,
+                path.positions_between_chords(),
+                spread / fringe_width,
+                path.straddle() / fringe_width,
+            )
+        })
 }
 
 /// A clip only the stencil can take: the rect with a notch in its top side,

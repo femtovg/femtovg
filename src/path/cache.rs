@@ -266,6 +266,24 @@ impl PathCache {
         )
     }
 
+    /// The bounds a clip must hold for the last fill expansion to need no
+    /// clipping: the path's own, and for a concave fill the inner ends of its
+    /// fringe (each pair's first vertex), which cross a section narrower
+    /// than the fringe onto unstenciled pixels and, at a miter, far past it.
+    pub(crate) fn fill_reach(&self) -> Bounds {
+        if self.is_convex() {
+            return self.bounds;
+        }
+        let Bounds { minx, miny, maxx, maxy } = self.bounds;
+        Bounds::from_points(
+            self.contours
+                .iter()
+                .flat_map(|contour| contour.stroke.iter().step_by(2))
+                .map(|vertex| (vertex.x, vertex.y))
+                .chain([(minx, miny), (maxx, maxy)]),
+        )
+    }
+
     pub fn new(verbs: impl Iterator<Item = Verb>, transform: &Transform2D, tess_tol: f32, dist_tol: f32) -> Self {
         let mut cache = Self::default();
 
