@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use femtovg::{BlendMode, Color, CompositeOperation, ImageFilter, Transform2D, TurbulenceKind};
-use usvg::filter::{ColorInterpolation, CompositeOperator, Filter, Input, Kind, Primitive};
+use usvg::filter::Filter;
+use usvg::filtra_types::{
+    self as ft, ColorInterpolation, ColorMatrix, CompositeOperator, Input, Node, Primitive as Kind, TransferFunction,
+};
 
 use crate::scene::ts_to_t2d;
 
@@ -92,13 +95,13 @@ impl LayerChain {
 /// does: the operator, and whether the chain's layer draws first (the source graphic is then the operator's source)
 /// or the source graphic draws first and the chain's layer composites with it. `feMerge` of the two with the source
 /// last is `over`. `SourceAlpha` serves as the second input of `in` and `out`, which read only its alpha.
-fn composites_with_source(prim: &Primitive, previous: Option<&str>) -> Option<(CompositeOperation, bool)> {
-    let is_previous = |input: &Input| matches!(input, Input::Reference(r) if Some(r.as_str()) == previous);
-    match prim.kind() {
-        Kind::Merge(m) => matches!(m.inputs(), [below, Input::SourceGraphic] if is_previous(below))
+fn composites_with_source(prim: &Node<usvg::Group>, previous: Option<usize>) -> Option<(CompositeOperation, bool)> {
+    let is_previous = |input: &Input| matches!(input, Input::Result(r) if Some(*r) == previous);
+    match &prim.primitive {
+        Kind::Merge(_) => matches!(prim.inputs.as_slice(), [below, Input::SourceGraphic] if is_previous(below))
             .then_some((CompositeOperation::SourceOver, true)),
         Kind::Composite(c) => {
-            let op = match c.operator() {
+            let op = match c.operator {
                 CompositeOperator::Over => CompositeOperation::SourceOver,
                 CompositeOperator::In => CompositeOperation::SourceIn,
                 CompositeOperator::Out => CompositeOperation::SourceOut,
@@ -111,9 +114,12 @@ fn composites_with_source(prim: &Primitive, previous: Option<&str>) -> Option<(C
             let is_source = |input: &Input| {
                 matches!(input, Input::SourceGraphic) || (alpha_only && matches!(input, Input::SourceAlpha))
             };
-            if matches!(c.input1(), Input::SourceGraphic) && is_previous(c.input2()) {
+            let [input1, input2] = prim.inputs.as_slice() else {
+                return None;
+            };
+            if matches!(input1, Input::SourceGraphic) && is_previous(input2) {
                 Some((op, true))
-            } else if is_previous(c.input1()) && is_source(c.input2()) {
+            } else if is_previous(input1) && is_source(input2) {
                 Some((op, false))
             } else {
                 None
@@ -136,11 +142,12 @@ pub fn layer_chain(group: &usvg::Group, filters: &Filters, scale: f32, root: Tra
         chain.complete = filters.is_empty();
         return chain;
     };
-    let mut previous: Option<&str> = None;
+    let mut previous: Option<usize> = None;
     // Fully transparent results (`feFlood` at opacity 0): blending the chain with one is the identity, the export
     // idiom `feFlood -> feBlend in=SourceGraphic in2=flood -> feGaussianBlur`.
-    let mut transparent: Vec<&str> = Vec::new();
-    let primitives = f.primitives();
+    let mut transparent: Vec<usize> = Vec::new();
+    let primitives = f.nodes();
+    let subregions = f.subregions();
     for (index, prim) in primitives.iter().enumerate() {
         if index + 1 == primitives.len() && previous.is_some() {
             if let Some(with_source) = composites_with_source(prim, previous) {
@@ -151,53 +158,59 @@ pub fn layer_chain(group: &usvg::Group, filters: &Filters, scale: f32, root: Tra
         // The chain may start from the source's alpha (the shadow chains of Sketch and Figma).
         let from_previous = |input: &Input| match (input, previous) {
             (Input::SourceGraphic | Input::SourceAlpha, None) => true,
-            (Input::Reference(r), Some(p)) => r == p,
+            (Input::Result(r), Some(p)) => *r == p,
             _ => false,
         };
-        let is_transparent = |input: &Input| matches!(input, Input::Reference(r) if transparent.contains(&r.as_str()));
-        let pass = match prim.kind() {
-            Kind::Flood(fl) if fl.opacity().get() <= 0.0 => {
-                transparent.push(prim.result());
+        let is_transparent = |input: &Input| matches!(input, Input::Result(r) if transparent.contains(r));
+        let input = |i: usize| prim.inputs.get(i).copied().unwrap_or(Input::SourceGraphic);
+        let pass = match &prim.primitive {
+            Kind::Flood(fl) if fl.color.a * fl.opacity <= 0.0 => {
+                transparent.push(index);
                 continue;
             }
-            Kind::Blend(b)
-                if (from_previous(b.input1()) && is_transparent(b.input2()))
-                    || (from_previous(b.input2()) && is_transparent(b.input1())) =>
+            Kind::Blend(_)
+                if (from_previous(&input(0)) && is_transparent(&input(1)))
+                    || (from_previous(&input(1)) && is_transparent(&input(0))) =>
             {
-                previous = Some(prim.result());
+                previous = Some(index);
                 continue;
             }
-            Kind::GaussianBlur(b) if from_previous(b.input()) => {
+            Kind::GaussianBlur(b) if from_previous(&input(0)) => {
                 let Some(blur) = gaussian_blur(b, space) else {
-                    previous = Some(prim.result());
+                    previous = Some(index);
                     continue;
                 };
                 Some(blur)
             }
-            Kind::ColorMatrix(cm) if from_previous(cm.input()) => color_matrix(cm.kind()),
-            Kind::ComponentTransfer(ct) if from_previous(ct.input()) => alpha_transfer_matrix(ct),
-            Kind::Morphology(m) if from_previous(m.input()) => Some(morphology(m, space)),
-            Kind::Offset(o) if from_previous(o.input()) => {
-                let (dx, dy) = space.vector(o.dx(), o.dy());
+            Kind::ColorMatrix(cm) if from_previous(&input(0)) => color_matrix(cm),
+            Kind::ComponentTransfer(ct) if from_previous(&input(0)) => alpha_transfer_matrix(ct),
+            // A radius that is not positive on both axes disables the primitive (Filter Effects 1, 9.17).
+            Kind::Morphology(m) if from_previous(&input(0)) && !(m.radius_x > 0.0 && m.radius_y > 0.0) => {
+                previous = Some(index);
+                continue;
+            }
+            Kind::Morphology(m) if from_previous(&input(0)) => Some(morphology(m, space)),
+            Kind::Offset(o) if from_previous(&input(0)) => {
+                let (dx, dy) = space.vector(o.dx, o.dy);
                 Some(ImageFilter::Offset { dx, dy })
             }
             _ => None,
         };
         let Some(pass) = pass else {
-            chain.complete = matches!(prim.kind(), Kind::Blend(_));
+            chain.complete = matches!(prim.primitive, Kind::Blend(_));
             break;
         };
         if previous.is_none() && matches!(primary_input(prim), Some(Input::SourceAlpha)) {
             chain.passes.push(source_alpha());
         }
-        let linear = prim.color_interpolation() == ColorInterpolation::LinearRGB;
+        let linear = prim.color_interpolation == ColorInterpolation::LinearRgb;
         if linear != chain.linear {
             chain.passes.push(color_space_pass(linear));
             chain.linear = linear;
         }
         chain.passes.push(pass);
-        chain.passes.extend(primitive_crop(group, f, prim, root));
-        previous = Some(prim.result());
+        chain.passes.extend(primitive_crop(group, f, subregions[index], root));
+        previous = Some(index);
     }
     // A chain this backend cannot finish does not run at all: its first passes alone (an offset without the
     // composite that reads it, a blur without the merge) land further from a browser than the source drawn raw.
@@ -210,13 +223,13 @@ pub fn layer_chain(group: &usvg::Group, filters: &Filters, scale: f32, root: Tra
 }
 
 /// The input a one-input primitive reads.
-fn primary_input(prim: &Primitive) -> Option<&Input> {
-    match prim.kind() {
-        Kind::GaussianBlur(k) => Some(k.input()),
-        Kind::ColorMatrix(k) => Some(k.input()),
-        Kind::ComponentTransfer(k) => Some(k.input()),
-        Kind::Morphology(k) => Some(k.input()),
-        Kind::Offset(k) => Some(k.input()),
+fn primary_input(prim: &Node<usvg::Group>) -> Option<&Input> {
+    match prim.primitive {
+        Kind::GaussianBlur(_)
+        | Kind::ColorMatrix(_)
+        | Kind::ComponentTransfer(_)
+        | Kind::Morphology(_)
+        | Kind::Offset(_) => prim.inputs.first(),
         _ => None,
     }
 }
@@ -229,14 +242,14 @@ fn source_alpha() -> ImageFilter {
 }
 
 /// An `feMorphology` in device pixels.
-fn morphology(m: &usvg::filter::Morphology, space: FilterSpace) -> ImageFilter {
-    let (radius_x, radius_y) = space.radii(m.radius_x().get(), m.radius_y().get());
+fn morphology(m: &ft::Morphology, space: FilterSpace) -> ImageFilter {
+    let (radius_x, radius_y) = space.radii(m.radius_x, m.radius_y);
     ImageFilter::Morphology {
         radius_x,
         radius_y,
-        operator: match m.operator() {
-            usvg::filter::MorphologyOperator::Erode => femtovg::MorphologyOperator::Erode,
-            usvg::filter::MorphologyOperator::Dilate => femtovg::MorphologyOperator::Dilate,
+        operator: match m.operator {
+            ft::MorphologyOperator::Erode => femtovg::MorphologyOperator::Erode,
+            ft::MorphologyOperator::Dilate => femtovg::MorphologyOperator::Dilate,
         },
     }
 }
@@ -250,28 +263,24 @@ pub fn color_space_pass(to_linear: bool) -> ImageFilter {
     }
 }
 
-fn color_matrix(kind: &usvg::filter::ColorMatrixKind) -> Option<ImageFilter> {
-    use usvg::filter::ColorMatrixKind;
+fn color_matrix(kind: &ColorMatrix) -> Option<ImageFilter> {
     match kind {
-        ColorMatrixKind::Matrix(v) => Some(ImageFilter::ColorMatrix {
-            matrix: v[..20].try_into().ok()?,
-        }),
-        ColorMatrixKind::Saturate(s) => Some(ImageFilter::saturate(s.get())),
-        ColorMatrixKind::HueRotate(_) | ColorMatrixKind::LuminanceToAlpha => None,
+        ColorMatrix::Matrix(v) => Some(ImageFilter::ColorMatrix { matrix: *v }),
+        ColorMatrix::Saturate(s) => Some(ImageFilter::saturate(*s)),
+        ColorMatrix::HueRotate(_) | ColorMatrix::LuminanceToAlpha => None,
     }
 }
 
 /// A component transfer that leaves colour alone and maps alpha affinely (`feFuncA type="linear"` or a two-entry
 /// `table`) as the colour matrix row `a' = slope * a + intercept`. Anything else is not translated.
-fn alpha_transfer_matrix(ct: &usvg::filter::ComponentTransfer) -> Option<ImageFilter> {
-    use usvg::filter::TransferFunction;
-    if !matches!(ct.func_r(), TransferFunction::Identity)
-        || !matches!(ct.func_g(), TransferFunction::Identity)
-        || !matches!(ct.func_b(), TransferFunction::Identity)
+fn alpha_transfer_matrix(ct: &ft::ComponentTransfer) -> Option<ImageFilter> {
+    if !matches!(ct.red, TransferFunction::Identity)
+        || !matches!(ct.green, TransferFunction::Identity)
+        || !matches!(ct.blue, TransferFunction::Identity)
     {
         return None;
     }
-    let (slope, intercept) = match ct.func_a() {
+    let (slope, intercept) = match &ct.alpha {
         TransferFunction::Identity => (1.0, 0.0),
         TransferFunction::Linear { slope, intercept } => (*slope, *intercept),
         TransferFunction::Table(values) if values.len() == 2 => (values[1] - values[0], values[0]),
@@ -304,9 +313,9 @@ fn device_bounds(t: &Transform2D, r: usvg::Rect) -> (f32, f32, f32, f32) {
 
 /// The crop a primitive's result takes: its subregion within the filter region, in root device pixels. Every
 /// primitive's result is clipped to it, not only the chain's last.
-fn primitive_crop(group: &usvg::Group, f: &Filter, prim: &Primitive, root: Transform2D) -> Option<ImageFilter> {
+fn primitive_crop(group: &usvg::Group, f: &Filter, subregion: ft::Rect, root: Transform2D) -> Option<ImageFilter> {
     let ts = group.abs_transform();
-    let (region, subregion) = (f.rect().transform(ts)?, prim.rect().transform(ts)?);
+    let (region, subregion) = (f.rect().transform(ts)?, user_rect(subregion)?.transform(ts)?);
     let Some(r) = region.to_rect().intersect(&subregion.to_rect()) else {
         // Nothing of the result is inside both.
         return Some(ImageFilter::Crop {
@@ -332,7 +341,7 @@ pub fn filter_region(group: &usvg::Group, filters: &Filters) -> Option<(usvg::No
     let [f] = filters else { return None };
     let ts = group.abs_transform();
     let region = f.rect().transform(ts)?;
-    let last = f.primitives().last()?.rect().transform(ts)?;
+    let last = user_rect(*f.subregions().last()?)?.transform(ts)?;
     let result = region.to_rect().intersect(&last.to_rect())?.to_non_zero_rect()?;
     Some((region, result))
 }
@@ -353,8 +362,8 @@ pub fn blur_filters(group: &usvg::Group, filters: &Filters, scale: f32) -> Vec<I
     let space = FilterSpace::of(group, scale);
     filters
         .iter()
-        .flat_map(|f| f.primitives())
-        .filter_map(|prim| match prim.kind() {
+        .flat_map(|f| f.nodes())
+        .filter_map(|prim| match &prim.primitive {
             Kind::GaussianBlur(b) => gaussian_blur(b, space),
             _ => None,
         })
@@ -362,8 +371,8 @@ pub fn blur_filters(group: &usvg::Group, filters: &Filters, scale: f32) -> Vec<I
 }
 
 /// An `feGaussianBlur` in device pixels; `None` when neither axis blurs.
-fn gaussian_blur(b: &usvg::filter::GaussianBlur, space: FilterSpace) -> Option<ImageFilter> {
-    let (sigma_x, sigma_y) = space.deviations(b.std_dev_x().get(), b.std_dev_y().get());
+fn gaussian_blur(b: &ft::GaussianBlur, space: FilterSpace) -> Option<ImageFilter> {
+    let (sigma_x, sigma_y) = space.deviations(b.std_dev_x.max(0.0), b.std_dev_y.max(0.0));
     if sigma_x <= 0.0 && sigma_y <= 0.0 {
         return None;
     }
@@ -381,14 +390,13 @@ pub fn isotropic_blur(sigma: f32) -> ImageFilter {
 /// sharp over its own blur.
 pub fn glow(filters: &Filters) -> bool {
     let [f] = filters else { return false };
-    let [blur, composite] = f.primitives() else {
+    let [blur, composite] = f.nodes() else {
         return false;
     };
-    matches!(blur.kind(), Kind::GaussianBlur(b) if matches!(b.input(), Input::SourceGraphic))
-        && matches!(composite.kind(), Kind::Composite(c)
-            if c.operator() == CompositeOperator::Over
-                && matches!(c.input1(), Input::SourceGraphic)
-                && matches!(c.input2(), Input::Reference(name) if name == blur.result()))
+    matches!(blur.primitive, Kind::GaussianBlur(_))
+        && matches!(blur.inputs.as_slice(), [Input::SourceGraphic])
+        && matches!(composite.primitive, Kind::Composite(c) if c.operator == CompositeOperator::Over)
+        && matches!(composite.inputs.as_slice(), [Input::SourceGraphic, Input::Result(0)])
 }
 
 /// Whether any group in the subtree composites with a blend mode.
@@ -405,22 +413,9 @@ pub fn has_blend_group(group: &usvg::Group) -> bool {
 /// must drop the subtree; a chain that reads the source only decorates it, so the subtree is still drawn.
 pub fn replaces_source(f: &Filter) -> bool {
     let consumes = |i: &Input| matches!(i, Input::SourceGraphic | Input::SourceAlpha);
-    !f.primitives().iter().any(|p| match p.kind() {
-        Kind::Blend(k) => consumes(k.input1()) || consumes(k.input2()),
-        Kind::Composite(k) => consumes(k.input1()) || consumes(k.input2()),
-        Kind::DisplacementMap(k) => consumes(k.input1()) || consumes(k.input2()),
-        Kind::ColorMatrix(k) => consumes(k.input()),
-        Kind::ComponentTransfer(k) => consumes(k.input()),
-        Kind::DropShadow(k) => consumes(k.input()),
-        Kind::GaussianBlur(k) => consumes(k.input()),
-        Kind::Morphology(k) => consumes(k.input()),
-        Kind::Offset(k) => consumes(k.input()),
-        Kind::Tile(k) => consumes(k.input()),
-        Kind::ConvolveMatrix(k) => consumes(k.input()),
-        Kind::DiffuseLighting(k) => consumes(k.input()),
-        Kind::SpecularLighting(k) => consumes(k.input()),
-        Kind::Merge(k) => k.inputs().iter().any(consumes),
+    !f.nodes().iter().any(|p| match p.primitive {
         Kind::Flood(_) | Kind::Image(_) | Kind::Turbulence(_) => false,
+        _ => p.inputs.iter().any(consumes),
     })
 }
 
@@ -453,24 +448,24 @@ pub fn srgb_to_linear(x: f32) -> f32 {
 
 pub fn drop_shadow(filters: &Filters) -> Option<ShadowChain> {
     let [f] = filters else { return None };
-    let shorthand = f.primitives().iter().find_map(|p| match p.kind() {
-        Kind::DropShadow(ds) if matches!(ds.input(), Input::SourceGraphic) => {
-            Some((ds, p.color_interpolation() == ColorInterpolation::LinearRGB))
+    let shorthand = f.nodes().iter().find_map(|p| match &p.primitive {
+        Kind::DropShadow(ds) if matches!(p.inputs.as_slice(), [Input::SourceGraphic]) => {
+            Some((ds, p.color_interpolation == ColorInterpolation::LinearRgb))
         }
         _ => None,
     });
     if let Some((ds, linear)) = shorthand {
-        let color = flood_color(ds.color(), ds.opacity());
+        let color = flood_color(ds.color, ds.opacity);
         return Some(ShadowChain {
-            dx: ds.dx(),
-            dy: ds.dy(),
-            sigma: ds.std_dev_x().get().max(ds.std_dev_y().get()),
+            dx: ds.dx,
+            dy: ds.dy,
+            sigma: ds.std_dev_x.max(ds.std_dev_y).max(0.0),
             color: skia_drop_shadow_color(color),
             merged: true,
             linear_color: linear.then(|| skia_drop_shadow_color(linear_rgb(color))),
         });
     }
-    shadow_chain(f.primitives())
+    shadow_chain(f.nodes())
 }
 
 /// A linearRGB colour's sRGB encoding, alpha kept, rounded to 8 bits as `matrix_shadow_color` rounds an sRGB
@@ -499,10 +494,9 @@ fn skia_drop_shadow_color(c: Color) -> Color {
     Color::rgbaf(channel(c.r), channel(c.g), channel(c.b), alpha / 255.0)
 }
 
-fn flood_color(c: usvg::Color, opacity: usvg::Opacity) -> Color {
-    let mut color = Color::rgb(c.red, c.green, c.blue);
-    color.set_alphaf(opacity.get());
-    color
+/// A flood colour with its alpha and the flood opacity folded together.
+fn flood_color(c: ft::Color, opacity: f32) -> Color {
+    Color::rgbaf(c.r, c.g, c.b, c.a * opacity)
 }
 
 /// The written-out chain: the blur of `SourceAlpha`, then in either order its offset (optional) and its colouring
@@ -510,25 +504,26 @@ fn flood_color(c: usvg::Color, opacity: usvg::Opacity) -> Color {
 /// scales alpha; without one the silhouette is `SourceAlpha`'s opaque black), and after them nothing or the merge
 /// that puts the source back over the shadow. The offset may instead come before the blur: a translation and a blur
 /// commute.
-fn shadow_chain(prims: &[Primitive]) -> Option<ShadowChain> {
+fn shadow_chain(prims: &[Node<usvg::Group>]) -> Option<ShadowChain> {
     let by_result = |input: &Input| match input {
-        Input::Reference(name) => prims.iter().find(|p| p.result() == name),
+        Input::Result(index) => prims.get(*index),
         _ => None,
     };
-    let (chain, merged) = match prims.last()?.kind() {
-        Kind::Merge(m) => {
-            let [Input::Reference(shadow), Input::SourceGraphic] = m.inputs() else {
+    let first = |p: &Node<usvg::Group>| p.inputs.first().copied().unwrap_or(Input::SourceGraphic);
+    let (chain, merged) = match prims.last()?.primitive {
+        Kind::Merge(_) => {
+            let [Input::Result(shadow), Input::SourceGraphic] = prims.last()?.inputs.as_slice() else {
                 return None;
             };
             let chain = &prims[..prims.len() - 1];
-            if chain.last()?.result() != shadow {
+            if chain.len().checked_sub(1)? != *shadow {
                 return None;
             }
             (chain, true)
         }
         _ => (prims, false),
     };
-    let merge_linear = merged && prims.last()?.color_interpolation() == ColorInterpolation::LinearRGB;
+    let merge_linear = merged && prims.last()?.color_interpolation == ColorInterpolation::LinearRgb;
     // Peel the offset and the colouring off the end, each at most once, down to the blur; `accounted` counts the
     // primitives they are.
     let mut cursor = chain.last()?;
@@ -539,47 +534,53 @@ fn shadow_chain(prims: &[Primitive]) -> Option<ShadowChain> {
     let mut linear: Option<Color> = None;
     let mut accounted = 1;
     loop {
-        match cursor.kind() {
+        match &cursor.primitive {
             Kind::Offset(o) if shift.is_none() => {
-                shift = Some((o.dx(), o.dy()));
-                cursor = by_result(o.input())?;
+                shift = Some((o.dx, o.dy));
+                cursor = by_result(&first(cursor))?;
                 accounted += 1;
             }
-            Kind::Composite(c) if color.is_none() && c.operator() == CompositeOperator::In => {
-                let Kind::Flood(flood) = by_result(c.input1())?.kind() else {
+            Kind::Composite(c) if color.is_none() && c.operator == CompositeOperator::In => {
+                let [input1, input2] = cursor.inputs.as_slice() else {
                     return None;
                 };
-                let flood = flood_color(flood.color(), flood.opacity());
+                let Kind::Flood(flood) = &by_result(input1)?.primitive else {
+                    return None;
+                };
+                let flood = flood_color(flood.color, flood.opacity);
                 color = Some(flood);
                 linear = Some(linear_rgb(flood));
-                cursor = by_result(c.input2())?;
+                cursor = by_result(input2)?;
                 accounted += 2;
             }
             Kind::ColorMatrix(cm) if color.is_none() => {
-                let constants = matrix_shadow_color(cm.kind())?;
+                let constants = matrix_shadow_color(cm)?;
                 // A matrix that runs in linearRGB sets linear values: the colour it paints in sRGB is their
                 // encoding, as the browsers draw it.
-                if cursor.color_interpolation() == ColorInterpolation::LinearRGB {
-                    let constants = matrix_constants(cm.kind())?;
+                if cursor.color_interpolation == ColorInterpolation::LinearRgb {
+                    let constants = matrix_constants(cm)?;
                     color = Some(srgb_encoded(constants));
                     linear = Some(constants);
                 } else {
                     color = Some(constants);
                     linear = Some(linear_rgb(constants));
                 }
-                cursor = by_result(cm.input())?;
+                cursor = by_result(&first(cursor))?;
                 accounted += 1;
             }
             Kind::GaussianBlur(blur) => {
-                let input = match (blur.input(), shift) {
-                    (Input::Reference(_), None) => match by_result(blur.input())?.kind() {
-                        Kind::Offset(o) => {
-                            shift = Some((o.dx(), o.dy()));
-                            accounted += 1;
-                            o.input()
+                let input = match (first(cursor), shift) {
+                    (input @ Input::Result(_), None) => {
+                        let offset = by_result(&input)?;
+                        match &offset.primitive {
+                            Kind::Offset(o) => {
+                                shift = Some((o.dx, o.dy));
+                                accounted += 1;
+                                first(offset)
+                            }
+                            _ => return None,
                         }
-                        _ => return None,
-                    },
+                    }
                     (input, _) => input,
                 };
                 if !matches!(input, Input::SourceAlpha) || chain.len() != accounted {
@@ -589,7 +590,7 @@ fn shadow_chain(prims: &[Primitive]) -> Option<ShadowChain> {
                 return Some(ShadowChain {
                     dx,
                     dy,
-                    sigma: blur.std_dev_x().get().max(blur.std_dev_y().get()),
+                    sigma: blur.std_dev_x.max(blur.std_dev_y).max(0.0),
                     color: color.unwrap_or(Color::rgb(0, 0, 0)),
                     merged,
                     linear_color: merge_linear.then(|| linear.unwrap_or(Color::rgb(0, 0, 0))),
@@ -602,11 +603,10 @@ fn shadow_chain(prims: &[Primitive]) -> Option<ShadowChain> {
 
 /// The colour an `feColorMatrix` paints a silhouette: a matrix whose colour rows are constants (`0 0 0 0 r`, ...)
 /// and whose alpha row scales alpha (`0 0 0 k 0`) gives (r, g, b) at opacity k; any other matrix is no colouring.
-fn matrix_shadow_color(kind: &usvg::filter::ColorMatrixKind) -> Option<Color> {
-    let usvg::filter::ColorMatrixKind::Matrix(v) = kind else {
+fn matrix_shadow_color(kind: &ColorMatrix) -> Option<Color> {
+    let ColorMatrix::Matrix(m) = kind else {
         return None;
     };
-    let m: &[f32; 20] = v[..20].try_into().ok()?;
     let constant_row = |row: usize| m[row * 5..row * 5 + 4].iter().all(|c| *c == 0.0);
     if !(constant_row(0) && constant_row(1) && constant_row(2)) || m[15..18].iter().any(|c| *c != 0.0) || m[19] != 0.0 {
         return None;
@@ -618,8 +618,8 @@ fn matrix_shadow_color(kind: &usvg::filter::ColorMatrixKind) -> Option<Color> {
 }
 
 /// A colouring matrix's constants (see `matrix_shadow_color`) unrounded: the colour in the matrix's own space.
-fn matrix_constants(kind: &usvg::filter::ColorMatrixKind) -> Option<Color> {
-    let usvg::filter::ColorMatrixKind::Matrix(v) = kind else {
+fn matrix_constants(kind: &ColorMatrix) -> Option<Color> {
+    let ColorMatrix::Matrix(v) = kind else {
         return None;
     };
     let unit = |i: usize| v.get(i).map(|c| c.clamp(0.0, 1.0));
@@ -654,29 +654,29 @@ pub fn shadow_merge(shadow: &ShadowChain) -> ShadowMerge {
 /// A blur followed by `feBlend in=<the blur> in2=SourceGraphic|SourceAlpha`: the blurred group blended over itself
 /// (or its silhouette).
 pub struct BlurBlend {
-    pub mode: usvg::BlendMode,
+    pub mode: BlendMode,
     pub alpha_only: bool,
     pub linear: bool,
 }
 
 pub fn blur_blend(filters: &Filters) -> Option<BlurBlend> {
     let [f] = filters else { return None };
-    let [blur, blend] = f.primitives() else { return None };
-    let (Kind::GaussianBlur(b), Kind::Blend(k)) = (blur.kind(), blend.kind()) else {
+    let [blur, blend] = f.nodes() else { return None };
+    let (Kind::GaussianBlur(_), Kind::Blend(k)) = (&blur.primitive, &blend.primitive) else {
         return None;
     };
-    if !matches!(b.input(), Input::SourceGraphic) || !matches!(k.input1(), Input::Reference(r) if r == blur.result()) {
+    if !matches!(blur.inputs.as_slice(), [Input::SourceGraphic]) {
         return None;
     }
-    let alpha_only = match k.input2() {
-        Input::SourceGraphic => false,
-        Input::SourceAlpha => true,
-        Input::Reference(_) => return None,
+    let alpha_only = match blend.inputs.as_slice() {
+        [Input::Result(0), Input::SourceGraphic] => false,
+        [Input::Result(0), Input::SourceAlpha] => true,
+        _ => return None,
     };
     Some(BlurBlend {
-        mode: k.mode(),
+        mode: fe_blend_mode(k.mode),
         alpha_only,
-        linear: blend.color_interpolation() == ColorInterpolation::LinearRGB,
+        linear: blend.color_interpolation == ColorInterpolation::LinearRgb,
     })
 }
 
@@ -703,9 +703,32 @@ pub fn blend_mode(mode: usvg::BlendMode) -> BlendMode {
     }
 }
 
+/// An `feBlend` mode.
+pub fn fe_blend_mode(mode: ft::BlendMode) -> BlendMode {
+    use ft::BlendMode as M;
+    match mode {
+        M::Normal => BlendMode::Normal,
+        M::Multiply => BlendMode::Multiply,
+        M::Screen => BlendMode::Screen,
+        M::Overlay => BlendMode::Overlay,
+        M::Darken => BlendMode::Darken,
+        M::Lighten => BlendMode::Lighten,
+        M::ColorDodge => BlendMode::ColorDodge,
+        M::ColorBurn => BlendMode::ColorBurn,
+        M::HardLight => BlendMode::HardLight,
+        M::SoftLight => BlendMode::SoftLight,
+        M::Difference => BlendMode::Difference,
+        M::Exclusion => BlendMode::Exclusion,
+        M::Hue => BlendMode::Hue,
+        M::Saturation => BlendMode::Saturation,
+        M::Color => BlendMode::Color,
+        M::Luminosity => BlendMode::Luminosity,
+    }
+}
+
 /// The separable modes whose blend function is symmetric in its inputs.
-fn blend_commutes(mode: usvg::BlendMode) -> bool {
-    use usvg::BlendMode as M;
+fn blend_commutes(mode: ft::BlendMode) -> bool {
+    use ft::BlendMode as M;
     matches!(
         mode,
         M::Multiply | M::Screen | M::Darken | M::Lighten | M::Difference | M::Exclusion
@@ -757,8 +780,8 @@ pub fn turbulence_plan(
     filters: &Filters,
 ) -> Option<NoisePlan> {
     let [f] = filters else { return None };
-    let prims = f.primitives();
-    let (turbulence, flood) = match prims.first()?.kind() {
+    let prims = f.nodes();
+    let (turbulence, flood) = match &prims.first()?.primitive {
         Kind::Turbulence(t) => (Some(t), None),
         Kind::Flood(fl) => (None, Some(fl)),
         _ => return None,
@@ -769,7 +792,11 @@ pub fn turbulence_plan(
     let abs = ts_to_t2d(group.abs_transform());
     let mut device = canvas_transform;
     device.premultiply(&abs);
-    let r = if flood.is_some() { prims[0].rect() } else { f.rect() };
+    let r = if flood.is_some() {
+        user_rect(f.subregions()[0])?
+    } else {
+        f.rect()
+    };
     let corners = [
         (r.x(), r.y()),
         (r.right(), r.y()),
@@ -832,72 +859,72 @@ pub fn turbulence_plan(
 
     let mut chain = match turbulence {
         Some(t) => vec![ImageFilter::Turbulence {
-            base_frequency: [t.base_frequency_x().get(), t.base_frequency_y().get()],
-            num_octaves: t.num_octaves(),
-            seed: t.seed(),
-            stitch_tiles: t.stitch_tiles(),
-            kind: match t.kind() {
-                usvg::filter::TurbulenceKind::FractalNoise => TurbulenceKind::FractalNoise,
-                usvg::filter::TurbulenceKind::Turbulence => TurbulenceKind::Turbulence,
+            base_frequency: [t.base_frequency_x, t.base_frequency_y],
+            num_octaves: t.num_octaves.max(0) as u32,
+            // The spec's seed is a number; the noise takes its integer part, as usvg 0.49 did.
+            seed: t.seed.trunc() as i32,
+            stitch_tiles: t.stitch_tiles,
+            kind: match t.kind {
+                ft::TurbulenceType::FractalNoise => TurbulenceKind::FractalNoise,
+                ft::TurbulenceType::Turbulence => TurbulenceKind::Turbulence,
             },
             transform: noise_transform,
         }],
         None => Vec::new(),
     };
-    let mut interpolation = prims[0].color_interpolation();
+    let mut interpolation = prims[0].color_interpolation;
     let mut stencil = false;
     let mut blend: Option<BlendPlan> = None;
     for (i, p) in prims.iter().enumerate().skip(1) {
-        let previous = prims[i - 1].result();
+        let previous = i - 1;
         let last = i == prims.len() - 1;
-        let from_previous = |input: &Input| matches!(input, Input::Reference(name) if name == previous);
+        let from_previous = |input: &Input| matches!(input, Input::Result(r) if *r == previous);
+        let input = |n: usize| p.inputs.get(n).copied().unwrap_or(Input::SourceGraphic);
         // The noise and the source graphic, in either order.
         let with_source = |a: &Input, b: &Input| {
             (from_previous(a) && matches!(b, Input::SourceGraphic))
                 || (matches!(a, Input::SourceGraphic) && from_previous(b))
         };
-        match p.kind() {
-            Kind::ColorMatrix(cm) if from_previous(cm.input()) => {
-                chain.push(color_matrix(cm.kind())?);
-                interpolation = p.color_interpolation();
+        match &p.primitive {
+            Kind::ColorMatrix(cm) if from_previous(&input(0)) => {
+                chain.push(color_matrix(cm)?);
+                interpolation = p.color_interpolation;
             }
             // `feComposite in` against the source stencils the noise by the source's alpha: last, the plan draws
             // the noise SourceIn; before a blend, the source is drawn into the noise DestinationIn first.
             Kind::Composite(c)
-                if (last || matches!(prims[i + 1].kind(), Kind::Blend(_)))
-                    && matches!(c.operator(), CompositeOperator::In)
-                    && from_previous(c.input1())
-                    && matches!(c.input2(), Input::SourceGraphic | Input::SourceAlpha) =>
+                if (last || matches!(prims[i + 1].primitive, Kind::Blend(_)))
+                    && matches!(c.operator, CompositeOperator::In)
+                    && from_previous(&input(0))
+                    && matches!(input(1), Input::SourceGraphic | Input::SourceAlpha) =>
             {
                 stencil = true;
             }
             // An `feComponentTransfer` that only rescales alpha is one colour-matrix row.
-            Kind::ComponentTransfer(ct) if from_previous(ct.input()) => {
+            Kind::ComponentTransfer(ct) if from_previous(&input(0)) => {
                 chain.push(alpha_transfer_matrix(ct)?);
-                interpolation = p.color_interpolation();
+                interpolation = p.color_interpolation;
             }
             // `feBlend` of the noise with the source graphic, last. For a mode where the order matters and the
             // noise is `in`, the noise becomes the layer's content (`swapped`).
-            Kind::Blend(b) if last && with_source(b.input1(), b.input2()) => {
+            Kind::Blend(b) if last && with_source(&input(0), &input(1)) => {
                 blend = Some(BlendPlan {
-                    mode: blend_mode(b.mode()),
-                    linear: p.color_interpolation() == ColorInterpolation::LinearRGB,
+                    mode: fe_blend_mode(b.mode),
+                    linear: p.color_interpolation == ColorInterpolation::LinearRgb,
                     root_rect: root_rect(),
                     stencilled: stencil,
-                    swapped: from_previous(b.input1()) && !blend_commutes(b.mode()),
+                    swapped: from_previous(&input(0)) && !blend_commutes(b.mode),
                 });
                 stencil = false;
             }
             // `feComposite operator="lighter"` with the source graphic, last: the clamped sum of premultiplied
             // colour and alpha, which is the blend mode plus-lighter (and commutes).
             Kind::Composite(c)
-                if last
-                    && matches!(c.operator(), CompositeOperator::Lighter)
-                    && with_source(c.input1(), c.input2()) =>
+                if last && matches!(c.operator, CompositeOperator::Lighter) && with_source(&input(0), &input(1)) =>
             {
                 blend = Some(BlendPlan {
                     mode: BlendMode::PlusLighter,
-                    linear: p.color_interpolation() == ColorInterpolation::LinearRGB,
+                    linear: p.color_interpolation == ColorInterpolation::LinearRgb,
                     root_rect: root_rect(),
                     stencilled: stencil,
                     swapped: false,
@@ -909,23 +936,22 @@ pub fn turbulence_plan(
     }
     // The noise stays in the blend's space when a blend follows; the layer's chain converts the source into that
     // space and back.
-    if turbulence.is_some() && interpolation == ColorInterpolation::LinearRGB && !blend.is_some_and(|b| b.linear) {
+    if turbulence.is_some() && interpolation == ColorInterpolation::LinearRgb && !blend.is_some_and(|b| b.linear) {
         chain.push(ImageFilter::LinearRgbToSrgb);
     }
     // A flood alone replaces the source; blended, it is authored in sRGB and read in the blend's space.
     let flood = flood.map(|fl| {
         let linear = blend.is_some_and(|b| b.linear);
-        let c = fl.color();
-        let channel = |v: u8| {
-            let x = f32::from(v) / 255.0;
+        let c = fl.color;
+        let channel = |x: f32| {
             if linear {
                 srgb_to_linear(x)
             } else {
                 x
             }
         };
-        let mut color = Color::rgbf(channel(c.red), channel(c.green), channel(c.blue));
-        color.set_alphaf(fl.opacity().get());
+        let mut color = Color::rgbf(channel(c.r), channel(c.g), channel(c.b));
+        color.set_alphaf(c.a * fl.opacity);
         color
     });
     Some(NoisePlan {
@@ -938,4 +964,9 @@ pub fn turbulence_plan(
         flood,
         blend,
     })
+}
+
+/// A filtra rect as a usvg one; `None` when it is empty.
+fn user_rect(r: ft::Rect) -> Option<usvg::NonZeroRect> {
+    usvg::NonZeroRect::from_xywh(r.x, r.y, r.width, r.height)
 }

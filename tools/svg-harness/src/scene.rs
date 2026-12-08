@@ -181,7 +181,7 @@ impl Painter {
     /// Draws the whole scene once under the pivot zoom: the clear, the framing transform, the precaptures and the
     /// node walk. Flushing is the caller's.
     pub fn render(&mut self, canvas: &mut Canvas, tree: &usvg::Tree, zoom: f32) {
-        self.fonts.db = Some(tree.fontdb().clone());
+        self.fonts.db = Some(crate::svg::system_fonts().db.clone());
         let (w, h) = self.opts.frame;
         let bg = self.opts.background;
         canvas.clear_rect(0, 0, w, h, bg);
@@ -582,7 +582,7 @@ impl Painter {
                     linear = blend.linear;
                 }
                 passes.push(ImageFilter::Blend {
-                    mode: filters::blend_mode(blend.mode),
+                    mode: blend.mode,
                     backdrop,
                     x: 0.0,
                     y: 0.0,

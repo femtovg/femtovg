@@ -200,10 +200,8 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
     Ok(args)
 }
 
-fn usvg_options() -> usvg::Options<'static> {
-    let mut options = usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
-    options
+fn usvg_options() -> usvg::Options {
+    usvg::Options::default()
 }
 
 fn positional<'a, const N: usize>(args: &'a Args, names: &str) -> Result<[&'a str; N], String> {
