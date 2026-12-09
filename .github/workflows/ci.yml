@@ -19,7 +19,7 @@ jobs:
         rust:
           - stable
           - beta
-          - 1.92.0  # MSRV
+          - 1.96.0  # the examples need 1.96; the library's MSRV is rust-version
     steps:
       - name: Checkout
         uses: actions/checkout@v2
@@ -39,6 +39,7 @@ jobs:
       - run: cargo build --verbose --target wasm32-unknown-unknown
       - run: cargo build --verbose --examples
       - run: cargo build --verbose --examples --features wgpu
+      - run: cargo build --verbose -p svg-harness
       - run: cargo build --target=wasm32-unknown-unknown --example demo
       - run: cargo build --target=wasm32-unknown-unknown --example demo --features wgpu
       - run: cargo test

@@ -66,6 +66,7 @@ fn render_with(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let renderer = WGPURenderer::new(device.clone(), queue.clone());
@@ -576,6 +577,7 @@ fn output_texture_sized(device: &wgpu::Device, width: u32, height: u32) -> wgpu:
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

@@ -31,6 +31,7 @@ fn render(device: &wgpu::Device, queue: &wgpu::Queue, draw: impl FnOnce(&mut Can
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let renderer = WGPURenderer::new(device.clone(), queue.clone());
     let mut canvas = Canvas::new(renderer).expect("canvas");
@@ -209,6 +210,7 @@ fn zoom_round_trip_reproduces_the_original_frame() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let renderer = WGPURenderer::new(device.clone(), queue.clone());
         let mut canvas = Canvas::new(renderer).expect("canvas");
