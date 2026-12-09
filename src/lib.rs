@@ -2026,6 +2026,12 @@ where
     /// drawn with `paint`'s opacity and the canvas's global alpha.
     pub fn draw_glyph_commands(&mut self, draw_commands: GlyphDrawCommands, paint: &Paint) {
         let transform = self.state().transform;
+        self.draw_glyph_quads(draw_commands, paint, transform);
+    }
+
+    /// Draws the quads of `draw_commands` through `transform`; the paint keeps the canvas transform.
+    fn draw_glyph_quads(&mut self, draw_commands: GlyphDrawCommands, paint: &Paint, transform: Transform2D) {
+        let paint_transform = self.state().transform;
         let create_vertices = |quads: &Vec<text::Quad>| {
             let mut verts = Vec::with_capacity(quads.len() * 6);
 
@@ -2057,7 +2063,12 @@ where
         for cmd in draw_commands.alpha_glyphs {
             let verts = create_vertices(&cmd.quads);
 
-            self.render_triangles(&verts, &transform, &paint_flavor, GlyphTexture::AlphaMask(cmd.image_id));
+            self.render_triangles(
+                &verts,
+                &paint_transform,
+                &paint_flavor,
+                GlyphTexture::AlphaMask(cmd.image_id),
+            );
         }
 
         for cmd in draw_commands.color_glyphs {
@@ -2065,7 +2076,7 @@ where
 
             self.render_triangles(
                 &verts,
-                &transform,
+                &paint_transform,
                 &paint_flavor,
                 GlyphTexture::ColorTexture(cmd.image_id),
             );
@@ -2302,53 +2313,27 @@ where
         let text_context = self.text_context.clone();
         let text_context = text_context.borrow();
 
-        // How this glyph run is rasterized for the current canvas transform.
-        #[derive(Clone, Copy)]
-        enum Rasterization {
-            Path,
-            Atlas,
-            ScaledAtlas {
-                scale: f32,
-                true_scale: f32,
-                translation: (f32, f32),
-            },
-        }
-
         // Classify the canvas transform. 1e-3 epsilon: tight enough to catch any
-        // intentional transform, loose enough to tolerate matrix-op drift.
-        let rasterization = match self.state().transform.as_uniform_scale_translation(1e-3) {
+        // intentional transform, loose enough to tolerate matrix-op drift. Some(scale)
+        // draws from the atlas, rasterized at `scale`; None draws outlines.
+        let atlas_scale = match self.state().transform.as_uniform_scale_translation(1e-3) {
             // Rotation / skew / non-uniform / negative scale: outline rendering.
-            None => Rasterization::Path,
-            Some((true_scale, tx, ty)) => {
+            None => None,
+            Some((true_scale, _, _)) => {
                 // Quantize the baked scale so small animation steps don't churn the
-                // atlas; 1/16 steps (≈6%) are imperceptible at typical zoom levels.
-                let scale = geometry::quantize(true_scale, 1.0 / 16.0).max(1.0 / 16.0);
-                if paint.text.font_size * scale > 92.0 {
-                    // Cached bitmap would be too large.
-                    Rasterization::Path
-                } else if scale == 1.0 {
-                    // Pure translation (within a quantization step): nothing to bake.
-                    Rasterization::Atlas
-                } else if matches!(paint.flavor, PaintFlavor::Color(_)) {
-                    Rasterization::ScaledAtlas {
-                        scale,
-                        true_scale,
-                        translation: (tx, ty),
-                    }
-                } else {
-                    // Gradients/images map their coordinates through the canvas
-                    // transform that the atlas path swaps out for a translation,
-                    // which would shift them; keep those direct.
-                    Rasterization::Path
-                }
+                // atlas. Glyphs are drawn at the quantized size, so the step is 1/32:
+                // 1/16 drew a scale of 15/32 6.7 % too large.
+                let scale = geometry::quantize(true_scale, 1.0 / 32.0).max(1.0 / 32.0);
+                // Past 92 px the cached bitmap would be too large. Gradient and image paints
+                // keep drawing outlines away from scale 1, as they did when the atlas swapped
+                // the paint's transform; the atlas maps them now, but that is a change of its own.
+                let paint_fits = scale == 1.0 || matches!(paint.flavor, PaintFlavor::Color(_));
+                (paint.text.font_size * scale <= 92.0 && paint_fits).then_some(scale)
             }
         };
 
-        let need_direct_rendering = matches!(rasterization, Rasterization::Path);
-        let effective_scale = match rasterization {
-            Rasterization::ScaledAtlas { scale, .. } => scale,
-            _ => 1.0,
-        };
+        let need_direct_rendering = atlas_scale.is_none();
+        let effective_scale = atlas_scale.unwrap_or(1.0);
         let effective_font_size = paint.text.font_size * effective_scale;
 
         // Everything measured in user text space crosses into the rasterizer's
@@ -2436,13 +2421,19 @@ where
             }
         }
 
-        // When baking scale into the rasterization, pre-multiply glyph positions
-        // by `effective_scale` so that under a translation-only canvas transform
-        // they still land at the original screen position.
-        let scaled = |g: &PositionedGlyph| PositionedGlyph {
-            x: g.x * effective_scale,
-            y: g.y * effective_scale,
-            glyph_id: g.glyph_id,
+        // Atlas glyphs are placed in device space, as Skia places direct masks: each origin goes
+        // through the canvas transform, so the subpixel key and the quad's whole-pixel snap see
+        // the translation's fraction, and the quads are drawn 1:1 under the identity. Snapped in
+        // user space and translated after, a half-pixel translation put every quad edge on a
+        // pixel centre, where NEAREST sampling took the texel the glyph's atlas cell decided.
+        let transform = self.state().transform;
+        let to_device = |g: &PositionedGlyph| {
+            let (x, y) = transform.transform_point(g.x, g.y);
+            PositionedGlyph {
+                x,
+                y,
+                glyph_id: g.glyph_id,
+            }
         };
 
         let mut draw_commands = if need_direct_rendering {
@@ -2471,7 +2462,7 @@ where
                 font_id,
                 font,
                 &font_face,
-                non_color_glyphs.iter().map(scaled),
+                non_color_glyphs.iter().map(to_device),
                 effective_font_size,
                 stroke.line_width,
                 render_mode,
@@ -2491,9 +2482,9 @@ where
                 };
 
                 // A bitmap glyph is drawn at a whole pixel: neither rasterizer shifts it by the
-                // fraction of x. Truncating x, as render_atlas() does to place the quad, gives the
+                // fraction of x. Flooring x, as render_atlas() does to place the quad, gives the
                 // glyph one atlas entry instead of one for each subpixel offset.
-                let whole_pixel = |g: PositionedGlyph| PositionedGlyph { x: g.x.trunc(), ..g };
+                let whole_pixel = |g: PositionedGlyph| PositionedGlyph { x: g.x.floor(), ..g };
 
                 // Color glyphs on the atlas path follow the same scale baking.
                 // On the direct path we leave them at the original font_size —
@@ -2517,7 +2508,7 @@ where
                         font_id,
                         font,
                         &font_face,
-                        color_glyphs.iter().map(scaled).map(whole_pixel),
+                        color_glyphs.iter().map(to_device).map(whole_pixel),
                         effective_font_size,
                         stroke.line_width,
                         render_mode,
@@ -2531,31 +2522,10 @@ where
             draw_commands.color_glyphs.extend(color_commands.color_glyphs);
         }
 
-        // For the scaled-atlas path, present the pre-scaled glyph quads with a
-        // translation-only transform so the bitmap shows at its on-screen pixel
-        // size. render_atlas already emitted quads in the scaled glyph space, so
-        // only draw_glyph_commands (which applies the canvas transform) needs the
-        // swap — and since it is infallible, the transform is always restored even
-        // though the fallible rendering above used `?`.
-        match rasterization {
-            Rasterization::ScaledAtlas {
-                scale,
-                true_scale,
-                translation: (tx, ty),
-            } => {
-                // Rasterize at the quantized scale (cache-stable) but position with
-                // the TRUE scale: present the pre-scaled quads under the residual
-                // scale true/quantized (within one 1/16 step of 1.0) plus the true
-                // translation. This keeps glyphs locked to the same on-screen point
-                // as vector geometry under any zoom, instead of snapping by the
-                // quantization error times the glyph's distance from the origin.
-                let residual = true_scale / scale;
-                let saved = self.state().transform;
-                self.state_mut().transform = Transform2D::new(residual, 0.0, 0.0, residual, tx, ty);
-                self.draw_glyph_commands(draw_commands, paint);
-                self.state_mut().transform = saved;
-            }
-            _ => self.draw_glyph_commands(draw_commands, paint),
+        if need_direct_rendering {
+            self.draw_glyph_commands(draw_commands, paint);
+        } else {
+            self.draw_glyph_quads(draw_commands, paint, Transform2D::identity());
         }
 
         Ok(())

@@ -42,6 +42,9 @@ pub(crate) const GLYPH_PADDING: u32 = 1;
 const GLYPH_MARGIN: u32 = 1;
 
 pub(crate) const TEXTURE_SIZE: usize = 512;
+// Horizontal subpixel positions a glyph is rasterized at, as Skia keys them: finer steps
+// would multiply the masks while the eight samples of a GPU-drawn mask are 1/8 px apart.
+const SUBPIXEL_STEPS: u8 = 4;
 // The longest glyph side that fits in a new atlas texture. Atlas::add_rect() refuses
 // a cell as tall as the texture, hence the - 1.
 pub(crate) const MAX_GLYPH_SIDE: u32 = TEXTURE_SIZE as u32 - 1 - 2 * (GLYPH_PADDING + GLYPH_MARGIN);
@@ -588,12 +591,15 @@ impl GlyphAtlas {
         };
 
         let mut add_glyph = |canvas: &mut Canvas<T>, glyph: PositionedGlyph| -> Result<(), ErrorKind> {
-            // The fraction of x in tenths of a pixel, -10 to 10, with the sign of x. It is the
-            // offset of the glyph from `glyph.x.trunc()`, where the quad is placed below.
-            // `quantize` rounds to the nearest step only for a non-negative value, so it is given
-            // the absolute value.
-            let fract = glyph.x.fract();
-            let subpixel_location = (crate::geometry::quantize(fract.abs(), 0.1) * 10.0).copysign(fract) as i8;
+            // The quad is placed at the whole pixel `left` and the glyph drawn the rest of x right
+            // of it, in steps of 1/SUBPIXEL_STEPS px; a rest that rounds to a whole pixel moves the
+            // quad.
+            let mut left = glyph.x.floor();
+            let mut subpixel_location = ((glyph.x - left) * f32::from(SUBPIXEL_STEPS)).round() as i8;
+            if subpixel_location == SUBPIXEL_STEPS as i8 {
+                left += 1.0;
+                subpixel_location = 0;
+            }
 
             // The glyph atlas never evicts, so only a glyph drawn in the text's color gets one
             // entry for each color.
@@ -623,7 +629,7 @@ impl GlyphAtlas {
                         font,
                         font_face,
                         glyph.glyph_id,
-                        f32::from(subpixel_location) / 10.0,
+                        f32::from(subpixel_location) / f32::from(SUBPIXEL_STEPS),
                         normalized_coords,
                         foreground,
                     )?;
@@ -662,7 +668,7 @@ impl GlyphAtlas {
                 let line_width_offset = if rendered.color_glyph { 0. } else { line_width_offset };
 
                 let [texel_width, texel_height] = rendered.texel_size;
-                q.x0 = glyph.x.trunc() + rendered.bearing_x - (line_width_offset + GLYPH_PADDING as f32) * texel_width;
+                q.x0 = left + rendered.bearing_x - (line_width_offset + GLYPH_PADDING as f32) * texel_width;
                 q.y0 = glyph.y.round() - rendered.bearing_y - (line_width_offset + GLYPH_PADDING as f32) * texel_height;
                 q.x1 = q.x0 + rendered.width as f32 * texel_width;
                 q.y1 = q.y0 + rendered.height as f32 * texel_height;
@@ -707,7 +713,7 @@ impl GlyphAtlas {
         font: &'a Font,
         font_face: &font::FontFaceRef<'_>,
         glyph_id: u16,
-        _subpixel_x: f32,
+        subpixel_x: f32,
         normalized_coords: &[i16],
         _foreground: Option<[u8; 3]>,
     ) -> Result<Option<(RenderedGlyph, Option<PendingMask<'a>>)>, ErrorKind> {
@@ -737,7 +743,7 @@ impl GlyphAtlas {
                 raster_size,
                 mode,
                 glyph_id,
-                _subpixel_x,
+                subpixel_x,
                 normalized_coords,
                 _foreground,
             )? {
@@ -779,9 +785,17 @@ impl GlyphAtlas {
 
         let line_width_offset = (line_width / 2.0).ceil();
 
+        // An outline is drawn its subpixel offset right of the cell's origin, as swash draws it;
+        // the cell takes one more column for the shifted ink.
+        let shift = match glyph_representation {
+            GlyphRendering::RenderAsPath(_) => subpixel_x,
+            #[cfg(feature = "image-loading")]
+            GlyphRendering::RenderAsImage(_) => 0.0,
+        };
+
         let glyph_width = (glyph_metrics.width * scale).ceil() as u32;
         let glyph_height = (glyph_metrics.height * scale).ceil() as u32;
-        let width = glyph_width + (line_width_offset * 2.0) as u32 + padding * 2;
+        let width = glyph_width + u32::from(shift > 0.0) + (line_width_offset * 2.0) as u32 + padding * 2;
         let height = glyph_height + (line_width_offset * 2.0) as u32 + padding * 2;
 
         let (dst_index, dst_image_id, (dst_x, dst_y)) =
@@ -825,7 +839,7 @@ impl GlyphAtlas {
                 path,
                 image_id: dst_image_id,
                 cell: (dst_x as u32, TEXTURE_SIZE as u32 - dst_y as u32 - height, width, height),
-                origin: Transform2D::translation(x, y),
+                origin: Transform2D::translation(x + shift, y),
                 scale,
                 line_width: line_width / scale,
             }),
