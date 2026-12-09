@@ -608,6 +608,9 @@ where
         };
         self.set_render_target(RenderTarget::Image(image));
         self.clear_rect(0, 0, width as u32, height as u32, Color::rgbaf(0.0, 0.0, 0.0, 0.0));
+        if self.stale_clip_stores.remove(&image) {
+            self.emit_clip_reset(false);
+        }
 
         // Shift device space so the captured rect's origin lands on (0, 0),
         // exactly like the shadow pass maps its padded bbox. Shadow state is
