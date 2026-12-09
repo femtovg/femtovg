@@ -518,6 +518,7 @@ pub struct WGPURenderer {
     memoryless_stencil: bool,
     screen_stencil: TargetStencil,
     stencil_buffer_for_textures: HashMap<wgpu::Texture, TargetStencil>,
+    shared_stencils: SharedStencils,
     viewport_bind_groups: ViewportBindGroups,
     /// Without and with a coverage mask.
     draw_layouts: [DrawLayout; 2],
@@ -759,6 +760,7 @@ impl WGPURenderer {
             fan_index_buffer,
             screen_stencil: TargetStencil::default(),
             stencil_buffer_for_textures: HashMap::new(),
+            shared_stencils: SharedStencils::default(),
             viewport_bind_groups: ViewportBindGroups::new(viewport_bind_group_layout),
             draw_layouts,
             pipeline_cache: Default::default(),
@@ -1278,6 +1280,7 @@ impl Renderer for WGPURenderer {
             self.memoryless_stencil,
             &mut self.screen_stencil,
             &mut self.stencil_buffer_for_textures,
+            &mut self.shared_stencils,
             stencil_uses,
             texture_view,
             vertex_buffer,
@@ -1493,6 +1496,7 @@ impl Renderer for WGPURenderer {
         self.last_frame_slices = slices;
 
         self.viewport_bind_groups.evict(self.flush_count);
+        self.shared_stencils.evict(self.flush_count);
         evict_least_recently_used(
             &mut self.pipeline_cache.borrow_mut(),
             self.flush_count,
@@ -3270,6 +3274,28 @@ impl ViewportBindGroups {
 /// pass that needs one, and whether a clip plane armed in it outlives the pass
 /// that wrote it. A fill zeroes the winding it counted before the next command
 /// draws, so the plane is the only stencil content one pass hands another.
+/// Stencils that no clip outlives a pass in, one per size and storage mode,
+/// kept for the flushes that use them and one more.
+#[derive(Debug, Default)]
+struct SharedStencils {
+    by_size: HashMap<(u32, u32, bool), (wgpu::Texture, u64)>,
+}
+
+impl SharedStencils {
+    fn get(&mut self, device: &wgpu::Device, width: u32, height: u32, memoryless: bool, flush: u64) -> wgpu::Texture {
+        let entry = self
+            .by_size
+            .entry((width, height, memoryless))
+            .or_insert_with(|| (create_stencil(device, width, height, memoryless), flush));
+        entry.1 = flush;
+        entry.0.clone()
+    }
+
+    fn evict(&mut self, flush: u64) {
+        self.by_size.retain(|_, (_, used)| *used + 1 >= flush);
+    }
+}
+
 #[derive(Debug, Default)]
 struct TargetStencil {
     texture: Option<wgpu::Texture>,
@@ -3478,6 +3504,7 @@ struct RenderPassBuilder<'a> {
     screen_view: [f32; 2],
     screen_surface_format: wgpu::TextureFormat,
     stencil_buffer_for_textures: &'a mut HashMap<wgpu::Texture, TargetStencil>,
+    shared_stencils: &'a mut SharedStencils,
     /// Each command's use of the stencil, and the one being drawn: a pass
     /// that begins looks ahead to its end.
     stencil_uses: Vec<StencilUse>,
@@ -3504,6 +3531,7 @@ impl<'a> RenderPassBuilder<'a> {
         memoryless_stencil: bool,
         screen_stencil: &'a mut TargetStencil,
         stencil_buffer_for_textures: &'a mut HashMap<wgpu::Texture, TargetStencil>,
+        shared_stencils: &'a mut SharedStencils,
         stencil_uses: Vec<StencilUse>,
         texture_view: wgpu::TextureView,
         vertex_buffer: wgpu::Buffer,
@@ -3531,6 +3559,7 @@ impl<'a> RenderPassBuilder<'a> {
             screen_view,
             screen_surface_format,
             stencil_buffer_for_textures,
+            shared_stencils,
             stencil_uses,
             command_index: 0,
             viewport_bind_group,
@@ -3818,7 +3847,20 @@ impl<'a> RenderPassBuilder<'a> {
             return None;
         }
         state.clip_armed = armed_at_end;
-        let memoryless = memoryless && !armed && !armed_at_end;
+        let pass_local = !armed && !armed_at_end;
+        let memoryless = memoryless && pass_local;
+        if pass_local && matches!(self.stencil_target, StencilTarget::Image(_)) {
+            // Nothing in the stencil outlives the pass: share one per size across
+            // targets and frames instead of allocating one per layer store.
+            let texture = self
+                .shared_stencils
+                .get(&self.device, width, height, memoryless, self.flush_count);
+            let ops = wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0),
+                store: wgpu::StoreOp::Discard,
+            };
+            return Some((texture, ops));
+        }
         // Promote once. Reusing a persistent attachment after its plane is
         // disarmed avoids reallocating every time the clip comes and goes.
         if !memoryless
