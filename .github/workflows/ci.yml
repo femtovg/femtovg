@@ -19,7 +19,7 @@ jobs:
         rust:
           - stable
           - beta
-          - 1.92.0  # MSRV
+          - 1.96.0  # the examples need 1.96; the library's MSRV is rust-version
     steps:
       - name: Checkout
         uses: actions/checkout@v2

@@ -88,6 +88,7 @@ impl ApplicationHandler for WgpuApp {
                         fence_behavior: wgpu::GlFenceBehavior::default(),
                         ..Default::default()
                     },
+                    vulkan: wgpu::VulkanBackendOptions::from_env_or_default(),
                     noop: wgpu::NoopBackendOptions::default(),
                 },
                 memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
@@ -108,6 +109,7 @@ impl ApplicationHandler for WgpuApp {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            default_queue: wgpu::QueueDescriptor::default(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::default(),
         }))
@@ -119,7 +121,7 @@ impl ApplicationHandler for WgpuApp {
         let swapchain_format = swapchain_capabilities
             .formats
             .iter()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .copied()
             .unwrap_or_else(|| swapchain_capabilities.formats[0]);
         surface_config.format = swapchain_format;
@@ -222,7 +224,7 @@ impl ApplicationHandler for WgpuWasmApp {
         let swapchain_format = swapchain_capabilities
             .formats
             .iter()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .copied()
             .unwrap_or_else(|| swapchain_capabilities.formats[0]);
         surface_config.format = swapchain_format;
@@ -294,6 +296,7 @@ pub async fn start_wgpu_wasm() {
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            default_queue: wgpu::QueueDescriptor::default(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::default(),
         })

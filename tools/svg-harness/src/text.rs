@@ -29,6 +29,11 @@ pub struct Fonts {
 }
 
 impl Fonts {
+    /// The femtovg face of the face usvg selected as `key`.
+    fn face_of(&mut self, key: usvg::FontKey) -> Option<(FontId, u16)> {
+        self.face(crate::svg::system_fonts().id(key)?)
+    }
+
     /// The femtovg face of a fontdb face, registered with the text context on first use.
     fn face(&mut self, id: fontdb::ID) -> Option<(FontId, u16)> {
         if let Some(face) = self.faces.get(&id) {
@@ -127,7 +132,7 @@ impl Painter {
         if spans
             .iter()
             .flat_map(|s| &s.positioned_glyphs)
-            .any(|g| self.fonts.face(g.font).is_none())
+            .any(|g| self.fonts.face_of(g.font).is_none())
         {
             return false;
         }
@@ -136,7 +141,7 @@ impl Painter {
             let lines: Vec<usvg::Node> = [&span.overline, &span.underline]
                 .into_iter()
                 .flatten()
-                .map(|p| usvg::Node::Path(Box::new(p.clone())))
+                .map(|p| usvg::Node::Path(p.clone()))
                 .collect();
             self.draw_nodes(canvas, &lines);
             for (mut paint, alpha, stroked) in
@@ -150,7 +155,7 @@ impl Painter {
                 let mut run: Vec<(f32, f32, u16)> = Vec::new();
                 let mut run_key = None;
                 for g in &span.positioned_glyphs {
-                    let (face, upem) = self.fonts.face(g.font).expect("checked above");
+                    let (face, upem) = self.fonts.face_of(g.font).expect("checked above");
                     let size = g.font_size();
                     let k = size / upem as f32;
                     let at = g.transform().pre_scale(1.0 / k, 1.0 / k);
@@ -201,11 +206,7 @@ impl Painter {
                 self.stats.text_errors += errors;
                 canvas.restore();
             }
-            let lines: Vec<usvg::Node> = span
-                .line_through
-                .iter()
-                .map(|p| usvg::Node::Path(Box::new(p.clone())))
-                .collect();
+            let lines: Vec<usvg::Node> = span.line_through.iter().map(|p| usvg::Node::Path(p.clone())).collect();
             self.draw_nodes(canvas, &lines);
         }
         true
@@ -227,7 +228,7 @@ impl Painter {
         }
         let mut fallback = Vec::new();
         for g in text.layouted().iter().flat_map(|s| &s.positioned_glyphs) {
-            match self.fonts.face(g.font) {
+            match self.fonts.face_of(g.font) {
                 Some((face, _)) if !fallback.contains(&face) => fallback.push(face),
                 Some(_) => {}
                 None => return false,

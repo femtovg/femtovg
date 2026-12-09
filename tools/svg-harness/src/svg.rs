@@ -1,12 +1,62 @@
 //! Loading an SVG file into a usvg tree, and printing the tree.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
+
+use usvg::fontdb;
+
+/// The system fonts, loaded once and shared by every tree. usvg selects faces through `resolver`, which numbers the
+/// database's faces in order (`FontdbResolver`'s keys), so `id` maps a glyph's key back to its face.
+pub struct SystemFonts {
+    pub db: Arc<fontdb::Database>,
+    ids: Vec<fontdb::ID>,
+    resolver: usvg::FontdbResolver,
+}
+
+impl SystemFonts {
+    pub fn id(&self, key: usvg::FontKey) -> Option<fontdb::ID> {
+        self.ids.get(usize::try_from(key.0).ok()?).copied()
+    }
+}
+
+pub fn system_fonts() -> &'static SystemFonts {
+    static FONTS: LazyLock<SystemFonts> = LazyLock::new(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        // macOS's `.LastResort` maps every character (a format 13 cmap, which skrifa reads since 0.50) to a
+        // "missing glyph" box, and usvg falls back to the first face whose cmap has a character. Browsers fall back
+        // to a font that draws it, such as Apple Color Emoji, so the harness leaves `.LastResort` out.
+        let last_resort: Vec<fontdb::ID> = db
+            .faces()
+            .filter(|face| face.families.iter().any(|(name, _)| name == ".LastResort"))
+            .map(|face| face.id)
+            .collect();
+        for id in last_resort {
+            db.remove_face(id);
+        }
+        let db = Arc::new(db);
+        let shared = db.clone();
+        SystemFonts {
+            ids: db.faces().map(|face| face.id).collect(),
+            db,
+            resolver: usvg::FontdbResolver::new(move || shared),
+        }
+    });
+    &FONTS
+}
 
 /// Reads and parses `path`, dropping invalid filter references first; returns the tree and how many were dropped.
 pub fn load(path: &str, options: &usvg::Options) -> Result<(usvg::Tree, usize), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let (text, dropped) = drop_invalid_filter_references(&text);
-    let tree = usvg::Tree::from_str(&text, options).map_err(|e| format!("{path}: {e}"))?;
+    let resolvers = usvg::Resolvers {
+        font: &system_fonts().resolver,
+        ..usvg::Resolvers::default()
+    };
+    let tree = usvg::Tree::from_str(&text, options, &resolvers).map_err(|e| format!("{path}: {e}"))?;
     Ok((tree, dropped))
 }
 
@@ -92,14 +142,16 @@ pub fn dump(children: &[usvg::Node], depth: usize) {
                 dump(g.children(), depth + 1);
             }
             usvg::Node::Path(p) => {
-                let b = p.abs_bounding_box();
+                let b = p
+                    .abs_bounding_box()
+                    .map_or((0.0, 0.0, 0.0, 0.0), |b| (b.x(), b.y(), b.width(), b.height()));
                 eprintln!(
                     "{:indent$}Path bbox=({:.0},{:.0} {:.0}x{:.0}) fill={} stroke={}",
                     "",
-                    b.x(),
-                    b.y(),
-                    b.width(),
-                    b.height(),
+                    b.0,
+                    b.1,
+                    b.2,
+                    b.3,
                     p.fill().is_some(),
                     p.stroke().is_some(),
                 );

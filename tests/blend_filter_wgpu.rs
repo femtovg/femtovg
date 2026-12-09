@@ -267,6 +267,7 @@ fn a_missing_backdrop_is_an_error_for_a_chain() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         }));
         let result = c.filter_image_chain(
             target,
