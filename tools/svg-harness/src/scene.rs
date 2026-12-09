@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use femtovg::{
-    renderer::WGPURenderer, Color, CompositeOperation, FillRule, ImageFilter, ImageFlags, ImageId, LayerEffects,
-    MaskKind, Paint, Path, PixelFormat, RenderTarget, Transform2D,
+    renderer::WGPURenderer, Color, ColorSpace, CompositeOperation, FillRule, ImageFilter, ImageFlags, ImageId,
+    LayerEffects, MaskKind, Paint, Path, PixelFormat, RenderTarget, Transform2D,
 };
 
 use crate::{
@@ -110,6 +110,13 @@ pub fn to_path(svg_path: &usvg::Path, ts: usvg::Transform) -> Option<Path> {
 /// A usvg group's identity for the maps of precaptured images.
 pub fn key(group: &usvg::Group) -> usize {
     group as *const usvg::Group as usize
+}
+
+fn color_space(c: usvg::ColorInterpolation) -> ColorSpace {
+    match c {
+        usvg::ColorInterpolation::SRGB => ColorSpace::Srgb,
+        usvg::ColorInterpolation::LinearRGB => ColorSpace::LinearRgb,
+    }
 }
 
 fn stop_list(stops: &[usvg::Stop]) -> Vec<(f32, Color)> {
@@ -298,11 +305,24 @@ impl Painter {
                     canvas.intersect_scissor(region.x(), region.y(), region.width(), region.height());
                     painter.draw_nodes(canvas, mask.root().children())
                 });
-                if let Some(image) = image {
+                if let Some(mut image) = image {
                     let kind = match mask.kind() {
                         usvg::MaskType::Luminance => MaskKind::Luminance,
                         usvg::MaskType::Alpha => MaskKind::Alpha,
                     };
+                    // A linearRGB luminance mask weighs the content's linear-light values.
+                    if kind == MaskKind::Luminance && mask.color_interpolation() == usvg::ColorInterpolation::LinearRGB
+                    {
+                        let flags = ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y;
+                        if let Some(linear) = self.frame_image(canvas, flags) {
+                            if canvas
+                                .filter_image_chain(linear, &[ImageFilter::SrgbToLinearRgb], image)
+                                .is_ok()
+                            {
+                                image = linear;
+                            }
+                        }
+                    }
                     self.masks.insert(key(group), (image, kind));
                 }
             }
@@ -375,6 +395,7 @@ impl Painter {
             usvg::Paint::LinearGradient(g) => {
                 Paint::linear_gradient_stops(g.x1(), g.y1(), g.x2(), g.y2(), stop_list(g.stops()))
                     .with_gradient_transform(ts_to_t2d(g.transform()))
+                    .with_interpolation_space(color_space(g.color_interpolation()))
             }
             usvg::Paint::RadialGradient(g) => Paint::two_point_radial_gradient_stops(
                 g.fx(),
@@ -385,7 +406,8 @@ impl Painter {
                 g.r().get(),
                 stop_list(g.stops()),
             )
-            .with_gradient_transform(ts_to_t2d(g.transform())),
+            .with_gradient_transform(ts_to_t2d(g.transform()))
+            .with_interpolation_space(color_space(g.color_interpolation())),
             usvg::Paint::Pattern(_) => return None,
         };
         paint.set_anti_alias(true);
