@@ -209,6 +209,8 @@ pub struct Command {
     // Whether the persistent stencil clip (Canvas::clip_path) applies to this
     // command's fragments. Set centrally when the command is appended.
     pub(crate) clip_active: bool,
+    // On a ClipReset, the canvas will replay this plane after a pass break.
+    pub(crate) pass_local_clip: bool,
     pub(crate) drawables: Vec<Drawable>,
     pub(crate) triangles_verts: Option<(usize, usize)>,
     pub(crate) image: Option<ImageId>,
@@ -231,6 +233,7 @@ impl Command {
         Self {
             cmd_type: flavor,
             clip_active: false,
+            pass_local_clip: false,
             drawables: Vec::new(),
             triangles_verts: None,
             image: None,
@@ -401,6 +404,12 @@ pub trait Renderer {
     /// (Raspberry Pi Zero through 3) reports 2048.
     fn max_texture_size(&self) -> usize {
         8192
+    }
+
+    /// Additional bytes a pooled image needs to retain a stencil clip between
+    /// passes. Zero when the attachment is included in the initial estimate.
+    fn persistent_clip_cost(&self, _info: ImageInfo) -> usize {
+        0
     }
 
     /// Backend allocation charged when the transient pool creates `info`.
