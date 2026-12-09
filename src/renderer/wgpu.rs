@@ -515,7 +515,6 @@ pub struct WGPURenderer {
     staging_belt: wgpu::util::StagingBelt,
     // Image uploads staged for the next frame's command buffer, copied at its start.
     pending_copies: Vec<PendingCopy>,
-    memoryless_stencil: bool,
     screen_stencil: TargetStencil,
     stencil_buffer_for_textures: HashMap<wgpu::Texture, TargetStencil>,
     viewport_bind_groups: ViewportBindGroups,
@@ -737,7 +736,6 @@ impl WGPURenderer {
         });
 
         Self {
-            memoryless_stencil: device.adapter_info().transient_saves_memory == Some(true),
             staging_belt: wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES),
             pending_copies: Vec::new(),
             device,
@@ -1271,7 +1269,6 @@ impl Renderer for WGPURenderer {
             self.screen_view,
             &mut self.viewport_bind_groups,
             self.flush_count,
-            self.memoryless_stencil,
             &mut self.screen_stencil,
             &mut self.stencil_buffer_for_textures,
             stencil_uses,
@@ -1701,15 +1698,7 @@ impl Renderer for WGPURenderer {
     }
 
     fn transient_image_cost(&self, info: crate::ImageInfo) -> usize {
-        wgpu_transient_image_cost(info, self.memoryless_stencil)
-    }
-
-    fn persistent_clip_cost(&self, info: crate::ImageInfo) -> usize {
-        if self.memoryless_stencil {
-            info.width().saturating_mul(info.height())
-        } else {
-            0
-        }
+        wgpu_transient_image_cost(info)
     }
 
     fn screenshot(&mut self) -> Result<imgref::ImgVec<rgb::RGBA8>, crate::ErrorKind> {
@@ -1717,16 +1706,16 @@ impl Renderer for WGPURenderer {
     }
 }
 
-fn wgpu_transient_image_cost(info: crate::ImageInfo, memoryless_stencil: bool) -> usize {
+fn wgpu_transient_image_cost(info: crate::ImageInfo) -> usize {
     let color_bytes = match info.format() {
         crate::PixelFormat::Gray8 => 1,
         crate::PixelFormat::Rgb8 | crate::PixelFormat::Rgba8 => 4,
     };
-    // A memoryless Stencil8 has no backing allocation. A persistent clip on
-    // such a store is charged separately when first armed.
+    // Color plus the target's Stencil8 attachment. Gaussian blur scratch is
+    // a separate transient image and is charged independently.
     info.width()
         .saturating_mul(info.height())
-        .saturating_mul(color_bytes + usize::from(!memoryless_stencil))
+        .saturating_mul(color_bytes + 1)
 }
 
 #[cfg(test)]
@@ -1741,12 +1730,9 @@ mod transient_cost_tests {
         let rgb = ImageInfo::new(ImageFlags::empty(), 1242, 2688, PixelFormat::Rgb8);
         let gray = ImageInfo::new(ImageFlags::empty(), 1242, 2688, PixelFormat::Gray8);
 
-        assert_eq!(wgpu_transient_image_cost(rgba, false), pixels * 5);
-        assert_eq!(wgpu_transient_image_cost(rgb, false), pixels * 5);
-        assert_eq!(wgpu_transient_image_cost(gray, false), pixels * 2);
-        assert_eq!(wgpu_transient_image_cost(rgba, true), pixels * 4);
-        assert_eq!(wgpu_transient_image_cost(rgb, true), pixels * 4);
-        assert_eq!(wgpu_transient_image_cost(gray, true), pixels);
+        assert_eq!(wgpu_transient_image_cost(rgba), pixels * 5);
+        assert_eq!(wgpu_transient_image_cost(rgb), pixels * 5);
+        assert_eq!(wgpu_transient_image_cost(gray), pixels * 2);
     }
 }
 
@@ -3271,11 +3257,7 @@ struct TargetStencil {
     clip_armed: bool,
 }
 
-fn create_stencil(device: &wgpu::Device, width: u32, height: u32, memoryless: bool) -> wgpu::Texture {
-    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-    if memoryless {
-        usage |= wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
-    }
+fn create_stencil(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Stencil buffer"),
         size: wgpu::Extent3d {
@@ -3288,7 +3270,7 @@ fn create_stencil(device: &wgpu::Device, width: u32, height: u32, memoryless: bo
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Stencil8,
         view_formats: &[],
-        usage,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
     })
 }
 
@@ -3312,7 +3294,7 @@ enum StencilUse {
     Used,
     /// Arms the clip plane: `ClipReset { visible: true }`.
     Arms,
-    /// Leaves no clip to store: the plane is disarmed, or will be replayed.
+    /// Disarms the clip plane: `ClipReset { visible: false }`.
     Disarms,
 }
 
@@ -3332,8 +3314,8 @@ impl StencilUse {
                     Self::Unused
                 }
             }
-            CommandType::ClipReset { visible: true } if !command.pass_local_clip => Self::Arms,
-            CommandType::ClipReset { .. } => Self::Disarms,
+            CommandType::ClipReset { visible: true } => Self::Arms,
+            CommandType::ClipReset { visible: false } => Self::Disarms,
             CommandType::ClipFill | CommandType::ConcaveFill { .. } | CommandType::StencilStroke { .. } => Self::Used,
             // Without a clip plane the stencil is zero wherever no fill is
             // counting winding, and a pass begins by clearing it: the clear's
@@ -3467,7 +3449,6 @@ struct RenderPassBuilder<'a> {
     /// its own, see `SubmissionSlicing` - so a target that is left again
     /// before anything is drawn into it gets no pass.
     pending_load: Option<wgpu::LoadOp<wgpu::Color>>,
-    memoryless_stencil: bool,
     screen_stencil: &'a mut TargetStencil,
     screen_view: [f32; 2],
     screen_surface_format: wgpu::TextureFormat,
@@ -3495,7 +3476,6 @@ impl<'a> RenderPassBuilder<'a> {
         screen_view: [f32; 2],
         viewport_bind_groups: &'a mut ViewportBindGroups,
         flush_count: u64,
-        memoryless_stencil: bool,
         screen_stencil: &'a mut TargetStencil,
         stencil_buffer_for_textures: &'a mut HashMap<wgpu::Texture, TargetStencil>,
         stencil_uses: Vec<StencilUse>,
@@ -3520,7 +3500,6 @@ impl<'a> RenderPassBuilder<'a> {
             flush_count,
             rpass: None,
             pending_load: None,
-            memoryless_stencil,
             screen_stencil,
             screen_view,
             screen_surface_format,
@@ -3746,7 +3725,7 @@ impl<'a> RenderPassBuilder<'a> {
         }
         let load = self.pending_load.take().unwrap_or(wgpu::LoadOp::Load);
         self.frame.begin_pass();
-        let stencil = self.stencil_for_pass(matches!(load, wgpu::LoadOp::Clear(_)));
+        let stencil = self.stencil_for_pass();
         self.stencil_buffer = stencil.as_ref().map(|(texture, _)| texture.clone());
         let stencil_view = stencil
             .as_ref()
@@ -3789,27 +3768,20 @@ impl<'a> RenderPassBuilder<'a> {
     /// clears it on load unless a clip plane is armed when it begins, and
     /// discards it on store unless one is armed when it ends, so that on a
     /// tiler the stencil is neither read from memory nor written back.
-    fn stencil_for_pass(&mut self, full_clear: bool) -> Option<(wgpu::Texture, wgpu::Operations<u32>)> {
-        let (state, width, height, memoryless) = match &self.stencil_target {
+    fn stencil_for_pass(&mut self) -> Option<(wgpu::Texture, wgpu::Operations<u32>)> {
+        let (state, width, height) = match &self.stencil_target {
             StencilTarget::None => return None,
             StencilTarget::Screen => (
                 &mut *self.screen_stencil,
                 self.screen_view[0] as u32,
                 self.screen_view[1] as u32,
-                false,
             ),
             StencilTarget::Image(texture) => (
                 self.stencil_buffer_for_textures.entry(texture.clone()).or_default(),
                 texture.width(),
                 texture.height(),
-                self.memoryless_stencil,
             ),
         };
-        // Only a full raw clear loads a screen or image target with Clear.
-        // It drops a previous owner's clip even if this pass only attaches color.
-        if full_clear {
-            state.clip_armed = false;
-        }
         let armed = state.clip_armed;
         let ahead = self.stencil_uses.get(self.command_index..).unwrap_or_default();
         let (used, armed_at_end) = StencilUse::ahead(ahead, armed);
@@ -3817,21 +3789,9 @@ impl<'a> RenderPassBuilder<'a> {
             return None;
         }
         state.clip_armed = armed_at_end;
-        let memoryless = memoryless && !armed && !armed_at_end;
-        // Promote once. Reusing a persistent attachment after its plane is
-        // disarmed avoids reallocating every time the clip comes and goes.
-        if !memoryless
-            && state
-                .texture
-                .as_ref()
-                .is_some_and(|t| t.usage().contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT))
-        {
-            debug_assert!(!armed);
-            state.texture = None;
-        }
         let texture = state
             .texture
-            .get_or_insert_with(|| create_stencil(&self.device, width, height, memoryless))
+            .get_or_insert_with(|| create_stencil(&self.device, width, height))
             .clone();
         let ops = wgpu::Operations {
             load: if armed {

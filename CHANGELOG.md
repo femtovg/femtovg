@@ -5,9 +5,6 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- WGPU uses memoryless stencil attachments for offscreen fills on adapters that
-  report a memory saving. An offscreen layer pays for a persistent stencil when
-  its clip needs one and the transient budget has room.
 - `Canvas::create_image` on OpenGL uploads the pixels once instead of twice and no
   longer allocates a zeroed buffer as large as the image, which lowers peak memory.
   A strided source (such as `ImgRef::sub_image`) is still uploaded twice.
@@ -17,9 +14,6 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- WGPU clears a pooled layer's previous stencil clip before drawing a sibling
-  into the same store. A concave fill could otherwise color the gap between
-  its contours.
 - Antialiased fills keep their edge at acute convex corners and no longer
   draw spikes where a flattened curve doubles back. Thin compound fills such
   as rings use the coverage mask up to the two-pixel threshold.

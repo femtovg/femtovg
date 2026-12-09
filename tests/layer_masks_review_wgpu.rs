@@ -19,6 +19,7 @@ use common::headless_device;
 
 const W: u32 = 64;
 const H: u32 = 64;
+const TRANSIENT_IMAGE_COST: usize = (W as usize) * (H as usize) * 5;
 
 fn output_texture(device: &wgpu::Device) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
@@ -297,7 +298,7 @@ fn masked_layer_after_discard(
     let mut admitted = None;
     let out = render(device, queue, |canvas| {
         // Capture, normalized mask, converted mask: what a luminance mask needs.
-        canvas.set_transient_image_budget(4 * common::layer_store_cost(canvas, W, H));
+        canvas.set_transient_image_budget(4 * TRANSIENT_IMAGE_COST);
         let mask = white_mask(canvas, (0.0, 0.0, W as f32, 32.0));
         let effects = full_mask(mask, MaskKind::Luminance);
         assert!(canvas.begin_layer(&effects), "{what}: the first masked layer fits");
@@ -585,7 +586,7 @@ fn a_layer_degrades_in_safe_effect_order() {
     for images in [3usize, 4, 5] {
         let mut admitted = None;
         let out = render(&device, &queue, |canvas| {
-            canvas.set_transient_image_budget(images * common::layer_store_cost(canvas, W, H));
+            canvas.set_transient_image_budget(images * TRANSIENT_IMAGE_COST);
             let mask = white_mask(canvas, (0.0, 0.0, W as f32, H as f32));
             let effects = full_mask(mask, MaskKind::Luminance).with_filters(&[ImageFilter::brightness(0.0)]);
             admitted = Some(canvas.begin_layer(&effects));

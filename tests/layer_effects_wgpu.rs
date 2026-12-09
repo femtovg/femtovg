@@ -13,6 +13,7 @@ use common::headless_device;
 
 const W: u32 = 64;
 const H: u32 = 64;
+const TRANSIENT_IMAGE_COST: usize = (W as usize) * (H as usize) * 5;
 
 fn render(device: &wgpu::Device, queue: &wgpu::Queue, draw: impl FnOnce(&mut Canvas<WGPURenderer>)) -> Vec<u8> {
     let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -825,7 +826,7 @@ fn a_reset_inside_a_masked_layer_returns_its_images_to_the_budget() {
     let mut admitted = None;
     let out = render(&device, &queue, |canvas| {
         // Capture, normalized mask and converted mask: what a luminance mask holds.
-        canvas.set_transient_image_budget(4 * common::layer_store_cost(canvas, W, H));
+        canvas.set_transient_image_budget(4 * TRANSIENT_IMAGE_COST);
         let mask = mask_from_draw(canvas, |canvas| {
             let mut top = Path::new();
             top.rect(0.0, 0.0, W as f32, 32.0);
@@ -878,7 +879,7 @@ fn layers_degrade_past_the_transient_budget() {
         "over budget, the pass-through fallback retains opacity; got {c:?}"
     );
     let out = render(&device, &queue, |canvas| {
-        canvas.set_transient_image_budget(common::layer_store_cost(canvas, W, H)); // exactly one layer
+        canvas.set_transient_image_budget(TRANSIENT_IMAGE_COST); // exactly one layer
         assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
         let mut p = Path::new();
         p.rect(0.0, 0.0, W as f32, H as f32);
@@ -988,10 +989,10 @@ fn reused_layer_backings_start_clear_and_fit_a_small_budget() {
     let out = render(&device, &queue, |canvas| {
         // One blurred layer's worth: capture, filtered target, chain scratch
         // and horizontal blur scratch, each padded by the blur reach.
-        // The 80 x 80 store rounds up to the 64 px granularity.
-        let padded = common::layer_store_cost(canvas, 128, 128);
-        // The first unblurred store is a different size the blurred siblings cannot reuse.
-        canvas.set_transient_image_budget(5 * padded + common::layer_store_cost(canvas, W, H));
+        let padded = 128 * 128 * 5; // 80 x 80 padded, rounded up to the 64 px store granularity
+                                    // ...plus the first, unblurred layer's unpadded store, a different
+                                    // size the blurred siblings cannot reuse.
+        canvas.set_transient_image_budget(5 * padded + TRANSIENT_IMAGE_COST);
         canvas.clear_rect(0, 0, W, H, Color::white());
 
         // First layer: a red rect on the left, faded to 50%.
