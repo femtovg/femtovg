@@ -5290,9 +5290,10 @@ fn decoration_metrics_fall_back_without_os2_and_post() {
     let font = canvas
         .add_font_mem(&font_without_tables(original, &[b"OS/2", b"post"]))
         .expect("stripped font should load into canvas");
+    // Wide enough to record the two decoration contours as geometry we can inspect.
     let paint = Paint::color(Color::black())
         .with_font(&[font])
-        .with_font_size(20.0)
+        .with_font_size(48.0)
         .with_text_baseline(Baseline::Alphabetic)
         .with_text_decoration(TextDecoration {
             underline: true,

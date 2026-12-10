@@ -11,8 +11,8 @@ use super::mask::{MaskKey, WordMap};
 use crate::{path::OutlineWidth, text::Atlas, ImageId};
 
 /// Whether a fill is thin: its mean width - twice its area over its
-/// perimeter - under two pixels, or under one if each of its contours is
-/// convex. A mark at thumbnail size has hairlines under a pixel beside stems
+/// perimeter - under two pixels, or under one for a single convex contour.
+/// A mark at thumbnail size has hairlines under a pixel beside stems
 /// over one, which its mean width hides (#327's New York Times marks at
 /// 50 px, 14 and 23 % over-inked); a convex contour a pixel wide and more is
 /// drawn by its fringe as before, a rectangle of it exactly.
