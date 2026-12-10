@@ -20,6 +20,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Concave fills no longer leave winding counts in the stencil past the quad
+  that covers them (a feature thinner than the antialiasing fringe), which the
+  next concave fill could paint outside its own shape.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 
