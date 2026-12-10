@@ -3,8 +3,10 @@
 // folds the sum by the fill rule into the mask image. See src/clip/coverage.rs for the same
 // sums on the CPU.
 
+// Sixteen bytes: WebGL 2 takes no uniform block of another size.
 struct Target {
     size: vec2<f32>,
+    unused: vec2<f32>,
 }
 
 @group(0) @binding(0)
