@@ -56,6 +56,16 @@ pub struct Glyph {
     pub metrics: GlyphMetrics,
 }
 
+/// Whether the face's family name is "Apple Color Emoji".
+#[cfg(feature = "textlayout")]
+fn is_apple_color_emoji(face: &ttf_parser::Face<'_>) -> bool {
+    const FAMILY: &str = "Apple Color Emoji";
+    face.names().into_iter().any(|name| {
+        name.name_id == ttf_parser::name_id::FAMILY
+            && (name.name == FAMILY.as_bytes() || name.to_string().as_deref() == Some(FAMILY))
+    })
+}
+
 pub enum GlyphRendering<'a> {
     RenderAsPath(Ref<'a, Path>),
     #[cfg(feature = "image-loading")]
@@ -837,13 +847,22 @@ impl Font {
                 } else {
                     1.0
                 };
+                // CoreText draws the system's Apple Color Emoji an eighth of an em below the
+                // origin its `sbix` table gives, and no other `sbix` font, nor a copy of that
+                // font loaded from a file. Browsers draw the system's, so the font gets the
+                // drop by its name, as swash gives it.
+                let drop = if image.y == 0 && is_apple_color_emoji(&face.0) {
+                    self.units_per_em as f32 / 8.0
+                } else {
+                    0.0
+                };
                 Some(Glyph {
                     path: None,
                     metrics: GlyphMetrics {
                         width: image.width as f32 * scale,
                         height: image.height as f32 * scale,
                         bearing_x: image.x as f32 * scale,
-                        bearing_y: (image.y as f32 + image.height as f32) * scale,
+                        bearing_y: (image.y as f32 + image.height as f32) * scale - drop,
                     },
                 })
             } else {
