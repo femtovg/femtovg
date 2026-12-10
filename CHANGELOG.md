@@ -38,8 +38,10 @@ All notable changes to this project will be documented in this file.
   a whole pixel, resized from the strike with a Catmull-Rom filter instead of
   point-sampled, and Apple Color Emoji an eighth of an em lower. Rotated, skewed,
   scaled unevenly or above 92 px on the device, they are resized to their size on
-  the device and sampled linearly, where they were drawn in blocks. Both text
-  backends (`textlayout` with `image-loading`, and `swash`) draw them alike.
+  the device and sampled linearly, where they were drawn in blocks, and are no
+  longer decoded again in every frame. Mirrored, they were not drawn at all.
+  Both text backends (`textlayout` with `image-loading`, and `swash`) draw them
+  alike.
 - `Canvas::clear_rect` on OpenGL stores the premultiplied color, as the WGPU
   renderer does. A translucent clear stored the straight color, which drew too
   bright when the target was composited (rgba(128, 128, 128, 0.5) over white
