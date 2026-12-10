@@ -3430,7 +3430,11 @@ fn a_concave_fill_under_two_pixels_wide_is_thin_and_a_convex_one_over_a_pixel_is
     let mut bars = Path::new();
     bars.rect(10.0, 20.3, 60.0, 1.5);
     bars.rect(10.0, 30.3, 60.0, 1.5);
-    assert_eq!(masked(&mut canvas, &bars), 0, "two of them, 1.5 px tall");
+    assert_eq!(masked(&mut canvas, &bars), 1, "two contours draw with the full fringe");
+    canvas.save();
+    canvas.scale(2.0, 2.0);
+    assert_eq!(masked(&mut canvas, &bars), 0, "the same bars are 3 device pixels tall");
+    canvas.restore();
     // A U whose strokes are `w` across.
     let u = |w: f32| {
         let mut path = Path::new();
