@@ -6,7 +6,9 @@
 //! Skips without a GPU adapter.
 #![cfg(feature = "wgpu")]
 
-use femtovg::{renderer::WGPURenderer, Canvas, Color, Paint, Path};
+use femtovg::{
+    renderer::WGPURenderer, Canvas, Color, CompositeOperation, ImageFlags, Paint, Path, PixelFormat, RenderTarget,
+};
 
 mod common;
 use common::headless_device;
@@ -197,4 +199,50 @@ fn a_clear_of_part_of_the_target_leaves_the_rest() {
     assert_eq!(px(0, 0), [255, 0, 0, 255], "the rows the first clear covers");
     assert_eq!(px(0, H - 1), [255, 255, 255, 255], "the row neither covers");
     assert_eq!(px(1, H - 1), [0, 0, 255, 255], "the columns the second clear covers");
+}
+
+/// A target holds premultiplied color, so a clear to a translucent color
+/// stores what a Copy fill of it does, on load and as the quad, and an image
+/// cleared to it composites as that color would (as in Chromium's canvas).
+#[test]
+fn a_translucent_clear_stores_the_premultiplied_color() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let color = Color::rgba(200, 100, 50, 128);
+    let mut screen = screen(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
+    let whole = |canvas: &mut Canvas<WGPURenderer>, paint: &Paint| {
+        let mut path = Path::new();
+        path.rect(0.0, 0.0, W as f32, H as f32);
+        canvas.global_composite_operation(CompositeOperation::Copy);
+        canvas.fill_path(&path, paint);
+        canvas.global_composite_operation(CompositeOperation::SourceOver);
+    };
+    let filled = frame(&device, &queue, &mut screen, |canvas| {
+        whole(canvas, &Paint::color(color))
+    });
+    assert_eq!(&filled[..4], [100, 50, 25, 128]);
+    let on_load = frame(&device, &queue, &mut screen, |canvas| {
+        canvas.clear_rect(0, 0, W, H, color)
+    });
+    assert_eq!(on_load, filled, "a clear on load");
+    let quad = frame(&device, &queue, &mut screen, |canvas| {
+        canvas.clear_rect(0, 0, 1, 1, Color::black());
+        canvas.clear_rect(0, 0, W, H, color);
+    });
+    assert_eq!(quad, filled, "a clear drawn as a quad");
+
+    let composited = frame(&device, &queue, &mut screen, |canvas| {
+        let image = canvas
+            .create_image_empty(W as usize, H as usize, PixelFormat::Rgba8, ImageFlags::PREMULTIPLIED)
+            .expect("image");
+        canvas.set_render_target(RenderTarget::Image(image));
+        canvas.clear_rect(0, 0, W, H, color);
+        canvas.set_render_target(RenderTarget::Screen);
+        canvas.clear_rect(0, 0, W, H, Color::white());
+        let mut path = Path::new();
+        path.rect(0.0, 0.0, W as f32, H as f32);
+        canvas.fill_path(&path, &Paint::image(image, 0.0, 0.0, W as f32, H as f32, 0.0, 1.0));
+    });
+    assert_eq!(&composited[..4], [227, 177, 152, 255], "the image over white");
 }

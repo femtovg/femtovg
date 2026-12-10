@@ -25,6 +25,10 @@ All notable changes to this project will be documented in this file.
 - Antialiased fills keep their edge at acute convex corners and no longer
   draw spikes where a flattened curve doubles back. Thin compound fills such
   as rings use the coverage mask up to the two-pixel threshold.
+- `Canvas::clear_rect` on OpenGL stores the premultiplied color, as the WGPU
+  renderer does. A translucent clear stored the straight color, which drew too
+  bright when the target was composited (rgba(128, 128, 128, 0.5) over white
+  gave 255 instead of 191).
 
 ## [0.29.1] - 2026-12-05
 
