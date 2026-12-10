@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200">
+  <!-- Simplified Chinese: UI labels as a menu draws them, at whole and fractional x; drawn through femtovg's glyph atlas with
+       the harness text modes glyphs and shape -->
+  <g font-family="Hiragino Sans GB" fill="#202020">
+    <text x="12" y="28" font-size="11">文件  编辑  视图  窗口  帮助</text>
+    <text x="12.3" y="56" font-size="13">打开最近的文件… 另存为… 导出</text>
+    <text x="12.5" y="88" font-size="16">设置 · 亮度 72%</text>
+    <text x="12.7" y="124" font-size="20">画质：高  阴影：开</text>
+    <text x="211.4" y="160" font-size="14">确定</text>
+    <text x="250.6" y="160" font-size="14">取消</text>
+    <text x="12.2" y="186" font-size="12">第 3 关，共 12 关 — 剩余 04:37</text>
+  </g>
+</svg>
