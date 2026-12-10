@@ -56,6 +56,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Text from the glyph atlas no longer moves a pixel depending on what the canvas
+  drew before, and follows a fractional position without the `swash` feature:
+  glyphs are placed on device pixels and drawn at their own size, not stretched.
 - OpenGL: `Canvas::create_image` and `Canvas::update_image` upload a strided
   source (such as `ImgRef::sub_image`) correctly; its rows were read the image's
   width apart instead of the stride apart, which skewed the image.

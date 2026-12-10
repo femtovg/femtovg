@@ -23,9 +23,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v2
+      # Mesa's EGL and llvmpipe give the tests/*_gl.rs a headless GL device.
       - name: Install system dependencies
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install libxkbcommon-dev libwayland-dev libfontconfig-dev
+        run: sudo apt-get update && sudo apt-get install libxkbcommon-dev libwayland-dev libfontconfig-dev libegl1 libegl-mesa0 libgl1-mesa-dri
       - name: Install toolchain
         uses: actions-rs/toolchain@v1
         with:
@@ -42,7 +43,10 @@ jobs:
       - run: cargo build --verbose -p svg-harness
       - run: cargo build --target=wasm32-unknown-unknown --example demo
       - run: cargo build --target=wasm32-unknown-unknown --example demo --features wgpu
+      # Without an EGL device the GL tests skip; on Linux that is a failure.
       - run: cargo test
+        env:
+          FEMTOVG_REQUIRE_GPU: ${{ matrix.os == 'ubuntu-latest' && 'gl' || '' }}
       - run: cargo test --lib --no-default-features --features swash
       - run: cargo test --lib --features swash
       - run: cargo test --lib --no-default-features --features swash,debug_inspector
