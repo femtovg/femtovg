@@ -17,6 +17,14 @@ All notable changes to this project will be documented in this file.
   in the first frame that draws each new kind of paint (gradient, image, text,
   filter). Programs that are never drawn with take no driver memory. A draw whose
   program fails to build is skipped, and the error is logged.
+- WGPU uses memoryless stencil attachments for offscreen fills on adapters that
+  report a memory saving. An offscreen layer pays for a persistent stencil when
+  its clip needs one and the transient budget has room.
+
+### Fixed
+
+- wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
+  of the layer that used it before. Its fills drew only where the old clip was.
 
 ### Fixed
 

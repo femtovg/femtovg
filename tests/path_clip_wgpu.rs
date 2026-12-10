@@ -513,6 +513,117 @@ fn a_clip_inside_a_layer_clips_its_content() {
     );
 }
 
+#[test]
+fn a_reused_layer_store_clears_its_previous_stencil_clip() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    for color_only_pass in [false, true] {
+        let out = render_with(&device, &queue, false, &|canvas| {
+            assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
+            let mut left = Path::new();
+            left.rect(0.0, 0.0, 32.0, 64.0);
+            left.rect(0.0, 0.0, 32.0, 64.0);
+            canvas.clip_path(&left, FillRule::NonZero);
+            canvas.end_layer();
+
+            assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
+            if color_only_pass {
+                // End the sibling's initial clear-only pass before it needs stencil.
+                canvas.with_render_target(RenderTarget::Screen, |_| {});
+            }
+            let mut sides = Path::new();
+            sides.rect(1.0, 4.0, 8.0, 55.0);
+            sides.rect(55.0, 4.0, 8.0, 55.0);
+            canvas.fill_path(&sides, &red());
+            canvas.end_layer();
+        });
+        assert_eq!(px(&out, 4, 32), RED);
+        assert_eq!(px(&out, 58, 32), RED);
+        assert_eq!(
+            px(&out, 16, 32),
+            WHITE,
+            "old clip between the bars, color-only pass {color_only_pass}"
+        );
+        assert_eq!(px(&out, 48, 32), WHITE);
+    }
+}
+
+/// A layer's clip survives target switches and a flush whether its Stencil8
+/// has backing memory or must be replayed into tile memory.
+#[test]
+fn a_layer_clip_survives_pass_breaks_at_the_stencil_budget_boundary() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let memoryless = device.adapter_info().transient_saves_memory == Some(true);
+    let pixels = (W * H) as usize;
+    let store = pixels * if memoryless { 4 } else { 5 };
+    for headroom in [pixels - 1, pixels, pixels + 1] {
+        let frames = common::render_frames(&device, &queue, W, H, Color::white(), 2, |canvas, frame| {
+            if frame == 0 {
+                canvas.set_clip_mask_budget(0);
+                assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
+                assert_eq!(canvas.transient_image_bytes(), store);
+                // Two contours take the winding stencil in a clip-free pass.
+                let mut compound = Path::new();
+                compound.rect(0.0, 0.0, 32.0, 64.0);
+                compound.rect(0.0, 0.0, 32.0, 64.0);
+                canvas.fill_path(&compound, &red());
+                assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
+                canvas.end_layer();
+                assert_eq!(canvas.transient_image_bytes(), 2 * store);
+                canvas.set_transient_image_budget(2 * store + headroom);
+                canvas.clip_path(&compound, FillRule::NonZero);
+                let reserved = if memoryless && headroom >= pixels { pixels } else { 0 };
+                assert_eq!(canvas.transient_image_bytes(), 2 * store + reserved);
+                full_red_rect(canvas);
+            } else {
+                canvas.set_size(W, H, 1.0);
+                full_red_rect(canvas);
+                assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
+                let mut bottom = Path::new();
+                bottom.rect(0.0, 32.0, W as f32, 32.0);
+                canvas.fill_path(&bottom, &Paint::color(Color::rgb(0, 0, 255)));
+                canvas.end_layer();
+                canvas.end_layer();
+            }
+        });
+        assert_eq!(px(&frames[1], 16, 16), RED, "cross-frame clip, headroom {headroom}");
+        assert_eq!(px(&frames[1], 48, 16), WHITE);
+        assert_eq!(px(&frames[1], 16, 48), [0, 0, 255], "nested layer, headroom {headroom}");
+        assert_eq!(px(&frames[1], 48, 48), WHITE);
+    }
+}
+
+#[test]
+fn a_suppressed_layer_does_not_charge_its_parent_for_a_stencil() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let out = common::render_rgba(&device, &queue, W, H, Color::white(), |canvas| {
+        canvas.set_clip_mask_budget(0);
+        assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
+        let store = canvas.transient_image_bytes();
+        canvas.set_transient_image_budget(store + (W * H) as usize);
+        let mask = canvas
+            .create_image_empty(1, 1, PixelFormat::Rgba8, ImageFlags::empty())
+            .unwrap();
+        let masked = femtovg::LayerEffects::new().with_mask(mask, femtovg::MaskKind::Alpha, 0.0, 0.0, 1.0, 1.0);
+        assert!(canvas.begin_layer(&masked));
+        let mut clip = Path::new();
+        clip.rect(2.0, 2.0, 16.0, 16.0);
+        clip.rect(4.0, 4.0, 8.0, 8.0);
+        canvas.clip_path(&clip, FillRule::EvenOdd);
+        canvas.clip_paths(&[(&clip, FillRule::NonZero), (&clip, FillRule::NonZero)]);
+        canvas.end_layer();
+        assert_eq!(canvas.transient_image_bytes(), store);
+        full_red_rect(canvas);
+        canvas.end_layer();
+    });
+    assert_eq!(px(&out, 32, 32), RED);
+}
+
 /// `clear_rect` is a raw clear: the clip does not apply to it (documented),
 /// while the Canvas 2D `clearRect` form - an opaque DestinationOut fill -
 /// clears only inside the clip. The clear zeroes the stencil's winding bits
@@ -908,42 +1019,6 @@ fn last_clip_popped_with_another_target_current_disarms_the_image_plane() {
         WHITE,
         "outside the bowtie, outside the old clip region"
     );
-}
-
-#[test]
-fn a_reused_layer_store_clears_its_previous_stencil_clip() {
-    let Some((device, queue)) = headless_device() else {
-        return;
-    };
-    for color_only_pass in [false, true] {
-        let out = render_with(&device, &queue, false, &|canvas| {
-            assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
-            let mut left = Path::new();
-            left.rect(0.0, 0.0, 32.0, 64.0);
-            left.rect(0.0, 0.0, 32.0, 64.0);
-            canvas.clip_path(&left, FillRule::NonZero);
-            canvas.end_layer();
-
-            assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
-            if color_only_pass {
-                // End the sibling's initial clear-only pass before it needs stencil.
-                canvas.with_render_target(RenderTarget::Screen, |_| {});
-            }
-            let mut sides = Path::new();
-            sides.rect(1.0, 4.0, 8.0, 55.0);
-            sides.rect(55.0, 4.0, 8.0, 55.0);
-            canvas.fill_path(&sides, &red());
-            canvas.end_layer();
-        });
-        assert_eq!(px(&out, 4, 32), RED);
-        assert_eq!(px(&out, 58, 32), RED);
-        assert_eq!(
-            px(&out, 16, 32),
-            WHITE,
-            "old clip between the bars, color-only pass {color_only_pass}"
-        );
-        assert_eq!(px(&out, 48, 32), WHITE);
-    }
 }
 
 /// Clearing the whole target is a raw write, as `clearRect` is in Canvas 2D: it
