@@ -906,3 +906,21 @@ fn a_png_glyph_drawn_through_a_transform_is_baked_at_its_device_size() {
     let (_, image_id) = only_rendered_glyph(&canvas);
     assert!(flags(&canvas, image_id).contains(ImageFlags::NEAREST));
 }
+
+/// Under a mirroring transform a PNG glyph's triangles keep facing the viewer; the renderers
+/// cull the ones that face away.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn a_mirrored_png_glyph_keeps_its_winding() {
+    let font = test_fonts::png_glyph_font();
+    // Twice the signed area of the quad's first triangle: top left, bottom right, top right.
+    let winding = |transform: Transform2D| {
+        let (_, [a, c, b]) = draw_png_glyph(&font, 24.0, (10.0, 40.0), transform);
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let mut mirrored = Transform2D::scaling(-1.0, 1.0);
+    mirrored.translate(500.0, 0.0);
+    let upright = winding(Transform2D::identity());
+    assert!(upright != 0.0);
+    assert_eq!(winding(mirrored).signum(), upright.signum());
+}

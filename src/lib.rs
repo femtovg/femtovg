@@ -2037,6 +2037,7 @@ where
     /// Draws the quads of `draw_commands` through `transform`; the paint keeps the canvas transform.
     fn draw_glyph_quads(&mut self, draw_commands: GlyphDrawCommands, paint: &Paint, transform: Transform2D) {
         let paint_transform = self.state().transform;
+        let mirrored = transform[0] * transform[3] - transform[1] * transform[2] < 0.0;
         let create_vertices = |quads: &Vec<text::Quad>| {
             let mut verts = Vec::with_capacity(quads.len() * 6);
 
@@ -2057,6 +2058,13 @@ where
                 verts.push(Vertex::new(p0, p1, quad.s0, quad.t0));
                 verts.push(Vertex::new(p6, p7, quad.s0, quad.t1));
                 verts.push(Vertex::new(p4, p5, quad.s1, quad.t1));
+                if mirrored {
+                    // A mirroring transform turns the triangles to face away, and the
+                    // renderers cull those: wind them the other way.
+                    let count = verts.len();
+                    verts.swap(count - 5, count - 4);
+                    verts.swap(count - 2, count - 1);
+                }
             }
             verts
         };
