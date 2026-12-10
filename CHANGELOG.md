@@ -20,6 +20,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
+  of the layer that used it before. Its fills drew only where the old clip was.
 - `Canvas::clear_rect` on OpenGL stores the premultiplied color, as the WGPU
   renderer does. A translucent clear stored the straight color, which drew too
   bright when the target was composited (rgba(128, 128, 128, 0.5) over white
