@@ -254,8 +254,11 @@ where
     /// has been recorded.
     pub(crate) fn release_transient_image(&mut self, id: ImageId) {
         // The pool may hand the image to the next layer; clip state from a
-        // discarded layer's store must not follow it there.
-        self.forget_clip_target(RenderTarget::Image(id));
+        // discarded layer's store must not follow it there. The renderer may still
+        // hold the plane in the store's stencil until a command disarms it.
+        if self.forget_clip_target(RenderTarget::Image(id)) {
+            self.stale_clip_stores.insert(id);
+        }
         self.transients.release(&self.images, id);
     }
 

@@ -175,7 +175,9 @@ where
             .is_some_and(|plane| plane.count != 0)
     }
 
-    pub(crate) fn forget_clip_target(&mut self, target: RenderTarget) {
+    /// Drops the clips taken on `target`; true when it had a plane, whose clip the
+    /// renderer's stencil may still hold: dropping clips only marks a plane dirty.
+    pub(crate) fn forget_clip_target(&mut self, target: RenderTarget) -> bool {
         let removed: Vec<usize> = self
             .clip_stack
             .iter()
@@ -188,7 +190,7 @@ where
             }
             self.clip_stack.retain(|entry| entry.target != target);
         }
-        self.clip_planes.remove(&target);
+        self.clip_planes.remove(&target).is_some()
     }
 
     /// Intersects the clip region with `path` under the current transform,
