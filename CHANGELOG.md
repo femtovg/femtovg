@@ -22,6 +22,9 @@ All notable changes to this project will be documented in this file.
 
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
+- Antialiased fills keep their edge at acute convex corners and no longer
+  draw spikes where a flattened curve doubles back. Thin compound fills such
+  as rings use the coverage mask up to the two-pixel threshold.
 - `Canvas::clear_rect` on OpenGL stores the premultiplied color, as the WGPU
   renderer does. A translucent clear stored the straight color, which drew too
   bright when the target was composited (rgba(128, 128, 128, 0.5) over white

@@ -93,7 +93,7 @@ impl AxisTurns {
 }
 
 /// An outline's mean width under a fill rule (see [`PathCache::mean_width`])
-/// and whether each of its contours is convex.
+/// and whether it draws with the single convex contour's half fringe.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OutlineWidth {
     pub(crate) mean: f32,
@@ -178,8 +178,74 @@ impl Contour {
         points.iter().all(|p| (p.pos - origin).cross(axis).abs() <= 1.0 / 256.0)
     }
 
+    fn bounds(&self, points: &[Point]) -> Bounds {
+        let mut b = Bounds::default();
+        if !self.degenerate {
+            for p in &points[self.point_range.clone()] {
+                b.minx = b.minx.min(p.pos.x);
+                b.maxx = b.maxx.max(p.pos.x);
+                b.miny = b.miny.min(p.pos.y);
+                b.maxy = b.maxy.max(p.pos.y);
+            }
+        }
+        b
+    }
+
+    fn crossings_at<'a>(edges: impl Iterator<Item = (&'a Point, &'a Point)>, x: f32, y: f32) -> (i32, u32) {
+        let (mut winding, mut crossings) = (0, 0);
+        for (p0, p1) in edges {
+            if p0.pos.y <= y {
+                if p1.pos.y > y && Point::is_left(p0, p1, x, y) > 0.0 {
+                    winding += 1;
+                    crossings += 1;
+                }
+            } else if p1.pos.y <= y && Point::is_left(p0, p1, x, y) < 0.0 {
+                winding -= 1;
+                crossings += 1;
+            }
+        }
+        (winding, crossings)
+    }
+
     fn point_count(&self) -> usize {
         self.point_range.end - self.point_range.start
+    }
+
+    /// The inside of a convex fringe is the fan's rim. Emit both from the
+    /// same inset, so they meet even at the tip of a sliver.
+    fn expand_convex_fill(&mut self, points: &[Point], half_fringe: f32) {
+        self.fill.reserve(self.point_count());
+        self.stroke.reserve((self.point_count() + self.bevel + 1) * 2);
+        for (prev, point) in self.point_pairs(points) {
+            if point.flags.contains(PointFlags::BEVEL) {
+                let before = prev.dpos.orthogonal() * half_fringe;
+                let after = point.dpos.orthogonal() * half_fringe;
+                let mut rim = point.pos + point.dmpos * half_fringe;
+                let (mut inner0, mut inner1) = (point.pos + before, point.pos + after);
+                if !point.flags.contains(PointFlags::INNERBEVEL) {
+                    // Intersect the two inset lines. At a near reversal, roundoff in the
+                    // normals used for INNERBEVEL can admit a miter past the shorter edge.
+                    let offset = (point.dpos - prev.dpos) * (half_fringe / prev.dpos.cross(point.dpos));
+                    if offset.x.hypot(offset.y) <= 0.5 * prev.len.min(point.len) {
+                        rim = point.pos + offset;
+                        (inner0, inner1) = (rim, rim);
+                    }
+                }
+                self.fill.push(Vertex::pos(rim, 0.5, 1.0));
+                self.stroke.extend([
+                    Vertex::pos(inner0, 0.5, 1.0),
+                    Vertex::pos(point.pos - before, 1.0, 1.0),
+                    Vertex::pos(inner1, 0.5, 1.0),
+                    Vertex::pos(point.pos - after, 1.0, 1.0),
+                ]);
+            } else {
+                let offset = point.dmpos * half_fringe;
+                let inset = Vertex::pos(point.pos + offset, 0.5, 1.0);
+                self.fill.push(inset);
+                self.stroke.extend([inset, Vertex::pos(point.pos - offset, 1.0, 1.0)]);
+            }
+        }
+        self.stroke.extend_from_within(..2);
     }
 
     /// Reverses a contour whose points know the edge that leaves each one:
@@ -435,18 +501,9 @@ impl PathCache {
     /// out, as [`Self::expand_fill`] leaves it: the mask is of what the fill
     /// would draw.
     pub(crate) fn outlines(&mut self, fill_rule: FillRule) -> impl Iterator<Item = Vec<[f32; 2]>> + '_ {
-        let reverse: Vec<bool> = if fill_rule == FillRule::EvenOdd && self.contours.len() > 1 {
-            let hole = self.hole_contours(fill_rule);
-            // As `expand_fill` winds them: what is filled as `polygon_area`
-            // calls positive (own -1), a hole the other way.
-            self.contour_sides()
-                .iter()
-                .zip(hole)
-                .map(|(&(_, _, own), hole)| own == if hole { -1 } else { 1 })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        if fill_rule == FillRule::EvenOdd {
+            self.ensure_contour_sides();
+        }
         let cache = &*self;
         let drawn = cache
             .contours
@@ -456,7 +513,13 @@ impl PathCache {
         drawn.map(move |(i, contour)| {
             let points = cache.points[contour.point_range.clone()].iter();
             let outline = points.map(|point| [point.pos.x, point.pos.y]);
-            if reverse.get(i) == Some(&true) {
+            // Wind the solid and hole boundaries in opposite directions for the area rasterizer.
+            let reverse = fill_rule == FillRule::EvenOdd
+                && cache.contour_sides.as_ref().is_some_and(|sides| {
+                    let (_, crossings, own) = sides[i];
+                    own == if crossings % 2 == 1 { -1 } else { 1 }
+                });
+            if reverse {
                 outline.rev().collect()
             } else {
                 outline.collect()
@@ -469,24 +532,18 @@ impl PathCache {
     /// radius. Each contour adds the area inside it, or takes it off if it
     /// bounds a hole, however it is wound. A degenerate contour, of which the
     /// fill draws nothing, adds no perimeter either, and a path of them alone
-    /// has no width to measure: it fills nothing, and needs no mask. Each
-    /// contour is convex when it turns the same way at every point and back
-    /// twice along each axis, as [`Self::calculate_joins`] finds once the
-    /// contours are oriented. Worked out once a cache, which a path keeps
-    /// while its transform does.
+    /// has no width to measure. Only a single convex contour draws with the
+    /// narrower half fringe. It turns the same way at every point and back
+    /// twice along each axis, as [`Self::calculate_joins`] finds after orientation.
     pub(crate) fn mean_width(&mut self, fill_rule: FillRule) -> OutlineWidth {
         if let Some((rule, width)) = self.mean_width {
             if rule == fill_rule {
                 return width;
             }
         }
-        // One contour bounds no hole: no need to ask which do.
-        let hole = if self.contours.len() > 1 {
-            self.hole_contours(fill_rule)
-        } else {
-            Vec::new()
-        };
-        let (mut area, mut perimeter, mut convex) = (0.0, 0.0, true);
+        self.ensure_contour_sides();
+        let (mut area, mut perimeter) = (0.0, 0.0);
+        let mut convex = self.contours.len() == 1;
         for (i, contour) in self.contours.iter().enumerate() {
             let points = &self.points[contour.point_range.clone()];
             let (Some(first), Some(last)) = (points.first(), points.last()) else {
@@ -507,15 +564,21 @@ impl PathCache {
                 // Each point knows the length of the edge that leaves it.
                 perimeter += point.len;
                 from = to;
-                let cross = leaving.cross(point.dpos);
-                left += usize::from(cross > 0.0);
-                right += usize::from(cross < 0.0);
-                x.add(point.dpos.x);
-                y.add(point.dpos.y);
-                leaving = point.dpos;
+                if convex {
+                    let cross = leaving.cross(point.dpos);
+                    left += usize::from(cross > 0.0);
+                    right += usize::from(cross < 0.0);
+                    x.add(point.dpos.x);
+                    y.add(point.dpos.y);
+                    leaving = point.dpos;
+                }
             }
             convex &= (left == points.len() || right == points.len()) && x.total() == 2 && y.total() == 2;
-            area += if hole.get(i) == Some(&true) {
+            area += if self
+                .contour_sides
+                .as_ref()
+                .is_some_and(|sides| Self::is_hole(sides[i], fill_rule))
+            {
                 -twice.abs()
             } else {
                 twice.abs()
@@ -827,79 +890,147 @@ impl PathCache {
     /// of each contour's first edge, plus the contour's own orientation sign,
     /// computed once per cache. A contour whose box misses the sample point
     /// cannot wind around it (its crossings of the ray cancel), so only
-    /// overlapping boxes are walked: near-linear for the usual
-    /// many-disjoint-contours path. A degenerate contour draws nothing, so
-    /// it gets an empty box and counts nowhere: a sliver within the band
+    /// samples inside the box can contribute. A degenerate contour draws
+    /// nothing and counts nowhere: a sliver within the band
     /// could otherwise wind once around a sample point on its line and turn
     /// the contour that owns the point inside out.
-    fn contour_sides(&mut self) -> &[(i32, u32, i32)] {
-        if self.contour_sides.is_none() {
-            let n = self.contours.len();
-            let boxes: Vec<Bounds> = self
-                .contours
-                .iter()
-                .map(|contour| {
-                    let mut b = Bounds::default();
-                    if contour.degenerate {
-                        return b;
-                    }
-                    for point in &self.points[contour.point_range.clone()] {
-                        b.minx = b.minx.min(point.pos.x);
-                        b.miny = b.miny.min(point.pos.y);
-                        b.maxx = b.maxx.max(point.pos.x);
-                        b.maxy = b.maxy.max(point.pos.y);
-                    }
-                    b
-                })
-                .collect();
-            let sides = (0..n)
-                .map(|i| {
-                    let points = &self.points[self.contours[i].point_range.clone()];
-                    if n < 2 || points.len() < 3 {
-                        return (0, 0, 0);
-                    }
-                    let (a, b) = (points[0].pos, points[1].pos);
-                    let (x, y) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-                    // `is_left` winds the orientation `polygon_area` calls positive as -1.
-                    let own = if Contour::polygon_area(points) > 0.0 { -1 } else { 1 };
-                    let (mut winding, mut crossings) = (0i32, 0u32);
-                    for (j, contour) in self.contours.iter().enumerate() {
-                        if j == i || !boxes[j].contains(x, y) {
-                            continue;
-                        }
-                        for (p0, p1) in contour.point_pairs(&self.points) {
-                            if p0.pos.y <= y {
-                                if p1.pos.y > y && Point::is_left(p0, p1, x, y) > 0.0 {
-                                    winding += 1;
-                                    crossings += 1;
-                                }
-                            } else if p1.pos.y <= y && Point::is_left(p0, p1, x, y) < 0.0 {
-                                winding -= 1;
-                                crossings += 1;
-                            }
-                        }
-                    }
-                    (winding, crossings, own)
-                })
-                .collect();
-            self.contour_sides = Some(sides);
+    fn ensure_contour_sides(&mut self) {
+        if self.contours.len() > 1 && self.contour_sides.is_none() {
+            let boxes: Vec<_> = self.contours.iter().map(|c| c.bounds(&self.points)).collect();
+            // On small paths the direct scan costs less than building an index of the rays.
+            self.contour_sides = Some(if self.contours.len() < 48 {
+                self.direct_contour_sides(&boxes)
+            } else {
+                self.indexed_contour_sides(&boxes)
+            });
         }
-        self.contour_sides.as_deref().unwrap_or(&[])
     }
 
-    /// For each contour, whether the region just inside it is unfilled under
-    /// `fill_rule` - a hole boundary. A path with one contour has none.
-    fn hole_contours(&mut self, fill_rule: FillRule) -> Vec<bool> {
-        if self.contours.len() < 2 {
-            return vec![false; self.contours.len()];
-        }
-        self.contour_sides()
-            .iter()
-            .map(|&(winding, crossings, own)| match fill_rule {
-                FillRule::NonZero => own != 0 && winding + own == 0,
-                FillRule::EvenOdd => own != 0 && crossings % 2 == 1,
+    fn direct_contour_sides(&self, boxes: &[Bounds]) -> Vec<(i32, u32, i32)> {
+        let n = self.contours.len();
+        (0..n)
+            .map(|i| {
+                let points = &self.points[self.contours[i].point_range.clone()];
+                if points.len() < 3 {
+                    return (0, 0, 0);
+                }
+                let (a, b) = (points[0].pos, points[1].pos);
+                let (x, y) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                // `is_left` winds the orientation `polygon_area` calls positive as -1.
+                let own = if Contour::polygon_area(points) > 0.0 { -1 } else { 1 };
+                let (mut winding, mut crossings) = (0i32, 0u32);
+                for (j, contour) in self.contours.iter().enumerate() {
+                    if j == i || !boxes[j].contains(x, y) {
+                        continue;
+                    }
+                    let (w, c) = Contour::crossings_at(contour.point_pairs(&self.points), x, y);
+                    winding += w;
+                    crossings += c;
+                }
+                (winding, crossings, own)
             })
             .collect()
+    }
+
+    fn indexed_contour_sides(&self, boxes: &[Bounds]) -> Vec<(i32, u32, i32)> {
+        let mut sides = vec![(0, 0, 0); self.contours.len()];
+        let mut samples = Vec::with_capacity(self.contours.len());
+        for (i, contour) in self.contours.iter().enumerate() {
+            let points = &self.points[contour.point_range.clone()];
+            if points.len() < 3 {
+                continue;
+            }
+            let (a, b) = (points[0].pos, points[1].pos);
+            let (x, y) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+            sides[i].2 = if Contour::polygon_area(points) > 0.0 { -1 } else { 1 };
+            if !x.is_nan() && !y.is_nan() {
+                samples.push((y, x, i));
+            }
+        }
+        let extent = Bounds::from_points(samples.iter().map(|&(y, x, _)| (x, y)));
+        let by_x = extent.maxx - extent.minx > extent.maxy - extent.miny;
+        if by_x {
+            for (y, x, _) in &mut samples {
+                std::mem::swap(y, x);
+            }
+        }
+        samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+        // If most boxes contain all ray origins, the spatial index cannot reject
+        // those pairs. Coincident origins can still share their winding test.
+        if samples.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1).count() > samples.len() / 2
+            && boxes
+                .iter()
+                .filter(|b| b.contains(extent.minx, extent.miny) && b.contains(extent.maxx, extent.maxy))
+                .count()
+                > boxes.len() / 2
+        {
+            return self.direct_contour_sides(boxes);
+        }
+
+        // Adjacent coastline or glyph edges usually occupy a narrow band. A ray
+        // outside a block's vertical extent cannot cross any of its edges.
+        const EDGES_PER_BLOCK: usize = 32;
+        let mut blocks = Vec::new();
+        for (j, contour) in self.contours.iter().enumerate() {
+            if contour.degenerate {
+                continue;
+            }
+            let b = &boxes[j];
+            let (lo, hi) = if by_x { (b.minx, b.maxx) } else { (b.miny, b.maxy) };
+            let start = samples.partition_point(|s| s.0 < lo);
+            let end = start + samples[start..].partition_point(|s| s.0 <= hi);
+            let points = &self.points[contour.point_range.clone()];
+            blocks.clear();
+            if points.len() > EDGES_PER_BLOCK {
+                let mut previous = points.last().unwrap();
+                for block in points.chunks(EDGES_PER_BLOCK) {
+                    let mut low = previous.pos.y;
+                    let mut high = low;
+                    for point in block {
+                        low = low.min(point.pos.y);
+                        high = high.max(point.pos.y);
+                    }
+                    blocks.push((low, high, previous, block));
+                    previous = block.last().unwrap();
+                }
+            }
+            for group in samples[start..end].chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+                let (first, second, owner) = group[0];
+                let (x, y) = if by_x { (first, second) } else { (second, first) };
+                if !b.contains(x, y) || (group.len() == 1 && owner == j) {
+                    continue;
+                }
+                let (winding, crossings) = if blocks.is_empty() {
+                    Contour::crossings_at(contour.point_pairs(&self.points), x, y)
+                } else {
+                    let mut total = (0, 0);
+                    for &(low, high, previous, block) in &blocks {
+                        if low <= y && y < high {
+                            let edges = std::iter::once(previous).chain(block).zip(block);
+                            let (w, c) = Contour::crossings_at(edges, x, y);
+                            total.0 += w;
+                            total.1 += c;
+                        }
+                    }
+                    total
+                };
+                for &(_, _, i) in group {
+                    if i != j {
+                        sides[i].0 += winding;
+                        sides[i].1 += crossings;
+                    }
+                }
+            }
+        }
+        sides
+    }
+
+    fn is_hole((winding, crossings, own): (i32, u32, i32), fill_rule: FillRule) -> bool {
+        match fill_rule {
+            FillRule::NonZero => own != 0 && winding + own == 0,
+            FillRule::EvenOdd => own != 0 && crossings % 2 == 1,
+        }
     }
 
     pub(crate) fn expand_fill(
@@ -915,7 +1046,7 @@ impl PathCache {
         // fill rule, so the fringe must extrude away from it. Sampled at the
         // midpoint of each contour's first edge, which is adjacent to its
         // interior, against every other contour of the path.
-        let hole = self.hole_contours(fill_rule);
+        self.ensure_contour_sides();
 
         // Every offset below is taken along a point's miter vector, and that
         // vector's direction follows the order the contour's points are in. A
@@ -936,7 +1067,11 @@ impl PathCache {
         // lands in the fill on the far side of the edge rather than in the
         // hole - nanovg's NVG_SOLID / NVG_HOLE distinction, derived here from
         // the winding the caller authored instead of declared.
-        for (contour, is_hole) in self.contours.iter_mut().zip(hole) {
+        for (i, contour) in self.contours.iter_mut().enumerate() {
+            let is_hole = self
+                .contour_sides
+                .as_ref()
+                .is_some_and(|sides| Self::is_hole(sides[i], fill_rule));
             let points = &mut self.points[contour.point_range.clone()];
             contour.reversed = !contour.degenerate && (Contour::polygon_area(points) < 0.0) != is_hole;
             if contour.reversed {
@@ -944,7 +1079,7 @@ impl PathCache {
             }
         }
 
-        self.calculate_joins(fringe_width, line_join, miter_limit);
+        self.calculate_joins::<true>(fringe_width, line_join, miter_limit);
 
         let convex = self.is_convex();
 
@@ -952,6 +1087,10 @@ impl PathCache {
             contour.stroke.clear();
             contour.fill.clear();
             if contour.degenerate {
+                continue;
+            }
+            if convex && has_fringe {
+                contour.expand_convex_fill(&self.points, 0.5 * fringe_width);
                 continue;
             }
 
@@ -1007,13 +1146,7 @@ impl PathCache {
                 let rw = fringe_width - woff;
                 let ru = 1.0;
 
-                let (lw, lu) = if convex {
-                    // Create only half a fringe for convex shapes so that
-                    // the shape can be rendered without stenciling.
-                    (woff, 0.5)
-                } else {
-                    (fringe_width + woff, 0.0)
-                };
+                let (lw, lu) = (fringe_width + woff, 0.0);
 
                 for (p0, p1) in contour.point_pairs(&self.points) {
                     if p1.flags.contains(PointFlags::BEVEL | PointFlags::INNERBEVEL) {
@@ -1059,7 +1192,7 @@ impl PathCache {
         // Disable the gradient used for antialiasing when antialiasing is not enabled.
         let (u0, u1) = if fringe_width == 0.0 { (0.5, 0.5) } else { (0.0, 1.0) };
 
-        self.calculate_joins(stroke_width, line_join, stroke.miter_limit);
+        self.calculate_joins::<false>(stroke_width, line_join, stroke.miter_limit);
 
         for contour in &mut self.contours {
             contour.stroke.clear();
@@ -1188,7 +1321,7 @@ impl PathCache {
         }
     }
 
-    fn calculate_joins(&mut self, stroke_width: f32, line_join: LineJoin, miter_limit: f32) {
+    fn calculate_joins<const FILL: bool>(&mut self, stroke_width: f32, line_join: LineJoin, miter_limit: f32) {
         let inv_stroke_width = if stroke_width > 0.0 { 1.0 / stroke_width } else { 0.0 };
 
         for contour in &mut self.contours {
@@ -1214,9 +1347,15 @@ impl PathCache {
                 // Calculate extrusions
                 p1.dmpos = (dlpos0 + dlpos1) * 0.5;
                 let dmr2 = p1.dmpos.mag2();
+                let past_miter_limit = dmr2 * miter_limit * miter_limit < 1.0;
 
                 if dmr2 > 0.000_001 {
-                    let scale = (1.0 / dmr2).min(600.0);
+                    let mut scale = (1.0 / dmr2).min(600.0);
+                    // A turn inside a flattened curve has no authored corner to bevel.
+                    // Bound its fill fringe when the curve doubles back on itself.
+                    if FILL && past_miter_limit && !p1.flags.contains(PointFlags::CORNER) {
+                        scale = scale.min(miter_limit / dmr2.sqrt());
+                    }
 
                     p1.dmpos *= scale;
                 }
@@ -1250,10 +1389,7 @@ impl PathCache {
                 #[allow(clippy::collapsible_if)]
                 // Check to see if the corner needs to be beveled.
                 if p1.flags.contains(PointFlags::CORNER) {
-                    if (dmr2 * miter_limit * miter_limit) < 1.0
-                        || line_join == LineJoin::Bevel
-                        || line_join == LineJoin::Round
-                    {
+                    if past_miter_limit || line_join == LineJoin::Bevel || line_join == LineJoin::Round {
                         p1.flags |= PointFlags::BEVEL;
                     }
                 }
@@ -1511,6 +1647,37 @@ mod tests {
         pub(super) static BEZIER_PIECES: Cell<usize> = const { Cell::new(0) };
     }
 
+    #[test]
+    fn indexed_winding_matches_the_direct_scan() {
+        let mut path = Path::new();
+        // Mix distinct and coincident first-edge midpoints, reversed edges, touching
+        // corners, and open and degenerate contours on the same scanlines.
+        for i in 0..160 {
+            let x = ((i % 9) * 3) as f32;
+            let y = ((i % 5) * 2) as f32;
+            path.move_to(x, y);
+            path.line_to(x + 6.0, y);
+            match i % 4 {
+                0 => path.line_to(x + 3.0, y + 6.0),
+                1 => path.line_to(x + 3.0, y - 6.0),
+                2 => path.line_to(x + 9.0, y),
+                _ => path.line_to(x, y + 2.0),
+            }
+            if i % 3 == 0 {
+                path.close();
+            }
+        }
+        // Include edges on both sides of a block boundary, and the closing edge.
+        path.move_to(0.0, -4.0);
+        for x in 1..70 {
+            path.line_to(x as f32, if x % 2 == 0 { 16.0 } else { -4.0 });
+        }
+        path.close();
+        let cache = PathCache::new(path.verbs(), &Transform2D::identity(), 0.25, 0.01);
+        let boxes: Vec<_> = cache.contours.iter().map(|c| c.bounds(&cache.points)).collect();
+        assert_eq!(cache.indexed_contour_sides(&boxes), cache.direct_contour_sides(&boxes));
+    }
+
     fn pieces_flattening(path: &Path, transform: &Transform2D) -> usize {
         BEZIER_PIECES.with(|pieces| pieces.set(0));
         PathCache::new(path.verbs(), transform, 0.25, 0.01);
@@ -1684,6 +1851,99 @@ mod tests {
             "the fill has to reverse this contour for the test to mean anything"
         );
         assert_eq!(snapshot(&cache), before);
+    }
+
+    #[test]
+    fn a_curve_reversal_keeps_the_fill_fringe_near_the_outline() {
+        // The last cubic runs past the start point and turns back to it.
+        let mut path = Path::new();
+        path.move_to(252.0, 465.0);
+        path.bezier_to(218.0, 465.0, 218.0, 535.0, 252.0, 535.0);
+        path.bezier_to(278.0, 535.0, 285.0, 500.0, 272.0, 478.0);
+        path.bezier_to(260.0, 460.0, 242.0, 465.0, 252.0, 465.0);
+        path.close();
+        let transform = Transform2D::new(0.390625, 0.0, 0.0, 0.390625, 30.0, -70.0);
+        let mut cache = PathCache::new(path.verbs(), &transform, 0.125, 0.01);
+        assert!(cache
+            .points
+            .windows(2)
+            .any(|p| { !p[1].flags.contains(PointFlags::CORNER) && p[0].dpos.dot(p[1].dpos) < -0.9 }));
+        cache.expand_fill(1.0, LineJoin::Miter, 2.4, FillRule::NonZero);
+        let contour = &cache.contours[0];
+        for vertex in contour.fill.iter().chain(&contour.stroke) {
+            let pos = Position {
+                x: vertex.x,
+                y: vertex.y,
+            };
+            assert!(
+                cache
+                    .points
+                    .iter()
+                    .any(|p| (pos - p.pos).mag2() <= (1.5_f32 * 2.4).powi(2)),
+                "vertex {pos:?} extends beyond the fringe's miter limit"
+            );
+        }
+    }
+
+    #[test]
+    fn an_acute_convex_fill_insets_both_edges_and_bevels_the_outside() {
+        // Both end angles are below the historical 4.7 degree miter cap.
+        for scale in [1.0, 2.0, 4.0] {
+            let mut path = Path::new();
+            path.move_to(-10.0, 130.0);
+            path.line_to(470.0, 130.0);
+            path.line_to(230.0, 133.0);
+            path.close();
+            let transform = Transform2D::new(scale, 0.0, 0.0, scale, 0.25, 0.25);
+            let mut cache = PathCache::new(path.verbs(), &transform, 0.25, 0.01);
+            cache.expand_fill(1.0, LineJoin::Miter, 2.4, FillRule::NonZero);
+            assert!(cache.is_convex());
+            let contour = &cache.contours[0];
+            // Each fan corner is the intersection of two half-pixel insets.
+            for vertex in &contour.fill {
+                let pos = Position {
+                    x: vertex.x,
+                    y: vertex.y,
+                };
+                assert!(cache.contains_point(pos.x, pos.y, FillRule::NonZero));
+                let inset_edges = contour
+                    .point_pairs(&cache.points)
+                    .filter(|(a, b)| (Position::segment_distance(pos, a.pos, b.pos) - 0.25).abs() < 0.001)
+                    .count();
+                assert_eq!(inset_edges, 2, "fan corner at {pos:?}");
+            }
+            // Each tip's two outer endpoints lie half a pixel from the tip;
+            // extending the outer miter would run past it by 80 pixels.
+            for tip_x in [-10.0, 470.0] {
+                let tip = Position {
+                    x: tip_x * scale + 0.25,
+                    y: 130.0 * scale + 0.25,
+                };
+                let outer = |dy: f32| {
+                    contour.stroke.iter().any(|v| {
+                        v.u == 1.0
+                            && (v.y - tip.y) * dy > 0.0
+                            && ((Position { x: v.x, y: v.y } - tip).mag2() - 0.25).abs() < 0.001
+                    })
+                };
+                assert!(outer(-1.0) && outer(1.0), "missing outer bevel at {tip:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nearly_retraced_convex_tip_keeps_its_inset_on_the_path() {
+        let mut path = Path::new();
+        path.move_to(-323_341_280.0, -5_417_486.5);
+        path.line_to(0.0, 0.0);
+        path.line_to(-158_655_330.0, -2_658_223.0);
+        path.close();
+        let mut cache = PathCache::new(path.verbs(), &Transform2D::identity(), 0.25, 0.01);
+        cache.expand_fill(1.0, LineJoin::Miter, 2.4, FillRule::NonZero);
+        assert!(cache.is_convex());
+        for vertex in &cache.contours[0].fill {
+            assert!(cache.bounds.contains(vertex.x, vertex.y), "inset at {vertex:?}");
+        }
     }
 
     #[test]
