@@ -97,18 +97,6 @@ pub struct CoverageMasks {
 }
 
 impl CoverageMasks {
-    /// Adds a closed contour's edges.
-    pub(crate) fn contour(&mut self, points: &[[f32; 2]]) {
-        let Some(&last) = points.last() else {
-            return;
-        };
-        let mut from = last;
-        for &to in points {
-            self.edge(from, to);
-            from = to;
-        }
-    }
-
     /// Adds a triangle strip as its triangles, each wound the same way: under the nonzero
     /// rule their union is covered once, however they overlap.
     pub(crate) fn strip(&mut self, vertices: &[Vertex]) {
@@ -125,7 +113,8 @@ impl CoverageMasks {
         }
     }
 
-    fn edge(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2]) {
+    /// Adds one edge of a closed contour.
+    pub(crate) fn edge(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2]) {
         // A horizontal edge sweeps no area to its right.
         if y0 != y1 && x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
             self.edges.push([x0, y0, x1, y1]);

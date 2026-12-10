@@ -175,6 +175,22 @@ pub struct FontTexture {
     last_used: u64,
     // The glyphs in the texture, forgotten when it starts over.
     glyphs: Vec<RenderedGlyphId>,
+    // A cell the texture had no room for: it has none for one as wide and as tall either,
+    // which saves walking a full texture's skyline for every new glyph.
+    refused: Option<(usize, usize)>,
+}
+
+impl FontTexture {
+    fn add_rect(&mut self, width: usize, height: usize) -> Option<(usize, usize)> {
+        if self.refused.is_some_and(|(w, h)| width >= w && height >= h) {
+            return None;
+        }
+        let placed = self.atlas.add_rect(width, height);
+        if placed.is_none() && self.refused.is_none_or(|(w, h)| width * height < w * h) {
+            self.refused = Some((width, height));
+        }
+        placed
+    }
 }
 
 /// `TextContext` provides functionality for text processing in femtovg.
@@ -789,10 +805,11 @@ impl GlyphAtlas {
                     padding as f32 + line_width_offset - rendered_bearing_x + shift,
                     padding as f32 + line_width_offset + rendered_bearing_y,
                 ]);
-                let mut cache = crate::path::PathCache::new(path.verbs(), &to_cell, canvas.tess_tol, canvas.dist_tol);
                 let masks = masks.entry(dst_image_id).or_default();
                 let first = masks.edges.len();
                 if mode == RenderMode::Stroke {
+                    let mut cache =
+                        crate::path::PathCache::new(path.verbs(), &to_cell, canvas.tess_tol, canvas.dist_tol);
                     let stroke = StrokeSettings {
                         line_width,
                         ..Default::default()
@@ -802,9 +819,10 @@ impl GlyphAtlas {
                         masks.strip(&contour.stroke);
                     }
                 } else {
-                    for contour in cache.outlines(FillRule::NonZero) {
-                        masks.contour(&contour);
-                    }
+                    let (tess_tol, dist_tol) = (canvas.tess_tol, canvas.dist_tol);
+                    crate::path::outline_edges(path.verbs(), &to_cell, tess_tol, dist_tol, |from, to| {
+                        masks.edge(from, to);
+                    });
                 }
                 // The whole cell is written, its margin too: a texture that started over
                 // still holds what was there before.
@@ -1049,7 +1067,6 @@ impl GlyphAtlas {
             .filter(|(_, texture)| texture.color == color)
             .find_map(|(index, texture)| {
                 texture
-                    .atlas
                     .add_rect(width, height)
                     .map(|loc| (index, texture.image_id, loc))
             });
@@ -1076,6 +1093,7 @@ impl GlyphAtlas {
                 rendered_glyphs.remove(&glyph);
             }
             texture.atlas.reset(TEXTURE_SIZE, TEXTURE_SIZE);
+            texture.refused = None;
             texture.last_used = frame;
             let loc = texture
                 .atlas
@@ -1116,6 +1134,7 @@ impl GlyphAtlas {
             color,
             last_used: frame,
             glyphs: Vec::new(),
+            refused: None,
         });
         Ok((glyph_textures.len() - 1, image_id, loc))
     }

@@ -29,6 +29,8 @@ use gl_texture::GlTexture;
 mod framebuffer;
 use framebuffer::Framebuffer;
 
+mod coverage;
+
 mod uniform_array;
 use uniform_array::UniformArray;
 
@@ -74,6 +76,10 @@ pub struct OpenGl {
     // Blurs run every frame, so a skipped one logs once, not per frame.
     warned_blur_skipped: bool,
     coverage_scratch: (crate::clip::Coverage, Vec<u8>),
+    // The coverage masks' GPU draws, built on the first frame with masks; `Some(None)` where
+    // the context cannot do them and the masks are rasterized on the CPU.
+    coverage: Option<Option<coverage::CoveragePass>>,
+    cpu_coverage_masks: bool,
 }
 
 /// The texture parameters a blur's first draw reads an image target
@@ -232,6 +238,8 @@ impl OpenGl {
             screen_copy: None,
             warned_blur_skipped: false,
             coverage_scratch: Default::default(),
+            coverage: None,
+            cpu_coverage_masks: false,
         };
 
         unsafe {
@@ -1231,19 +1239,51 @@ impl OpenGl {
 
     /// Scissors the draws that follow to `bounds` - x, y, width and height
     /// from the target's top left - or lifts the scissor.
-    /// Writes a command's coverage masks into their image.
-    fn coverage_masks(&mut self, images: &mut ImageStore<GlTexture>, image: ImageId, masks: &super::CoverageMasks) {
-        let Some(image) = images.get_mut(image) else {
-            return;
-        };
-        let (scratch, mask) = &mut self.coverage_scratch;
-        for cell in &masks.cells {
-            masks.rasterize(cell, scratch, mask);
-            let [x, y, width, height] = cell.rect.map(usize::from);
-            let source = imgref::Img::new(rgb::FromSlice::as_gray(&mask[..]), width, height);
-            if let Err(error) = image.update(&self.context, source.into(), x, y, self.is_opengles_2_0) {
-                log::warn!("femtovg: a coverage mask was not uploaded: {error:?}");
+    /// Whether glyph masks and other coverage masks are rasterized on the CPU and uploaded,
+    /// instead of drawn in two draws for each image a frame. The default is the GPU where the
+    /// context has a half-float render target and instanced draws.
+    pub fn set_cpu_coverage_masks(&mut self, cpu: bool) {
+        self.cpu_coverage_masks = cpu;
+    }
+
+    /// Writes the frame's coverage masks into their images, before anything of the frame is
+    /// drawn: nothing earlier in it reads their texels. Leaves the render target bound.
+    fn coverage_masks(&mut self, images: &mut ImageStore<GlTexture>, commands: &[Command]) {
+        let mut drawn = false;
+        for command in commands {
+            let CommandType::CoverageMasks { image, masks } = &command.cmd_type else {
+                continue;
+            };
+            let Some(image) = images.get_mut(*image) else {
+                continue;
+            };
+            let gpu = !self.cpu_coverage_masks && !self.is_opengles_2_0 && image.info().format() == PixelFormat::Gray8;
+            if gpu {
+                let context = &self.context;
+                let pass = self.coverage.get_or_insert_with(|| {
+                    coverage::CoveragePass::new(context)
+                        .map_err(|error| log::info!("femtovg: coverage masks are rasterized on the CPU: {error:?}"))
+                        .ok()
+                });
+                if let Some(pass) = pass {
+                    pass.draw(image, masks);
+                    drawn = true;
+                    continue;
+                }
             }
+            let (scratch, mask) = &mut self.coverage_scratch;
+            for cell in &masks.cells {
+                masks.rasterize(cell, scratch, mask);
+                let [x, y, width, height] = cell.rect.map(usize::from);
+                let source = imgref::Img::new(rgb::FromSlice::as_gray(&mask[..]), width, height);
+                if let Err(error) = image.update(&self.context, source.into(), x, y, self.is_opengles_2_0) {
+                    log::warn!("femtovg: a coverage mask was not uploaded: {error:?}");
+                }
+            }
+        }
+        if drawn {
+            self.set_target(images, self.current_render_target);
+            self.check_error("coverage masks");
         }
     }
 
@@ -1414,6 +1454,7 @@ impl Renderer for OpenGl {
         verts: &[Vertex],
         commands: Vec<Command>,
     ) {
+        self.coverage_masks(images, &commands);
         self.current_program = 0;
         self.current_program_clips = (false, false);
         self.main_program().bind();
@@ -1480,7 +1521,8 @@ impl Renderer for OpenGl {
             let fans = self.fan_index_buff.map(|_| self.fan_indices.firsts[index]);
 
             match cmd.cmd_type {
-                CommandType::CoverageMasks { image, ref masks } => self.coverage_masks(images, image, masks),
+                // Written before the frame's first draw.
+                CommandType::CoverageMasks { .. } => {}
                 CommandType::ConvexFill { ref params } => self.convex_fill(images, &cmd, fans, params),
                 CommandType::ConcaveFill {
                     ref stencil_params,
