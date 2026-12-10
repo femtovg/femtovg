@@ -26,6 +26,11 @@ All notable changes to this project will be documented in this file.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 
+### Fixed
+
+- wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
+  of the layer that used it before. Its fills drew only where the old clip was.
+
 ## [0.29.1] - 2026-12-05
 
 ### Changed
