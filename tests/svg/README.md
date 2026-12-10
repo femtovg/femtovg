@@ -28,7 +28,8 @@ A pair that every engine renders differently is reported as reference-inconsiste
 
 - `filters`, `masking`, `painting`: pairs written for femtovg pull requests; several adapt WPT `css/compositing`,
   `css/filter-effects` and `css/masking` tests (BSD-3-Clause), the rest is MIT OR Apache-2.0. Each pair moved
-  toward the browsers in recent releases, is still more than 1 % off a browser, or is cited in an issue.
+  toward the browsers in recent releases, is still more than 1 % off a browser, or is cited in an issue. The
+  linear-gradient and mask `color-interpolation` probes adapt resvg tests (MIT OR Apache-2.0).
 - `issues/<N>`: reductions cited in issue #N, MIT OR Apache-2.0. A few adapt resvg tests (MIT OR Apache-2.0);
   `issues/424/shoe_merged.svg` is an SVGenius icon (Apache-2.0).
 

@@ -909,3 +909,62 @@ fn last_clip_popped_with_another_target_current_disarms_the_image_plane() {
         "outside the bowtie, outside the old clip region"
     );
 }
+
+#[test]
+fn a_reused_layer_store_clears_its_previous_stencil_clip() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    for color_only_pass in [false, true] {
+        let out = render_with(&device, &queue, false, &|canvas| {
+            assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
+            let mut left = Path::new();
+            left.rect(0.0, 0.0, 32.0, 64.0);
+            left.rect(0.0, 0.0, 32.0, 64.0);
+            canvas.clip_path(&left, FillRule::NonZero);
+            canvas.end_layer();
+
+            assert!(canvas.begin_layer(&femtovg::LayerEffects::new()));
+            if color_only_pass {
+                // End the sibling's initial clear-only pass before it needs stencil.
+                canvas.with_render_target(RenderTarget::Screen, |_| {});
+            }
+            let mut sides = Path::new();
+            sides.rect(1.0, 4.0, 8.0, 55.0);
+            sides.rect(55.0, 4.0, 8.0, 55.0);
+            canvas.fill_path(&sides, &red());
+            canvas.end_layer();
+        });
+        assert_eq!(px(&out, 4, 32), RED);
+        assert_eq!(px(&out, 58, 32), RED);
+        assert_eq!(
+            px(&out, 16, 32),
+            WHITE,
+            "old clip between the bars, color-only pass {color_only_pass}"
+        );
+        assert_eq!(px(&out, 48, 32), WHITE);
+    }
+}
+
+/// Clearing the whole target is a raw write, as `clearRect` is in Canvas 2D: it
+/// leaves the clip in place for the next frame's draws.
+#[test]
+fn a_full_target_clear_keeps_the_clip() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let frames = common::render_frames(&device, &queue, W, H, Color::white(), 2, |canvas, frame| {
+        if frame == 0 {
+            // Two contours keep the clip off the analytic shape paths.
+            let mut left = Path::new();
+            left.rect(0.0, 0.0, 32.0, 64.0);
+            left.rect(0.0, 0.0, 32.0, 64.0);
+            canvas.clip_path(&left, FillRule::NonZero);
+        } else {
+            canvas.clear_rect(0, 0, W, H, Color::white());
+        }
+        full_red_rect(canvas);
+    });
+    assert_eq!(px(&frames[1], 16, 32), RED);
+    assert_eq!(px(&frames[1], 48, 32), WHITE, "the clip outlives the clear");
+}

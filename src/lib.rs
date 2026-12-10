@@ -457,6 +457,9 @@ pub struct Canvas<T: Renderer> {
     // draws into that target.
     clip_stack: Vec<ClipEntry>,
     clip_planes: HashMap<RenderTarget, ClipPlaneState>,
+    // Pooled stores released with their clip plane armed: the next layer that
+    // takes one disarms it before drawing.
+    stale_clip_stores: HashSet<ImageId>,
     // The coverage masks of the clips that are no box.
     clip_masks: ClipMasks,
     // The coverage masks of thin fills.
@@ -547,6 +550,7 @@ where
             turbulence_lattices: Vec::new(),
             clip_stack: Vec::new(),
             clip_planes: HashMap::new(),
+            stale_clip_stores: HashSet::new(),
             clip_masks: ClipMasks::default(),
             fill_masks: FillMasks::default(),
             last_clip_boxes: None,
@@ -592,6 +596,7 @@ where
             turbulence_lattices: Vec::new(),
             clip_stack: Vec::new(),
             clip_planes: HashMap::new(),
+            stale_clip_stores: HashSet::new(),
             clip_masks: ClipMasks::default(),
             fill_masks: FillMasks::default(),
             last_clip_boxes: None,
