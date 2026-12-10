@@ -18,6 +18,13 @@ All notable changes to this project will be documented in this file.
   filter). Programs that are never drawn with take no driver memory. A draw whose
   program fails to build is skipped, and the error is logged.
 
+### Fixed
+
+- `Canvas::clear_rect` on OpenGL stores the premultiplied color, as the WGPU
+  renderer does. A translucent clear stored the straight color, which drew too
+  bright when the target was composited (rgba(128, 128, 128, 0.5) over white
+  gave 255 instead of 191).
+
 ## [0.29.1] - 2026-12-05
 
 ### Changed

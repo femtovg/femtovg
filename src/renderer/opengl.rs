@@ -820,6 +820,8 @@ impl OpenGl {
                 width as i32,
                 height as i32,
             );
+            // Targets hold premultiplied color, as every draw writes it.
+            let color = color.premultiplied();
             self.context.clear_color(color.r, color.g, color.b, color.a);
             // The stencil carries the clip plane in bit 7 (armed and disarmed
             // by the ClipReset quads) and the winding scratch in the rest. A
