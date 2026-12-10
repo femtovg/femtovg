@@ -2321,10 +2321,15 @@ where
         // Classify the canvas transform. 1e-3 epsilon: tight enough to catch any
         // intentional transform, loose enough to tolerate matrix-op drift. Some(scale)
         // draws from the atlas, rasterized at `scale`; None draws outlines.
-        let atlas_scale = match self.state().transform.as_uniform_scale_translation(1e-3) {
+        let uniform_scale = self
+            .state()
+            .transform
+            .as_uniform_scale_translation(1e-3)
+            .map(|(scale, _, _)| scale);
+        let atlas_scale = match uniform_scale {
             // Rotation / skew / non-uniform / negative scale: outline rendering.
             None => None,
-            Some((true_scale, _, _)) => {
+            Some(true_scale) => {
                 // Quantize the baked scale so small animation steps don't churn the
                 // atlas. Glyphs are drawn at the quantized size, so the step is 1/32:
                 // 1/16 drew a scale of 15/32 6.7 % too large.
@@ -2476,59 +2481,85 @@ where
             )?
         };
 
-        if !color_glyphs.is_empty() {
+        // Color glyphs are images, baked at their size on the device whatever the route, so the
+        // strike is resized once and not again by the transform. Under a scale and a translation
+        // they are placed in device space like the atlas glyphs above. Under any other transform
+        // they are baked at the smaller of its two axis scales and drawn through what is left of
+        // it, which then only magnifies: a linear tap has no way to minify.
+        let color_scale = atlas_scale.or(uniform_scale).unwrap_or_else(|| {
+            let [a, b, c, d, ..] = transform.0;
+            a.hypot(b).min(c.hypot(d))
+        });
+        let color_font_size = match (atlas_scale, uniform_scale) {
+            // The scale the atlas bakes is quantized, which can take a bitmap's size to the
+            // next whole pixel. So a scaled bitmap is sized from the scale itself, at a whole
+            // pixel: a changing scale then leaves one atlas entry for each pixel of size.
+            (Some(atlas_scale), Some(scale)) if atlas_scale != 1.0 => (paint.text.font_size * scale).round().max(1.0),
+            _ => paint.text.font_size * color_scale,
+        };
+        let quad_transform = if uniform_scale.is_some() {
+            Transform2D::identity()
+        } else {
+            let [a, b, c, d, e, f] = transform.0;
+            let k = 1.0 / color_scale;
+            Transform2D([a * k, b * k, c * k, d * k, e, f])
+        };
+
+        // A transform that collapses the glyphs to nothing leaves no color glyph to draw.
+        if !color_glyphs.is_empty() && color_scale.is_normal() {
             let color_commands = {
+                // Past the atlas route the glyphs' sizes follow the transform, so they go to an
+                // atlas of their own that lasts until the flush. Its quads can lie anywhere
+                // between pixels, so it is sampled linearly; the glyph atlas stays NEAREST.
                 let atlas = if need_direct_rendering {
                     self.ephemeral_glyph_atlas
-                        .get_or_insert_with(|| Rc::new(GlyphAtlas::new(&self.text_context)))
+                        .get_or_insert_with(|| Rc::new(GlyphAtlas::new_linear(&self.text_context)))
                         .clone()
                 } else {
                     self.glyph_atlas.clone()
                 };
 
                 // A bitmap glyph is drawn at a whole pixel: neither rasterizer shifts it by the
-                // fraction of x. Flooring x, as render_atlas() does to place the quad, gives the
-                // glyph one atlas entry instead of one for each subpixel offset.
-                let whole_pixel = |g: PositionedGlyph| PositionedGlyph { x: g.x.floor(), ..g };
+                // fraction of x, and one atlas entry serves every offset. Skia rounds the pen to
+                // a quarter pixel and CoreText rounds the bitmap's corner from there, a tie to
+                // the right: together, x moves right from a fraction of 3/8.
+                let baked = |g: &PositionedGlyph| {
+                    let g = if uniform_scale.is_some() {
+                        to_device(g)
+                    } else {
+                        PositionedGlyph {
+                            x: g.x * color_scale,
+                            y: g.y * color_scale,
+                            glyph_id: g.glyph_id,
+                        }
+                    };
+                    PositionedGlyph {
+                        x: (g.x + 0.625).floor(),
+                        ..g
+                    }
+                };
 
-                // Color glyphs on the atlas path follow the same scale baking.
-                // On the direct path we leave them at the original font_size —
-                // that already matches today's behavior.
-                if need_direct_rendering {
-                    atlas.render_atlas(
-                        self,
-                        font_id,
-                        font,
-                        &font_face,
-                        color_glyphs.into_iter().map(whole_pixel),
-                        paint.text.font_size,
-                        stroke.line_width,
-                        render_mode,
-                        normalized_coords,
-                        foreground,
-                    )?
-                } else {
-                    atlas.render_atlas(
-                        self,
-                        font_id,
-                        font,
-                        &font_face,
-                        color_glyphs.iter().map(to_device).map(whole_pixel),
-                        effective_font_size,
-                        stroke.line_width,
-                        render_mode,
-                        normalized_coords,
-                        foreground,
-                    )?
-                }
+                atlas.render_atlas(
+                    self,
+                    font_id,
+                    font,
+                    &font_face,
+                    color_glyphs.iter().map(baked),
+                    color_font_size,
+                    stroke.line_width,
+                    render_mode,
+                    normalized_coords,
+                    foreground,
+                )?
             };
 
             draw_commands.alpha_glyphs.extend(color_commands.alpha_glyphs);
             draw_commands.color_glyphs.extend(color_commands.color_glyphs);
         }
 
+        // On the direct route only color glyphs have quads: the outlines are drawn already.
         if need_direct_rendering {
-            self.draw_glyph_commands(draw_commands, paint);
+            self.draw_glyph_quads(draw_commands, paint, quad_transform);
         } else {
             self.draw_glyph_quads(draw_commands, paint, Transform2D::identity());
         }

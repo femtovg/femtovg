@@ -747,3 +747,162 @@ fn a_skewed_color_layer_glyph_is_drawn_as_an_image() {
         .collect();
     assert_eq!(cached, [true]);
 }
+
+/// Draws glyph 0 of `font_data` at (`x`, `y`) under `transform` and returns the canvas before
+/// its flush, with the device positions of the color quad's top left, top right and bottom
+/// right corners.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+fn draw_png_glyph(
+    font_data: &[u8],
+    font_size: f32,
+    (x, y): (f32, f32),
+    transform: Transform2D,
+) -> (TestCanvas, [[f32; 2]; 3]) {
+    use crate::paint::GlyphTexture;
+
+    let mut renderer = RecordingRenderer::default();
+    renderer.retain_image_updates = true;
+    let text_context = crate::TextContext::default();
+    let font = text_context.add_font_mem(font_data).unwrap();
+    let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+    canvas.set_size(1000, 1000, 1.0);
+    canvas.set_transform(&transform);
+    let paint = Paint::color(Color::black()).with_font_size(font_size);
+    canvas
+        .fill_glyph_run(font, &[], [PositionedGlyph { x, y, glyph_id: 0 }], &paint)
+        .unwrap();
+
+    let quads: Vec<_> = canvas
+        .commands
+        .iter()
+        .filter(|command| matches!(command.glyph_texture, GlyphTexture::ColorTexture(_)))
+        .filter_map(|command| command.triangles_verts)
+        .collect();
+    assert_eq!(quads.len(), 1, "one color quad");
+    let (offset, count) = quads[0];
+    assert_eq!(count, 6);
+    // Its vertices: top left, bottom right, top right, then the second triangle.
+    let corner = |index: usize| {
+        let vertex: &Vertex = &canvas.verts[offset + index];
+        [vertex.x, vertex.y]
+    };
+    let corners = [corner(0), corner(2), corner(1)];
+    (canvas, corners)
+}
+
+/// The only glyph in an atlas of `canvas`, the ephemeral one if it has one.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+fn only_rendered_glyph(canvas: &TestCanvas) -> (RenderedGlyph, ImageId) {
+    let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap_or(&canvas.glyph_atlas);
+    let glyphs: Vec<_> = atlas.rendered_glyphs.borrow().values().flatten().copied().collect();
+    assert_eq!(glyphs.len(), 1);
+    let image_id = atlas.glyph_textures.borrow()[glyphs[0].texture_index].image_id;
+    (glyphs[0], image_id)
+}
+
+/// A PNG glyph is drawn at the whole size nearest its size, not the next larger one, with
+/// its bottom left corner at the nearest pixel corner: CoreText draws a color emoji so.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn a_png_glyph_is_drawn_at_its_nearest_whole_size_from_a_snapped_corner() {
+    // A 36 by 24 pixel bitmap at 24 ppem, its corner 3 pixels right of and 5 below the origin.
+    // At 30.4 px it is 45.6 by 30.4 pixels, its corner 3.8 right of and 6.33 below the origin.
+    let font = test_fonts::offset_png_glyph_font();
+    // The pen's x is rounded to a quarter pixel, and the corner from there.
+    for (pen_x, left) in [(50.0, 54.0), (50.3, 54.0), (50.4, 55.0), (50.9, 55.0)] {
+        let (_, [top_left, _, bottom_right]) = draw_png_glyph(&font, 30.4, (pen_x, 100.0), Transform2D::identity());
+        let padding = GLYPH_PADDING as f32;
+        let bitmap = [
+            top_left[0] + padding,
+            top_left[1] + padding,
+            bottom_right[0] - padding,
+            bottom_right[1] - padding,
+        ];
+        assert_eq!(bitmap, [left, 76.0, left + 46.0, 106.0], "pen at x {pen_x}");
+    }
+}
+
+/// The font named Apple Color Emoji is drawn an eighth of an em below the origin in its
+/// `sbix` table, as CoreText draws the system's; a font of another name is not.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn apple_color_emoji_is_drawn_an_eighth_of_an_em_below_its_origin() {
+    for (family, drop) in [("Apple Color Emoji", 6.0), ("Another Color Emoji", 0.0)] {
+        let font = test_fonts::png_glyph_font_named(family);
+        let (_, [top_left, _, bottom_right]) = draw_png_glyph(&font, 48.0, (50.0, 100.0), Transform2D::identity());
+        let padding = GLYPH_PADDING as f32;
+        let bitmap = [
+            top_left[0] + padding,
+            top_left[1] + padding,
+            bottom_right[0] - padding,
+            bottom_right[1] - padding,
+        ];
+        assert_eq!(bitmap, [50.0, 52.0 + drop, 98.0, 100.0 + drop], "{family}");
+    }
+}
+
+/// A PNG glyph drawn away from its strike's size is resized with a filter: an edge inside
+/// the bitmap comes out blended, not as whole texels of either side.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn a_png_glyph_is_resized_with_a_filter() {
+    // 24 texels at 24 ppem drawn at 33 px: the edge between the halves falls inside a texel.
+    let font = test_fonts::half_opaque_png_glyph_font();
+    let (canvas, _) = draw_png_glyph(&font, 33.0, (50.0, 100.0), Transform2D::identity());
+    let (_, image_id) = only_rendered_glyph(&canvas);
+    let uploads = &canvas.images.get(image_id).unwrap().updates;
+    let (_, _, upload) = uploads.last().expect("the bitmap's upload");
+    let alphas: Vec<u8> = upload.pixels().map(|pixel| pixel.a).collect();
+    assert!(alphas.contains(&255) && alphas.contains(&0));
+    assert!(
+        alphas.iter().any(|alpha| (64..192).contains(alpha)),
+        "the edge between the halves should be blended"
+    );
+    // Colors stay premultiplied through the resize.
+    assert!(upload
+        .pixels()
+        .all(|pixel| pixel.r <= pixel.a && pixel.g <= pixel.a && pixel.b <= pixel.a));
+}
+
+/// Past the atlas route (here a rotation, and a size above 92 px on the device), a PNG glyph
+/// is baked at its size on the device into an atlas that is sampled linearly, and its quad
+/// keeps that size. The glyph atlas itself stays NEAREST.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn a_png_glyph_drawn_through_a_transform_is_baked_at_its_device_size() {
+    let font = test_fonts::png_glyph_font();
+    let flags = |canvas: &TestCanvas, image_id| canvas.images.info(image_id).unwrap().flags();
+    let length = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let padded = |side: f32| side + 2.0 * GLYPH_PADDING as f32;
+
+    let mut rotated = Transform2D::scaling(3.0, 3.0);
+    rotated.rotate(0.5);
+    rotated.translate(300.0, 300.0);
+    let (canvas, [top_left, top_right, bottom_right]) = draw_png_glyph(&font, 24.0, (10.0, 20.0), rotated);
+    assert!(canvas.ephemeral_glyph_atlas.is_some());
+    let (glyph, image_id) = only_rendered_glyph(&canvas);
+    assert_eq!((glyph.width as f32, glyph.height as f32), (padded(72.0), padded(72.0)));
+    assert!(!flags(&canvas, image_id).contains(ImageFlags::NEAREST));
+    assert!((length(top_left, top_right) - padded(72.0)).abs() < 1e-3);
+    assert!((length(top_right, bottom_right) - padded(72.0)).abs() < 1e-3);
+
+    // A scale and a translation: the quad lies on whole pixels, one texel to a pixel.
+    let mut scaled = Transform2D::scaling(5.0, 5.0);
+    scaled.translate(7.3, 0.0);
+    let (canvas, [top_left, _, bottom_right]) = draw_png_glyph(&font, 24.0, (10.0, 40.0), scaled);
+    assert!(canvas.ephemeral_glyph_atlas.is_some());
+    let (glyph, image_id) = only_rendered_glyph(&canvas);
+    assert_eq!(glyph.width as f32, padded(120.0));
+    assert!(!flags(&canvas, image_id).contains(ImageFlags::NEAREST));
+    let padding = GLYPH_PADDING as f32;
+    // The pen is at x 57.3, y 200 on the device.
+    assert_eq!(
+        [top_left, bottom_right],
+        [[57.0 - padding, 80.0 - padding], [177.0 + padding, 200.0 + padding]]
+    );
+
+    let (canvas, _) = draw_png_glyph(&font, 24.0, (10.0, 40.0), Transform2D::identity());
+    assert!(canvas.ephemeral_glyph_atlas.is_none());
+    let (_, image_id) = only_rendered_glyph(&canvas);
+    assert!(flags(&canvas, image_id).contains(ImageFlags::NEAREST));
+}
