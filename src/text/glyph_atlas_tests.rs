@@ -330,6 +330,77 @@ fn a_cold_run_queues_its_masks_as_one_command() {
     assert_eq!(kinds, "Mq");
 }
 
+/// Fills `letter` at `size` and returns how many masks the draw queued.
+#[cfg(not(feature = "swash"))]
+fn fill_at(canvas: &mut TestCanvas, font: FontId, letter: char, size: f32) -> usize {
+    let queued = queued_masks(canvas).len();
+    let paint = Paint::color(Color::black()).with_font_size(size);
+    canvas
+        .fill_glyph_run(font, &[], glyphs(&letter.to_string()), &paint)
+        .unwrap();
+    queued_masks(canvas).len() - queued
+}
+
+/// Sixty sizes of one letter near 85 px: more masks than one texture holds.
+#[cfg(not(feature = "swash"))]
+fn sizes() -> impl Iterator<Item = f32> {
+    (0..60).map(|step| 82.0 + step as f32 * 0.1)
+}
+
+/// The atlas keeps `MASK_TEXTURES_KEPT` mask textures: past them the one drawn from longest
+/// ago starts over, and a glyph that was in it is made again when it is next drawn.
+#[cfg(not(feature = "swash"))]
+#[test]
+fn the_mask_texture_drawn_from_longest_ago_starts_over() {
+    let (mut canvas, font) = canvas();
+    let letters: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+    // Each frame draws a letter of its own and fills a texture or more.
+    for &letter in &letters[..2 * MASK_TEXTURES_KEPT] {
+        for size in sizes() {
+            assert_eq!(fill_at(&mut canvas, font, letter, size), 1);
+        }
+        canvas.flush_to_output(());
+    }
+    assert_eq!(canvas.glyph_atlas.glyph_textures.borrow().len(), MASK_TEXTURES_KEPT);
+    let last = letters[2 * MASK_TEXTURES_KEPT - 1];
+    assert_eq!(
+        fill_at(&mut canvas, font, last, 82.0),
+        0,
+        "the last frame's glyphs are known"
+    );
+    assert_eq!(
+        fill_at(&mut canvas, font, 'a', 82.0),
+        1,
+        "the first frame's are made again"
+    );
+    assert_eq!(fill_at(&mut canvas, font, 'a', 82.0), 0, "and then known");
+}
+
+/// A frame that draws from more textures than the atlas keeps has them all: none of them
+/// starts over under the frame's own draws.
+#[cfg(not(feature = "swash"))]
+#[test]
+fn a_frame_keeps_every_texture_it_draws_from() {
+    let (mut canvas, font) = canvas();
+    let letters: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+    let mut drawn = 0;
+    while canvas.glyph_atlas.glyph_textures.borrow().len() <= MASK_TEXTURES_KEPT {
+        for size in sizes() {
+            assert_eq!(fill_at(&mut canvas, font, letters[drawn], size), 1);
+        }
+        drawn += 1;
+    }
+    for &letter in &letters[..drawn] {
+        for size in sizes() {
+            assert_eq!(
+                fill_at(&mut canvas, font, letter, size),
+                0,
+                "{letter} at {size} px is still known"
+            );
+        }
+    }
+}
+
 /// When a run's masks land in two atlas textures, each mask is queued for the
 /// texture its glyph was placed in.
 #[test]
@@ -347,18 +418,28 @@ fn a_run_spilling_into_a_second_atlas_texture_draws_each_mask_on_its_own() {
     assert_eq!(canvas.current_render_target, RenderTarget::Screen);
 }
 
-/// If the debug fill upload fails, the draw returns the error, the texture is
-/// not registered and its image is deleted.
+/// If the debug fill upload of a texture of color glyphs fails, the draw returns the error,
+/// the texture is not registered and its image is deleted.
 #[cfg(feature = "debug_inspector")]
 #[test]
 fn a_failed_debug_fill_releases_the_new_atlas_texture() {
-    let (mut canvas, font) = canvas();
+    let (mut canvas, _) = canvas();
+    let font = canvas
+        .text_context
+        .borrow_mut()
+        .add_font_mem(&test_fonts::png_glyph_font())
+        .unwrap();
     let paint = Paint::color(Color::black()).with_font_size(24.0);
     let allocated = canvas.renderer.image_allocation_attempts;
     canvas.renderer.fail_image_updates = true;
 
     let result = keeping_caller_state(&mut canvas, "failed fill", |canvas| {
-        canvas.fill_glyph_run(font, &[], glyphs("A"), &paint)
+        let glyph = PositionedGlyph {
+            x: 40.0,
+            y: 70.0,
+            glyph_id: 0,
+        };
+        canvas.fill_glyph_run(font, &[], [glyph], &paint)
     });
 
     assert!(matches!(result, Err(ErrorKind::UnknownError)), "{result:?}");

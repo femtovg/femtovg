@@ -1246,6 +1246,13 @@ impl OpenGl {
         self.cpu_coverage_masks = cpu;
     }
 
+    /// Whether coverage masks are rasterized on the CPU: by [`Self::set_cpu_coverage_masks`],
+    /// on OpenGL ES 2, or because the first frame with masks found the context unable to draw
+    /// them.
+    pub fn cpu_coverage_masks(&self) -> bool {
+        self.cpu_coverage_masks || self.is_opengles_2_0 || matches!(self.coverage, Some(None))
+    }
+
     /// Writes the frame's coverage masks into their images, before anything of the frame is
     /// drawn: nothing earlier in it reads their texels. Leaves the render target bound.
     fn coverage_masks(&mut self, images: &mut ImageStore<GlTexture>, commands: &[Command]) {

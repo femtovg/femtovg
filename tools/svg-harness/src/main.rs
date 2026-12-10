@@ -59,7 +59,6 @@ Drawing:
                          glyphs: usvg's layout, glyphs through femtovg's glyph runs
                          shape: each text chunk through femtovg's shaping
   --without LIST         Leave out, comma separated: text, clip, blend, shadow, turbulence, filters
-  --cpu-masks            Rasterize glyph masks on the CPU and upload them, instead of in two GPU passes
 
 Output:
   --stats                Print one JSON line of counters, timings and peak memory to stderr
@@ -183,7 +182,6 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                     }
                 }
             }
-            "--cpu-masks" => args.canvas.cpu_masks = true,
             "--stats" => args.stats = true,
             "--tree" => args.tree = true,
             "--tree-size" => args.tree_size = true,

@@ -98,18 +98,41 @@ pub struct CoverageMasks {
 
 impl CoverageMasks {
     /// Adds a triangle strip as its triangles, each wound the same way: under the nonzero
-    /// rule their union is covered once, however they overlap.
+    /// rule their union is covered once, however they overlap. The edge two triangles in a
+    /// row share from opposite sides is left out, as the two would cancel: what is summed is
+    /// the strip's boundary, and few sums are rounded where many triangles meet.
     pub(crate) fn strip(&mut self, vertices: &[Vertex]) {
-        for triangle in vertices.windows(3) {
-            let [a, b, c] = [0, 1, 2].map(|i| [triangle[i].x, triangle[i].y]);
-            let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
-            if area == 0.0 || !area.is_finite() {
-                continue;
+        let at = |i: usize| [vertices[i].x, vertices[i].y];
+        let area = |i: usize| {
+            let [a, b, c] = [at(i), at(i + 1), at(i + 2)];
+            (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+        };
+        let count = vertices.len().saturating_sub(2);
+        let mut before = 0.0;
+        for i in 0..count {
+            let area_here = area(i);
+            let after = if i + 1 < count { area(i + 1) } else { 0.0 };
+            if area_here != 0.0 && area_here.is_finite() {
+                let [a, b, c] = [at(i), at(i + 1), at(i + 2)];
+                // Counter-clockwise as drawn: a, b, c, or with a negative area a, c, b.
+                let forward = area_here > 0.0;
+                let mut side = |from: [f32; 2], to: [f32; 2]| {
+                    if forward {
+                        self.edge(from, to);
+                    } else {
+                        self.edge(to, from);
+                    }
+                };
+                // a-b is shared with the triangle before, b-c with the one after.
+                if before * area_here >= 0.0 {
+                    side(a, b);
+                }
+                if after * area_here >= 0.0 {
+                    side(b, c);
+                }
+                side(c, a);
             }
-            let (b, c) = if area > 0.0 { (b, c) } else { (c, b) };
-            self.edge(a, b);
-            self.edge(b, c);
-            self.edge(c, a);
+            before = if area_here.is_finite() { area_here } else { 0.0 };
         }
     }
 
