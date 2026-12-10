@@ -11,6 +11,7 @@ mod coverage;
 mod fill;
 mod mask;
 mod shape;
+pub(crate) use coverage::Coverage;
 pub(crate) use fill::{is_thin, FillMasks, THIN_FILL_SPAN};
 use fill::{PlacedMask, Placement};
 use mask::MaskOutline;

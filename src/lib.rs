@@ -742,6 +742,7 @@ where
         if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
             atlas.clear(self);
         }
+        self.glyph_atlas.end_frame();
         self.reissue_render_target_after_flush();
         command_buffer
     }
@@ -894,7 +895,11 @@ where
         if self.commands_suppressed()
             && !matches!(
                 &cmd.cmd_type,
-                CommandType::SetRenderTarget(_) | CommandType::RenderFilteredImage { .. }
+                // A glyph is known once it is placed, so its mask is written even when the
+                // draw that placed it is dropped.
+                CommandType::SetRenderTarget(_)
+                    | CommandType::RenderFilteredImage { .. }
+                    | CommandType::CoverageMasks { .. }
             )
         {
             return;
@@ -906,7 +911,10 @@ where
             | CommandType::StartBlur { .. } => {
                 self.end_clip_pass();
             }
-            CommandType::ClipFill | CommandType::ClipReset { .. } | CommandType::ClearRect { .. } => {}
+            CommandType::ClipFill
+            | CommandType::ClipReset { .. }
+            | CommandType::ClearRect { .. }
+            | CommandType::CoverageMasks { .. } => {}
             _ => {
                 if let Some(&plane) = self.clip_planes.get(&self.current_render_target) {
                     cmd.clip_active = plane.count != 0;
@@ -2325,10 +2333,10 @@ where
             // Rotation / skew / non-uniform / negative scale: outline rendering.
             None => None,
             Some((true_scale, _, _)) => {
-                // Quantize the baked scale so small animation steps don't churn the
-                // atlas. Glyphs are drawn at the quantized size, so the step is 1/32:
-                // 1/16 drew a scale of 15/32 6.7 % too large.
-                let scale = geometry::quantize(true_scale, 1.0 / 32.0).max(1.0 / 32.0);
+                // Masks are made at the size they are drawn at: a step of 1/32 drew a scale of
+                // 0.33 4 % too large, with 8 % more ink. The atlas keys a size to 0.1 px and
+                // starts its oldest texture over when a zoom fills it.
+                let scale = true_scale;
                 // Past 92 px the cached bitmap would be too large. Gradient and image paints
                 // keep drawing outlines away from scale 1, as they did when the atlas swapped
                 // the paint's transform; the atlas maps them now, but that is a change of its own.
@@ -2652,6 +2660,7 @@ where
         if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
             atlas.clear(self);
         }
+        self.glyph_atlas.end_frame();
         self.reissue_render_target_after_flush();
     }
 }
@@ -2700,7 +2709,7 @@ pub struct RecordingRenderer {
     pub image_allocation_attempts: usize,
     /// Number of backend images released.
     pub image_deletion_count: usize,
-    /// When true, each image stores the pixels of every RGBA `update_image` call it
+    /// When true, each image stores the pixels of every RGBA or gray `update_image` call it
     /// receives.
     pub retain_image_updates: bool,
 }
@@ -2764,10 +2773,19 @@ impl Renderer for RecordingRenderer {
         if self.fail_image_updates {
             return Err(ErrorKind::UnknownError);
         }
-        if let (true, crate::ImageSource::Rgba(pixels)) = (self.retain_image_updates, data) {
-            let (pixels, width, height) = pixels.to_contiguous_buf();
-            let pixels = imgref::ImgVec::new(pixels.into_owned(), width, height);
-            image.updates.push((x, y, pixels));
+        match (self.retain_image_updates, data) {
+            (true, crate::ImageSource::Rgba(pixels)) => {
+                let (pixels, width, height) = pixels.to_contiguous_buf();
+                let pixels = imgref::ImgVec::new(pixels.into_owned(), width, height);
+                image.updates.push((x, y, pixels));
+            }
+            // A mask's coverage is kept in the red channel.
+            (true, crate::ImageSource::Gray(pixels)) => {
+                let (pixels, width, height) = pixels.to_contiguous_buf();
+                let pixels = pixels.iter().map(|gray| rgb::RGBA8::new(gray.0, 0, 0, 0)).collect();
+                image.updates.push((x, y, imgref::ImgVec::new(pixels, width, height)));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2794,8 +2812,8 @@ impl Renderer for RecordingRenderer {
 #[derive(Debug)]
 pub struct DummyImage {
     info: ImageInfo,
-    /// The destination `(x, y)` and the pixels of each RGBA `update_image` call on this image,
-    /// in call order. Empty unless `RecordingRenderer::retain_image_updates` is set.
+    /// The destination `(x, y)` and the pixels of each RGBA or gray `update_image` call on this
+    /// image, a gray one's values in the red channel, in call order. Empty unless `RecordingRenderer::retain_image_updates` is set.
     updates: Vec<(usize, usize, imgref::ImgVec<rgb::RGBA8>)>,
 }
 

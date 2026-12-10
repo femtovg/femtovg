@@ -73,6 +73,7 @@ pub struct OpenGl {
     screen_copy: Option<GlTexture>,
     // Blurs run every frame, so a skipped one logs once, not per frame.
     warned_blur_skipped: bool,
+    coverage_scratch: (crate::clip::Coverage, Vec<u8>),
 }
 
 /// The texture parameters a blur's first draw reads an image target
@@ -230,6 +231,7 @@ impl OpenGl {
             max_texture_size,
             screen_copy: None,
             warned_blur_skipped: false,
+            coverage_scratch: Default::default(),
         };
 
         unsafe {
@@ -1229,6 +1231,22 @@ impl OpenGl {
 
     /// Scissors the draws that follow to `bounds` - x, y, width and height
     /// from the target's top left - or lifts the scissor.
+    /// Writes a command's coverage masks into their image.
+    fn coverage_masks(&mut self, images: &mut ImageStore<GlTexture>, image: ImageId, masks: &super::CoverageMasks) {
+        let Some(image) = images.get_mut(image) else {
+            return;
+        };
+        let (scratch, mask) = &mut self.coverage_scratch;
+        for cell in &masks.cells {
+            masks.rasterize(cell, scratch, mask);
+            let [x, y, width, height] = cell.rect.map(usize::from);
+            let source = imgref::Img::new(rgb::FromSlice::as_gray(&mask[..]), width, height);
+            if let Err(error) = image.update(&self.context, source.into(), x, y, self.is_opengles_2_0) {
+                log::warn!("femtovg: a coverage mask was not uploaded: {error:?}");
+            }
+        }
+    }
+
     fn set_clip_bounds(&mut self, bounds: Option<[u32; 4]>) {
         if self.current_clip_bounds == bounds {
             return;
@@ -1462,6 +1480,7 @@ impl Renderer for OpenGl {
             let fans = self.fan_index_buff.map(|_| self.fan_indices.firsts[index]);
 
             match cmd.cmd_type {
+                CommandType::CoverageMasks { image, ref masks } => self.coverage_masks(images, image, masks),
                 CommandType::ConvexFill { ref params } => self.convex_fill(images, &cmd, fans, params),
                 CommandType::ConcaveFill {
                     ref stencil_params,

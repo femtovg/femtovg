@@ -15,6 +15,8 @@ pub struct CanvasOptions {
     pub filter_work_gsamples: Option<u64>,
     /// Lowers the device's texture dimension limit, to model a small GPU.
     pub max_texture_size: Option<u32>,
+    /// Rasterize coverage masks (glyphs) on the CPU and upload them, for comparing with the GPU passes.
+    pub cpu_masks: bool,
 }
 
 impl Default for CanvasOptions {
@@ -23,6 +25,7 @@ impl Default for CanvasOptions {
             transient_budget_mb: 1024,
             filter_work_gsamples: None,
             max_texture_size: None,
+            cpu_masks: false,
         }
     }
 }
@@ -65,7 +68,10 @@ impl Session {
 
         let size = scene.frame;
         let painter = Painter::new(scene);
-        let renderer = WGPURenderer::new(device.clone(), queue.clone());
+        let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+        if options.cpu_masks {
+            renderer.set_cpu_coverage_masks(true);
+        }
         let mut canvas =
             Canvas::new_with_text_context(renderer, painter.text_context()).map_err(|e| format!("canvas: {e:?}"))?;
         canvas.set_size(size.0, size.1, 1.0);

@@ -69,9 +69,100 @@ impl FanIndices {
     }
 }
 
+/// One mask of a [`CommandType::CoverageMasks`]: the texels it fills and the
+/// edges of its outline.
+#[derive(Clone, Copy, Debug)]
+pub struct CoverageCell {
+    /// The texels the mask is written to: x, y, width and height, counted
+    /// from the image's first uploaded row as [`Renderer::update_image`]
+    /// counts them. Every one of them is written, the empty ones as zero.
+    pub rect: [u16; 4],
+    /// The first of the mask's edges and how many it has.
+    pub edges: (u32, u32),
+    /// The rule that folds the winding into coverage.
+    pub fill_rule: FillRule,
+}
+
+/// The masks of a [`CommandType::CoverageMasks`].
+#[derive(Clone, Debug, Default)]
+pub struct CoverageMasks {
+    /// The masks, none overlapping another.
+    pub cells: Vec<CoverageCell>,
+    /// Every mask's edges, `[x0, y0, x1, y1]` in texels from the corner of
+    /// its mask's rect, so that a mask comes out the same wherever its rect
+    /// lies. An outline's edges close, and none is horizontal. What an
+    /// outline covers outside its mask's rect is not written: the rect clips
+    /// it.
+    pub edges: Vec<[f32; 4]>,
+}
+
+impl CoverageMasks {
+    /// Adds a closed contour's edges.
+    pub(crate) fn contour(&mut self, points: &[[f32; 2]]) {
+        let Some(&last) = points.last() else {
+            return;
+        };
+        let mut from = last;
+        for &to in points {
+            self.edge(from, to);
+            from = to;
+        }
+    }
+
+    /// Adds a triangle strip as its triangles, each wound the same way: under the nonzero
+    /// rule their union is covered once, however they overlap.
+    pub(crate) fn strip(&mut self, vertices: &[Vertex]) {
+        for triangle in vertices.windows(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| [triangle[i].x, triangle[i].y]);
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            if area == 0.0 || !area.is_finite() {
+                continue;
+            }
+            let (b, c) = if area > 0.0 { (b, c) } else { (c, b) };
+            self.edge(a, b);
+            self.edge(b, c);
+            self.edge(c, a);
+        }
+    }
+
+    fn edge(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2]) {
+        // A horizontal edge sweeps no area to its right.
+        if y0 != y1 && x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+            self.edges.push([x0, y0, x1, y1]);
+        }
+    }
+
+    /// A mask's coverage worked out on the CPU, a byte a texel in rows from
+    /// the top of its rect: what a renderer without a float target uploads.
+    pub(crate) fn rasterize(&self, cell: &CoverageCell, scratch: &mut crate::clip::Coverage, mask: &mut Vec<u8>) {
+        let [_, _, width, height] = cell.rect.map(usize::from);
+        scratch.reset(width, height);
+        let (first, count) = cell.edges;
+        for &[x0, y0, x1, y1] in &self.edges[first as usize..(first + count) as usize] {
+            scratch.edge([x0, y0], [x1, y1]);
+        }
+        mask.clear();
+        mask.resize(width * height, 0);
+        scratch.resolve(cell.fill_rule, mask);
+    }
+}
+
 /// Defines different types of commands that can be executed by the renderer.
 #[derive(Debug)]
 pub enum CommandType {
+    /// Writes coverage masks into `image`, a [`crate::PixelFormat::Gray8`]
+    /// image nothing earlier in the frame draws these masks' texels from.
+    /// Each mask is the share of every texel that its outline covers, exactly:
+    /// every edge adds the signed area it sweeps to its right, and the fill
+    /// rule folds the sum. Neither the render target nor any other state takes
+    /// part or changes, so a renderer may run every such command of a frame
+    /// before the frame's first pass.
+    CoverageMasks {
+        /// The image written to.
+        image: ImageId,
+        /// The masks and their edges.
+        masks: CoverageMasks,
+    },
     /// Intersects the persistent stencil clip with a path: the drawables carry
     /// the winding fan triangles and `triangles_verts` the resolve quad over
     /// the previously visible clip bounds. `fill_rule` is the clip-rule.

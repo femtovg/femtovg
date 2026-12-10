@@ -8,8 +8,8 @@ use slotmap::{DefaultKey, SlotMap};
 use crate::{
     geometry::Transform2D,
     paint::{FontVariations, PaintFlavor, StrokeSettings},
-    Canvas, Color, ErrorKind, FillRule, ImageFlags, ImageId, ImageInfo, Paint, PixelFormat, PositionedGlyph,
-    RenderTarget, Renderer,
+    renderer::{Command, CommandType, CoverageCell, CoverageMasks},
+    Canvas, ErrorKind, FillRule, ImageFlags, ImageId, ImageInfo, Paint, PixelFormat, PositionedGlyph, Renderer,
 };
 
 mod atlas;
@@ -42,9 +42,12 @@ pub(crate) const GLYPH_PADDING: u32 = 1;
 const GLYPH_MARGIN: u32 = 1;
 
 pub(crate) const TEXTURE_SIZE: usize = 512;
-// Horizontal subpixel positions a glyph is rasterized at, as Skia keys them: finer steps
-// would multiply the masks while the eight samples of a GPU-drawn mask are 1/8 px apart.
+// Horizontal subpixel positions a glyph is rasterized at, as Skia keys them.
 const SUBPIXEL_STEPS: u8 = 4;
+// The mask textures kept between frames, a quarter of a megabyte each. A frame that draws
+// from more of them keeps them all; past this, a new texture takes the place of the one
+// drawn from longest ago.
+const MASK_TEXTURES_KEPT: usize = 16;
 // The longest glyph side that fits in a new atlas texture. Atlas::add_rect() refuses
 // a cell as tall as the texture, hence the - 1.
 pub(crate) const MAX_GLYPH_SIDE: u32 = TEXTURE_SIZE as u32 - 1 - 2 * (GLYPH_PADDING + GLYPH_MARGIN);
@@ -166,6 +169,12 @@ pub struct RenderedGlyph {
 pub struct FontTexture {
     pub atlas: Atlas,
     pub(crate) image_id: ImageId,
+    // Whether the texture holds color glyphs, four bytes a texel, or masks, one byte.
+    color: bool,
+    // The frame that last drew a glyph from the texture.
+    last_used: u64,
+    // The glyphs in the texture, forgotten when it starts over.
+    glyphs: Vec<RenderedGlyphId>,
 }
 
 /// `TextContext` provides functionality for text processing in femtovg.
@@ -461,87 +470,11 @@ pub struct GlyphDrawCommands {
     pub color_glyphs: Vec<DrawCommand>,
 }
 
-// A path glyph that has an atlas cell reserved but has not been drawn into it yet.
-struct PendingMask<'a> {
-    path: std::cell::Ref<'a, crate::Path>,
-    image_id: ImageId,
-    // Arguments for clear_rect(): x, y, width, height.
-    cell: (u32, u32, u32, u32),
-    // Translation to the glyph's origin in the atlas texture.
-    origin: Transform2D,
-    scale: f32,
-    // Stroke width in font units.
-    line_width: f32,
-}
-
-impl PendingMask<'_> {
-    // Clears the glyph's atlas cell and draws the path into it with 8x supersampling.
-    // Must be called inside an offscreen_pass() with the atlas texture as the render target,
-    // because it changes the current state.
-    fn draw<T: Renderer>(&self, canvas: &mut Canvas<T>, mode: RenderMode) {
-        // clear_rect() records the current composite operation, which the previous mask left
-        // additive. Reset the state so the clear is queued with the default one.
-        canvas.enter_offscreen_state(self.origin);
-        let (x, y, width, height) = self.cell;
-        canvas.clear_rect(x, y, width, height, Color::black());
-        canvas.global_composite_blend_func(crate::BlendFactor::SrcAlpha, crate::BlendFactor::One);
-
-        let factor = 1.0 / 8.0;
-
-        let mask_color = Color::rgbf(factor, factor, factor);
-
-        // 4x
-        // let points = [
-        //     (-3.0/8.0, 1.0/8.0),
-        //     (1.0/8.0, 3.0/8.0),
-        //     (3.0/8.0, -1.0/8.0),
-        //     (-1.0/8.0, -3.0/8.0),
-        // ];
-
-        // 8x
-        let points = [
-            (-7.0 / 16.0, -1.0 / 16.0),
-            (-1.0 / 16.0, -5.0 / 16.0),
-            (3.0 / 16.0, -7.0 / 16.0),
-            (5.0 / 16.0, -3.0 / 16.0),
-            (7.0 / 16.0, 1.0 / 16.0),
-            (1.0 / 16.0, 5.0 / 16.0),
-            (-3.0 / 16.0, 7.0 / 16.0),
-            (-5.0 / 16.0, 3.0 / 16.0),
-        ];
-
-        for point in &points {
-            canvas.state_mut().transform = self.origin;
-            canvas.translate(point.0, point.1);
-            canvas.scale(self.scale, self.scale);
-
-            if mode == RenderMode::Stroke {
-                canvas.stroke_path_internal(
-                    &self.path,
-                    None,
-                    &PaintFlavor::Color(mask_color),
-                    false,
-                    &StrokeSettings {
-                        line_width: self.line_width,
-                        ..Default::default()
-                    },
-                );
-            } else {
-                canvas.fill_path_internal(
-                    &self.path,
-                    None,
-                    &PaintFlavor::Color(mask_color),
-                    false,
-                    FillRule::NonZero,
-                );
-            }
-        }
-    }
-}
-
 pub struct GlyphAtlas {
     pub rendered_glyphs: RefCell<FnvHashMap<RenderedGlyphId, Option<RenderedGlyph>>>,
     pub glyph_textures: RefCell<Vec<FontTexture>>,
+    // Counts the frames drawn, for telling which textures the current one draws from.
+    frame: std::cell::Cell<u64>,
     #[cfg(feature = "swash")]
     swash_scale_context: Rc<RefCell<swash::scale::ScaleContext>>,
 }
@@ -551,6 +484,7 @@ impl GlyphAtlas {
         Self {
             rendered_glyphs: RefCell::default(),
             glyph_textures: RefCell::default(),
+            frame: std::cell::Cell::new(0),
             #[cfg(feature = "swash")]
             swash_scale_context: (**_text_context).borrow().swash_scale_context(),
         }
@@ -583,6 +517,8 @@ impl GlyphAtlas {
     ) -> Result<GlyphDrawCommands, ErrorKind> {
         let mut alpha_cmd_map = FnvHashMap::default();
         let mut color_cmd_map = FnvHashMap::default();
+        // The masks of the run's new glyphs, by the texture they are written to.
+        let mut masks = FnvHashMap::default();
 
         let line_width_offset = if mode == RenderMode::Stroke {
             (line_width / 2.0).ceil()
@@ -590,7 +526,10 @@ impl GlyphAtlas {
             0.0
         };
 
-        let mut add_glyph = |canvas: &mut Canvas<T>, glyph: PositionedGlyph| -> Result<(), ErrorKind> {
+        let mut add_glyph = |canvas: &mut Canvas<T>,
+                             masks: &mut FnvHashMap<ImageId, CoverageMasks>,
+                             glyph: PositionedGlyph|
+         -> Result<(), ErrorKind> {
             // The quad is placed at the whole pixel `left` and the glyph drawn the rest of x right
             // of it, in steps of 1/SUBPIXEL_STEPS px; a rest that rounds to a whole pixel moves the
             // quad.
@@ -616,11 +555,12 @@ impl GlyphAtlas {
                 foreground,
             );
 
-            let mut rendered_glyphs = self.rendered_glyphs.borrow_mut();
-            let glyph_cache_entry = rendered_glyphs.entry(id);
-            let glyph_cache_entry = match glyph_cache_entry {
-                std::collections::hash_map::Entry::Occupied(occupied_entry) => occupied_entry,
-                std::collections::hash_map::Entry::Vacant(_) => {
+            // Placing a glyph can start a texture over and forget the glyphs in it, so the
+            // glyphs are not borrowed across it.
+            let known = self.rendered_glyphs.borrow().get(&id).copied();
+            let rendered = match known {
+                Some(rendered) => rendered,
+                None => {
                     let placed = self.place_glyph(
                         canvas,
                         font_size,
@@ -632,21 +572,24 @@ impl GlyphAtlas {
                         f32::from(subpixel_location) / f32::from(SUBPIXEL_STEPS),
                         normalized_coords,
                         foreground,
+                        masks,
                     )?;
-                    if let Some((_, Some(mask))) = &placed {
-                        // The masks of one run can be in different atlas textures.
-                        canvas.set_render_target(RenderTarget::Image(mask.image_id));
-                        mask.draw(canvas, mode);
+                    if let Some(rendered) = &placed {
+                        if let Some(texture) = self.glyph_textures.borrow_mut().get_mut(rendered.texture_index) {
+                            texture.glyphs.push(id);
+                        }
                     }
-                    glyph_cache_entry.insert_entry(placed.map(|(rendered, _)| rendered))
+                    self.rendered_glyphs.borrow_mut().insert(id, placed);
+                    placed
                 }
             };
 
-            let Some(rendered) = glyph_cache_entry.get() else {
+            let Some(rendered) = rendered else {
                 return Ok(());
             };
 
-            if let Some(texture) = self.glyph_textures.borrow().get(rendered.texture_index) {
+            if let Some(texture) = self.glyph_textures.borrow_mut().get_mut(rendered.texture_index) {
+                texture.last_used = self.frame.get();
                 let image_id = texture.image_id;
                 let size = texture.atlas.size();
                 let itw = 1.0 / size.0 as f32;
@@ -684,13 +627,13 @@ impl GlyphAtlas {
             Ok(())
         };
 
-        // Glyph masks are drawn inside one offscreen_pass(). The pass restores the caller's state
-        // and render target when it ends, also when a glyph fails. It is opened on the caller's
-        // own render target, so no target switch is queued unless a mask is drawn.
-        let target = canvas.current_render_target;
-        canvas.offscreen_pass(target, Transform2D::identity(), |canvas| {
-            glyphs.try_for_each(|glyph| add_glyph(canvas, glyph))
-        })?;
+        let result = glyphs.try_for_each(|glyph| add_glyph(canvas, &mut masks, glyph));
+        // The new glyphs are known from here on, so their masks are written whether or not a
+        // later glyph of the run failed. The command changes no state and no render target.
+        for (image, masks) in masks {
+            canvas.append_cmd(Command::new(CommandType::CoverageMasks { image, masks }));
+        }
+        result?;
 
         Ok(GlyphDrawCommands {
             alpha_glyphs: alpha_cmd_map.drain().map(|(_, cmd)| cmd).collect(),
@@ -699,24 +642,25 @@ impl GlyphAtlas {
     }
 
     // Reserves a cell in the atlas for the glyph and returns its RenderedGlyph.
-    // Image glyphs are uploaded here. A path glyph is not drawn here: its PendingMask is
-    // returned with the RenderedGlyph and the caller draws it. This function does not change
-    // the canvas state or render target.
+    // Image glyphs are uploaded here. A path glyph is not drawn here: its outline's edges are
+    // added to `masks`, which the caller queues as one command for each texture. This
+    // function does not change the canvas state or render target.
     // Returns Ok(None) if there exists no path or image for the glyph in the font (missing glyph).
     #[allow(clippy::too_many_arguments)]
-    fn place_glyph<'a, T: Renderer>(
+    fn place_glyph<T: Renderer>(
         &self,
         canvas: &mut Canvas<T>,
         font_size: f32,
         line_width: f32,
         mode: RenderMode,
-        font: &'a Font,
+        font: &Font,
         font_face: &font::FontFaceRef<'_>,
         glyph_id: u16,
         subpixel_x: f32,
         normalized_coords: &[i16],
         _foreground: Option<[u8; 3]>,
-    ) -> Result<Option<(RenderedGlyph, Option<PendingMask<'a>>)>, ErrorKind> {
+        masks: &mut FnvHashMap<ImageId, CoverageMasks>,
+    ) -> Result<Option<RenderedGlyph>, ErrorKind> {
         let (bitmap_glyph, maybe_glyph_metrics) = font
             .glyph(font_face, glyph_id, normalized_coords)
             .map_or((false, None), |g| (g.path.is_none(), Some(g.metrics.clone())));
@@ -747,7 +691,7 @@ impl GlyphAtlas {
                 normalized_coords,
                 _foreground,
             )? {
-                return Ok(Some((result, None)));
+                return Ok(Some(result));
             }
         }
 
@@ -799,12 +743,10 @@ impl GlyphAtlas {
         let height = glyph_height + (line_width_offset * 2.0) as u32 + padding * 2;
 
         let (dst_index, dst_image_id, (dst_x, dst_y)) =
-            self.find_texture_or_alloc(canvas, width as usize, height as usize)?;
+            self.find_texture_or_alloc(canvas, width as usize, height as usize, color_glyph)?;
 
         let rendered_bearing_x = (glyph_metrics.bearing_x * scale).round();
         let rendered_bearing_y = (glyph_metrics.bearing_y * scale).round();
-        let x = dst_x as f32 - rendered_bearing_x + line_width_offset + padding as f32;
-        let y = TEXTURE_SIZE as f32 - dst_y as f32 - rendered_bearing_y - line_width_offset - padding as f32;
 
         // A smaller copy is drawn where the bitmap is at font_size, and its glyph_width by
         // glyph_height texels are scaled to the bitmap's size there.
@@ -834,15 +776,44 @@ impl GlyphAtlas {
             texel_size,
         };
 
-        let pending_mask = match glyph_representation {
-            GlyphRendering::RenderAsPath(path) => Some(PendingMask {
-                path,
-                image_id: dst_image_id,
-                cell: (dst_x as u32, TEXTURE_SIZE as u32 - dst_y as u32 - height, width, height),
-                origin: Transform2D::translation(x + shift, y),
-                scale,
-                line_width: line_width / scale,
-            }),
+        match glyph_representation {
+            GlyphRendering::RenderAsPath(path) => {
+                // The outline in texels from the cell's corner, y down: its origin the margin,
+                // a padding texel and the stroke's reach inside the cell, the subpixel offset
+                // right. Counted from the cell, a mask does not depend on where the cell is.
+                let to_cell = Transform2D([
+                    scale,
+                    0.0,
+                    0.0,
+                    -scale,
+                    padding as f32 + line_width_offset - rendered_bearing_x + shift,
+                    padding as f32 + line_width_offset + rendered_bearing_y,
+                ]);
+                let mut cache = crate::path::PathCache::new(path.verbs(), &to_cell, canvas.tess_tol, canvas.dist_tol);
+                let masks = masks.entry(dst_image_id).or_default();
+                let first = masks.edges.len();
+                if mode == RenderMode::Stroke {
+                    let stroke = StrokeSettings {
+                        line_width,
+                        ..Default::default()
+                    };
+                    cache.expand_stroke(&stroke, line_width, 0.0, canvas.tess_tol);
+                    for contour in &cache.contours {
+                        masks.strip(&contour.stroke);
+                    }
+                } else {
+                    for contour in cache.outlines(FillRule::NonZero) {
+                        masks.contour(&contour);
+                    }
+                }
+                // The whole cell is written, its margin too: a texture that started over
+                // still holds what was there before.
+                masks.cells.push(CoverageCell {
+                    rect: [dst_x as u16, dst_y as u16, width as u16, height as u16],
+                    edges: (first as u32, (masks.edges.len() - first) as u32),
+                    fill_rule: FillRule::NonZero,
+                });
+            }
             #[cfg(feature = "image-loading")]
             GlyphRendering::RenderAsImage(image_buffer) => {
                 // The image fills the cell inside its padding, which stays blank.
@@ -870,11 +841,10 @@ impl GlyphAtlas {
                     .collect();
                 let img = imgref::Img::new(&pixels[..], target_width as usize, target_height as usize);
                 canvas.update_image(dst_image_id, crate::image::ImageSource::from(img), target_x, target_y)?;
-                None
             }
-        };
+        }
 
-        Ok(Some((rendered_glyph, pending_mask)))
+        Ok(Some(rendered_glyph))
     }
 
     #[cfg(feature = "swash")]
@@ -1003,7 +973,7 @@ impl GlyphAtlas {
         // Return None for a glyph too large for the atlas. Without image-loading, place_glyph
         // then skips it instead of failing.
         let (dst_index, dst_image_id, (dst_x, dst_y)) =
-            match self.find_texture_or_alloc(canvas, alloc_width as usize, alloc_height as usize) {
+            match self.find_texture_or_alloc(canvas, alloc_width as usize, alloc_height as usize, is_color) {
                 Err(ErrorKind::FontSizeTooLargeForAtlas) => return Ok(None),
                 result => result?,
             };
@@ -1012,9 +982,23 @@ impl GlyphAtlas {
         // texels are blank (the texture itself starts zero-initialized).
         let padded_width = (glyph_width + 2 * GLYPH_PADDING) as usize;
         let padded_height = (glyph_height + 2 * GLYPH_PADDING) as usize;
-        let mut pixels = vec![rgb::RGBA8::new(0, 0, 0, 0); padded_width * padded_height];
 
-        if is_color {
+        if !is_color {
+            // A mask is uploaded with its margin, a byte a texel: a texture that started over
+            // still holds what was there before.
+            let (cell_width, cell_height) = (alloc_width as usize, alloc_height as usize);
+            let mut mask = vec![rgb::Gray::new(0u8); cell_width * cell_height];
+            for y in 0..glyph_height as usize {
+                let row = (y + padding as usize) * cell_width + padding as usize;
+                let src = y * glyph_width as usize;
+                for (texel, &coverage) in mask[row..].iter_mut().zip(&image.data[src..src + glyph_width as usize]) {
+                    *texel = rgb::Gray::new(coverage);
+                }
+            }
+            let img = imgref::Img::new(&mask[..], cell_width, cell_height);
+            canvas.update_image(dst_image_id, crate::image::ImageSource::from(img), dst_x, dst_y)?;
+        } else {
+            let mut pixels = vec![rgb::RGBA8::new(0, 0, 0, 0); padded_width * padded_height];
             // The atlas holds premultiplied colors. swash's color outlines are premultiplied, its
             // bitmaps are not.
             let straight = matches!(image.source, Source::ColorBitmap(_));
@@ -1030,22 +1014,11 @@ impl GlyphAtlas {
                     };
                 }
             }
-        } else {
-            for y in 0..glyph_height as usize {
-                for x in 0..glyph_width as usize {
-                    let src_idx = y * glyph_width as usize + x;
-                    let dst_idx = (y + GLYPH_PADDING as usize) * padded_width + x + GLYPH_PADDING as usize;
-                    pixels[dst_idx] = rgb::RGBA8::new(image.data[src_idx], 0, 0, 0);
-                }
-            }
+            let target_x = dst_x + GLYPH_MARGIN as usize;
+            let target_y = dst_y + GLYPH_MARGIN as usize;
+            let img = imgref::Img::new(&pixels[..], padded_width, padded_height);
+            canvas.update_image(dst_image_id, crate::image::ImageSource::from(img), target_x, target_y)?;
         }
-
-        let target_x = dst_x + GLYPH_MARGIN as usize;
-        let target_y = dst_y + GLYPH_MARGIN as usize;
-
-        let img = imgref::Img::new(&pixels[..], padded_width, padded_height);
-        canvas.update_image(dst_image_id, crate::image::ImageSource::from(img), target_x, target_y)?;
-
         Ok(Some(RenderedGlyph {
             texture_index: dst_index,
             width: alloc_width - 2 * GLYPH_MARGIN,
@@ -1059,63 +1032,97 @@ impl GlyphAtlas {
         }))
     }
 
-    // Returns (texture index, image id, glyph padding box)
+    // Returns (texture index, image id, glyph padding box) of a cell in a texture of masks or
+    // of color glyphs.
     fn find_texture_or_alloc<T: Renderer>(
         &self,
         canvas: &mut Canvas<T>,
         width: usize,
         height: usize,
+        color: bool,
     ) -> Result<(usize, ImageId, (usize, usize)), ErrorKind> {
+        let mut glyph_textures = self.glyph_textures.borrow_mut();
         // Find a free location in one of the atlases
-        let mut texture_search_result = {
-            let mut glyph_textures = self.glyph_textures.borrow_mut();
-            let mut textures = glyph_textures.iter_mut().enumerate();
-            textures.find_map(|(index, texture)| {
+        let found = glyph_textures
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, texture)| texture.color == color)
+            .find_map(|(index, texture)| {
                 texture
                     .atlas
                     .add_rect(width, height)
                     .map(|loc| (index, texture.image_id, loc))
-            })
-        };
-
-        if texture_search_result.is_none() {
-            // All atlases are exausted and a new one must be created
-            let mut atlas = Atlas::new(TEXTURE_SIZE, TEXTURE_SIZE);
-
-            let loc = atlas
-                .add_rect(width, height)
-                .ok_or(ErrorKind::FontSizeTooLargeForAtlas)?;
-
-            // Using PixelFormat::Gray8 works perfectly and takes less VRAM.
-            // We keep Rgba8 for now because it might be useful for sub-pixel
-            // anti-aliasing (ClearType®), and the atlas debug display is much
-            // clearer with different colors. Also, Rgba8 is required for color
-            // fonts (typically used for emojis).
-            let info = ImageInfo::new(ImageFlags::NEAREST, atlas.size().0, atlas.size().1, PixelFormat::Rgba8);
-            let image_id = canvas.images.alloc(&mut canvas.renderer, info)?;
-
-            #[cfg(feature = "debug_inspector")]
-            if cfg!(debug_assertions) {
-                // Fill the texture with red pixels only in debug builds.
-                // This has to be an upload, not clear_rect(): clear_rect() runs at flush,
-                // after glyphs have already been uploaded, and would overwrite them.
-                let (width, height) = atlas.size();
-                let fill = vec![rgb::RGBA8::new(255, 0, 0, 0); width * height];
-                let fill = imgref::Img::new(&fill[..], width, height);
-                if let Err(error) = canvas.update_image(image_id, crate::image::ImageSource::from(fill), 0, 0) {
-                    // The texture was never added to glyph_textures, so delete its image here.
-                    canvas.delete_image(image_id);
-                    return Err(error);
-                }
-            }
-
-            self.glyph_textures.borrow_mut().push(FontTexture { atlas, image_id });
-
-            let index = self.glyph_textures.borrow().len() - 1;
-            texture_search_result = Some((index, image_id, loc));
+            });
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        if width > TEXTURE_SIZE || height > TEXTURE_SIZE {
+            return Err(ErrorKind::FontSizeTooLargeForAtlas);
         }
 
-        texture_search_result.ok_or(ErrorKind::UnknownError)
+        // With enough mask textures already, the one drawn from longest ago starts over,
+        // unless this frame draws from them all: what a frame has queued stays as it is.
+        let frame = self.frame.get();
+        let masks = glyph_textures.iter().filter(|texture| !texture.color).count();
+        let oldest = glyph_textures
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, texture)| !texture.color && texture.last_used < frame)
+            .min_by_key(|(_, texture)| texture.last_used)
+            .filter(|_| !color && masks >= MASK_TEXTURES_KEPT);
+        if let Some((index, texture)) = oldest {
+            let mut rendered_glyphs = self.rendered_glyphs.borrow_mut();
+            for glyph in texture.glyphs.drain(..) {
+                rendered_glyphs.remove(&glyph);
+            }
+            texture.atlas.reset(TEXTURE_SIZE, TEXTURE_SIZE);
+            texture.last_used = frame;
+            let loc = texture
+                .atlas
+                .add_rect(width, height)
+                .ok_or(ErrorKind::FontSizeTooLargeForAtlas)?;
+            return Ok((index, texture.image_id, loc));
+        }
+
+        // All atlases are exausted and a new one must be created
+        let mut atlas = Atlas::new(TEXTURE_SIZE, TEXTURE_SIZE);
+        let loc = atlas
+            .add_rect(width, height)
+            .ok_or(ErrorKind::FontSizeTooLargeForAtlas)?;
+
+        // A mask takes one byte a texel; color glyphs (typically emoji) take four.
+        let format = if color { PixelFormat::Rgba8 } else { PixelFormat::Gray8 };
+        let info = ImageInfo::new(ImageFlags::NEAREST, atlas.size().0, atlas.size().1, format);
+        let image_id = canvas.images.alloc(&mut canvas.renderer, info)?;
+
+        #[cfg(feature = "debug_inspector")]
+        if cfg!(debug_assertions) && color {
+            // Fill the texture with red pixels only in debug builds.
+            // This has to be an upload, not clear_rect(): clear_rect() runs at flush,
+            // after glyphs have already been uploaded, and would overwrite them.
+            let (width, height) = atlas.size();
+            let fill = vec![rgb::RGBA8::new(255, 0, 0, 0); width * height];
+            let fill = imgref::Img::new(&fill[..], width, height);
+            if let Err(error) = canvas.update_image(image_id, crate::image::ImageSource::from(fill), 0, 0) {
+                // The texture was never added to glyph_textures, so delete its image here.
+                canvas.delete_image(image_id);
+                return Err(error);
+            }
+        }
+
+        glyph_textures.push(FontTexture {
+            atlas,
+            image_id,
+            color,
+            last_used: frame,
+            glyphs: Vec::new(),
+        });
+        Ok((glyph_textures.len() - 1, image_id, loc))
+    }
+
+    /// Ends the frame: what the next one draws tells which textures it needs.
+    pub(crate) fn end_frame(&self) {
+        self.frame.set(self.frame.get() + 1);
     }
 
     pub(crate) fn clear<T: Renderer>(&self, canvas: &mut Canvas<T>) {

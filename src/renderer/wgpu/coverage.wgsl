@@ -1,0 +1,100 @@
+// Coverage masks (CommandType::CoverageMasks): each edge of an outline adds, into a float
+// target, the signed area it sweeps to its right in every texel of its rows; a second draw
+// folds the sum by the fill rule into the mask image. See src/clip/coverage.rs for the same
+// sums on the CPU.
+
+struct Target {
+    size: vec2<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> image: Target;
+
+@group(0) @binding(1)
+var sums: texture_2d<f32>;
+
+fn clip_position(texel: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(2.0 * texel.x / image.size.x - 1.0, 1.0 - 2.0 * texel.y / image.size.y, 0.0, 1.0);
+}
+
+struct EdgeVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) edge: vec4<f32>,
+    @location(1) @interpolate(flat) corner: vec2<f32>,
+}
+
+// A quad over the edge's rows, from the texel the edge starts in to the mask's right side,
+// kept inside the mask's rect. The edge is counted from the rect's corner, and so is every
+// sum in the fragment shader: a mask comes out the same wherever its rect lies.
+@vertex
+fn vs_edge(
+    @builtin(vertex_index) index: u32,
+    @location(0) edge: vec4<f32>,
+    @location(1) rect: vec4<u32>,
+) -> EdgeVertex {
+    let r = vec4<f32>(rect);
+    let high = vec2<f32>(r.z, min(ceil(max(edge.y, edge.w)), r.w));
+    let low = min(max(floor(min(edge.xy, edge.zw)), vec2<f32>(0.0)), high);
+    let corner = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
+    var out: EdgeVertex;
+    out.position = clip_position(r.xy + mix(low, high, corner));
+    out.edge = edge;
+    out.corner = r.xy;
+    return out;
+}
+
+// The integral of the share of a unit texel right of x: all of it left of the texel, none
+// right of it.
+fn right_of(x: f32) -> f32 {
+    let inside = clamp(x, 0.0, 1.0);
+    return min(x, 0.0) + inside - 0.5 * inside * inside;
+}
+
+@fragment
+fn fs_edge(in: EdgeVertex) -> @location(0) vec4<f32> {
+    let texel = floor(in.position.xy) - in.corner;
+    let down = in.edge.y < in.edge.w;
+    let upper = select(in.edge.zw, in.edge.xy, down);
+    let lower = select(in.edge.xy, in.edge.zw, down);
+    let top = max(upper.y, texel.y);
+    let bottom = min(lower.y, texel.y + 1.0);
+    let slope = (lower.x - upper.x) / (lower.y - upper.y);
+    let xa = upper.x + (top - upper.y) * slope - texel.x;
+    let xb = upper.x + (bottom - upper.y) * slope - texel.x;
+    let lo = min(xa, xb);
+    let span = abs(xb - xa);
+    var share = clamp(1.0 - lo, 0.0, 1.0);
+    if (span > 1e-4) {
+        share = (right_of(lo + span) - right_of(lo)) / span;
+    }
+    let area = max(bottom - top, 0.0) * share;
+    return vec4<f32>(select(-area, area, down), 0.0, 0.0, 0.0);
+}
+
+struct CellVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) even_odd: f32,
+}
+
+@vertex
+fn vs_cell(
+    @builtin(vertex_index) index: u32,
+    @location(0) rule: vec4<f32>,
+    @location(1) rect: vec4<u32>,
+) -> CellVertex {
+    let r = vec4<f32>(rect);
+    let corner = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
+    var out: CellVertex;
+    out.position = clip_position(r.xy + r.zw * corner);
+    out.even_odd = rule.x;
+    return out;
+}
+
+@fragment
+fn fs_cell(in: CellVertex) -> @location(0) vec4<f32> {
+    let winding = abs(textureLoad(sums, vec2<i32>(in.position.xy), 0).r);
+    let folded = winding - 2.0 * floor(0.5 * winding);
+    let even_odd = select(folded, 2.0 - folded, folded > 1.0);
+    let coverage = select(min(winding, 1.0), even_odd, in.even_odd > 0.5);
+    return vec4<f32>(coverage);
+}

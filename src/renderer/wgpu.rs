@@ -10,6 +10,8 @@ use crate::image::ImageStore;
 use crate::paint::GlyphTexture;
 use crate::renderer::ShaderType;
 use crate::BlendFactor;
+
+mod coverage;
 use crate::FillRule;
 use crate::ImageId;
 use crate::ImageInfo;
@@ -529,6 +531,11 @@ pub struct WGPURenderer {
     mipmaps: Option<MipmapGenerator>,
     flush_count: u64,
     render_target_reader: RenderTargetReader,
+    /// Built on the first frame with coverage masks.
+    coverage: Option<coverage::CoveragePass>,
+    /// Whether coverage masks are worked out on the CPU and uploaded.
+    cpu_coverage_masks: bool,
+    coverage_scratch: (crate::clip::Coverage, Vec<u8>),
 }
 
 /// Rasterizes an image element into an offscreen canvas at the given size.
@@ -658,6 +665,7 @@ impl WGPURenderer {
 
     /// Creates a new renderer for the device.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        let device_backend = device.adapter_info().backend;
         let module = wgpu::ShaderModuleDescriptor {
             label: Some("femtovg"),
             source: wgpu::ShaderSource::Wgsl(
@@ -769,7 +777,62 @@ impl WGPURenderer {
             mipmaps: None,
             flush_count: 0,
             render_target_reader: RenderTargetReader::default(),
+            coverage: None,
+            // OpenGL ES 3.0 and WebGL 2 draw to a float target only with an extension, which
+            // a device does not report.
+            cpu_coverage_masks: device_backend == wgpu::Backend::Gl,
+            coverage_scratch: Default::default(),
         }
+    }
+
+    /// Whether glyph masks and other coverage masks are rasterized on the CPU and uploaded,
+    /// instead of drawn in two passes a frame. The default is the GPU, except on the OpenGL
+    /// backend, where the float target the passes need is an extension.
+    pub fn set_cpu_coverage_masks(&mut self, cpu: bool) {
+        self.cpu_coverage_masks = cpu;
+    }
+
+    /// Queues the frame's coverage masks: staged for the two passes of each image, or
+    /// rasterized here and uploaded with the frame's other uploads.
+    fn stage_coverage_masks(
+        &mut self,
+        images: &mut crate::image::ImageStore<Image>,
+        commands: &[super::Command],
+    ) -> Vec<coverage::Batch> {
+        let mut batches = Vec::new();
+        for command in commands {
+            let super::CommandType::CoverageMasks { image, masks } = &command.cmd_type else {
+                continue;
+            };
+            let Some(image) = images.get_mut(*image) else {
+                continue;
+            };
+            let target = match &image.texture {
+                Texture::Internal(texture)
+                    if !self.cpu_coverage_masks && texture.format() == wgpu::TextureFormat::R8Unorm =>
+                {
+                    Some(texture.clone())
+                }
+                _ => None,
+            };
+            if let Some(texture) = target {
+                let device = &self.device;
+                let pass = self.coverage.get_or_insert_with(|| coverage::CoveragePass::new(device));
+                batches.push(pass.stage(texture, masks));
+                continue;
+            }
+            for cell in &masks.cells {
+                let (mut scratch, mut mask) = std::mem::take(&mut self.coverage_scratch);
+                masks.rasterize(cell, &mut scratch, &mut mask);
+                let [x, y, width, height] = cell.rect.map(usize::from);
+                let source = imgref::Img::new(rgb::FromSlice::as_gray(&mask[..]), width, height);
+                if let Err(error) = self.update_image(image, source.into(), x, y) {
+                    log::warn!("femtovg: a coverage mask was not uploaded: {error:?}");
+                }
+                self.coverage_scratch = (scratch, mask);
+            }
+        }
+        batches
     }
 
     /// Whether an upload to `image` waits for the next frame's command buffer
@@ -1196,10 +1259,23 @@ impl Renderer for WGPURenderer {
         // Unsliced, the copies come first in the frame's own command buffer, so a frame flushed before the one
         // before it is submitted cannot overwrite what that one draws with. Sliced, the frame is submitted during
         // the flush and uploads through the queue, ahead of its first slice (see `SubmissionSlicing`).
+        let coverage_batches = self.stage_coverage_masks(images, &commands);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         self.encode_pending_copies(&mut encoder);
+        // The frame's new masks come before its first pass: nothing earlier in the frame reads their texels.
+        if let Some(pass) = self.coverage.as_mut().filter(|_| !coverage_batches.is_empty()) {
+            let (buffer, bytes) = pass.instances(&self.device);
+            if self.slicing.is_some() {
+                self.queue.write_buffer(buffer, 0, bytes);
+            } else if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
+                self.staging_belt
+                    .write_buffer(&mut encoder, buffer, 0, size)
+                    .copy_from_slice(bytes);
+            }
+            pass.encode(&self.device, &mut encoder, &coverage_batches);
+        }
         if self.slicing.is_some() {
             if !vertex_bytes.is_empty() {
                 self.queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
@@ -1307,6 +1383,8 @@ impl Renderer for WGPURenderer {
             render_pass_builder.command_index = index;
             render_pass_builder.set_clip_bounds(&command);
             match command.cmd_type {
+                // Drawn before the frame's first pass.
+                super::CommandType::CoverageMasks { .. } => {}
                 super::CommandType::SetRenderTarget(render_target) => {
                     current_render_target = render_target;
                     match render_target {
@@ -3377,6 +3455,8 @@ impl StencilUse {
                     Self::Unused
                 }
             }
+            // Drawn in passes of its own, ahead of the frame's.
+            CommandType::CoverageMasks { .. } => Self::Unused,
             CommandType::ConvexFill { .. } | CommandType::Stroke { .. } | CommandType::Triangles { .. } => {
                 if command.clip_active {
                     Self::Used
