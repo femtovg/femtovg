@@ -457,6 +457,9 @@ pub struct Canvas<T: Renderer> {
     // draws into that target.
     clip_stack: Vec<ClipEntry>,
     clip_planes: HashMap<RenderTarget, ClipPlaneState>,
+    // Pooled stores released with their clip plane armed: the next layer that
+    // takes one disarms it before drawing.
+    stale_clip_stores: HashSet<ImageId>,
     // The coverage masks of the clips that are no box.
     clip_masks: ClipMasks,
     // The coverage masks of thin fills.
@@ -547,6 +550,7 @@ where
             turbulence_lattices: Vec::new(),
             clip_stack: Vec::new(),
             clip_planes: HashMap::new(),
+            stale_clip_stores: HashSet::new(),
             clip_masks: ClipMasks::default(),
             fill_masks: FillMasks::default(),
             last_clip_boxes: None,
@@ -592,6 +596,7 @@ where
             turbulence_lattices: Vec::new(),
             clip_stack: Vec::new(),
             clip_planes: HashMap::new(),
+            stale_clip_stores: HashSet::new(),
             clip_masks: ClipMasks::default(),
             fill_masks: FillMasks::default(),
             last_clip_boxes: None,
@@ -5255,9 +5260,10 @@ fn decoration_metrics_fall_back_without_os2_and_post() {
     let font = canvas
         .add_font_mem(&font_without_tables(original, &[b"OS/2", b"post"]))
         .expect("stripped font should load into canvas");
+    // Wide enough to record the two decoration contours as geometry we can inspect.
     let paint = Paint::color(Color::black())
         .with_font(&[font])
-        .with_font_size(20.0)
+        .with_font_size(48.0)
         .with_text_baseline(Baseline::Alphabetic)
         .with_text_decoration(TextDecoration {
             underline: true,

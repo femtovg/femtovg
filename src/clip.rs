@@ -175,7 +175,9 @@ where
             .is_some_and(|plane| plane.count != 0)
     }
 
-    pub(crate) fn forget_clip_target(&mut self, target: RenderTarget) {
+    /// Drops the clips taken on `target`; true when it had a plane, whose clip the
+    /// renderer's stencil may still hold: dropping clips only marks a plane dirty.
+    pub(crate) fn forget_clip_target(&mut self, target: RenderTarget) -> bool {
         let removed: Vec<usize> = self
             .clip_stack
             .iter()
@@ -188,7 +190,7 @@ where
             }
             self.clip_stack.retain(|entry| entry.target != target);
         }
-        self.clip_planes.remove(&target);
+        self.clip_planes.remove(&target).is_some()
     }
 
     /// Intersects the clip region with `path` under the current transform,
@@ -3400,7 +3402,11 @@ fn a_concave_fill_under_two_pixels_wide_is_thin_and_a_convex_one_over_a_pixel_is
     let mut bars = Path::new();
     bars.rect(10.0, 20.3, 60.0, 1.5);
     bars.rect(10.0, 30.3, 60.0, 1.5);
-    assert_eq!(masked(&mut canvas, &bars), 0, "two of them, 1.5 px tall");
+    assert_eq!(masked(&mut canvas, &bars), 1, "two contours draw with the full fringe");
+    canvas.save();
+    canvas.scale(2.0, 2.0);
+    assert_eq!(masked(&mut canvas, &bars), 0, "the same bars are 3 device pixels tall");
+    canvas.restore();
     // A U whose strokes are `w` across.
     let u = |w: f32| {
         let mut path = Path::new();

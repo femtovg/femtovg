@@ -18,6 +18,14 @@ All notable changes to this project will be documented in this file.
   filter). Programs that are never drawn with take no driver memory. A draw whose
   program fails to build is skipped, and the error is logged.
 
+### Fixed
+
+- wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
+  of the layer that used it before. Its fills drew only where the old clip was.
+- Antialiased fills keep their edge at acute convex corners and no longer
+  draw spikes where a flattened curve doubles back. Thin compound fills such
+  as rings use the coverage mask up to the two-pixel threshold.
+
 ## [0.29.1] - 2026-12-05
 
 ### Changed
