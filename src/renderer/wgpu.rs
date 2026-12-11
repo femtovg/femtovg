@@ -1777,6 +1777,10 @@ impl Renderer for WGPURenderer {
         drop(image);
     }
 
+    fn draws_coverage_masks(&self) -> bool {
+        !self.cpu_coverage_masks
+    }
+
     fn max_texture_size(&self) -> usize {
         self.device.limits().max_texture_dimension_2d as usize
     }

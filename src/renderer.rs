@@ -520,6 +520,13 @@ pub trait Renderer {
         8192
     }
 
+    /// Whether the renderer draws [`CommandType::CoverageMasks`] itself, a frame's masks in a
+    /// few draws, instead of rasterizing each on the CPU and uploading it. A canvas then sends
+    /// its thin fills' masks that way too; otherwise it rasterizes them and uploads them once.
+    fn draws_coverage_masks(&self) -> bool {
+        false
+    }
+
     /// Additional bytes a pooled image needs to retain a stencil clip between
     /// passes. Zero when the attachment is included in the initial estimate.
     fn persistent_clip_cost(&self, _info: ImageInfo) -> usize {

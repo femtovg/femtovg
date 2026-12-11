@@ -1659,6 +1659,10 @@ impl Renderer for OpenGl {
         image.delete(&self.context);
     }
 
+    fn draws_coverage_masks(&self) -> bool {
+        !self.cpu_coverage_masks()
+    }
+
     fn max_texture_size(&self) -> usize {
         self.max_texture_size
     }

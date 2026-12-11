@@ -731,6 +731,7 @@ where
         for image in self.clip_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
         }
+        self.fill_masks.set_drawn(self.renderer.draws_coverage_masks());
         for image in self.fill_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
         }
@@ -2675,6 +2676,7 @@ where
         for image in self.clip_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
         }
+        self.fill_masks.set_drawn(self.renderer.draws_coverage_masks());
         for image in self.fill_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
         }
@@ -2738,6 +2740,10 @@ pub struct RecordingRenderer {
     /// When true, each image stores the pixels of every RGBA or gray `update_image` call it
     /// receives.
     pub retain_image_updates: bool,
+    /// What [`Renderer::draws_coverage_masks`] answers.
+    pub draws_coverage_masks: bool,
+    /// Number of image updates that succeeded.
+    pub image_update_count: usize,
 }
 
 #[cfg(test)]
@@ -2799,6 +2805,7 @@ impl Renderer for RecordingRenderer {
         if self.fail_image_updates {
             return Err(ErrorKind::UnknownError);
         }
+        self.image_update_count += 1;
         match (self.retain_image_updates, data) {
             (true, crate::ImageSource::Rgba(pixels)) => {
                 let (pixels, width, height) = pixels.to_contiguous_buf();
@@ -2822,6 +2829,10 @@ impl Renderer for RecordingRenderer {
 
     fn screenshot(&mut self) -> Result<imgref::ImgVec<rgb::RGBA8>, ErrorKind> {
         Ok(imgref::ImgVec::new(Vec::new(), 0, 0))
+    }
+
+    fn draws_coverage_masks(&self) -> bool {
+        self.draws_coverage_masks
     }
 
     fn max_texture_size(&self) -> usize {
