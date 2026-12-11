@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200">
+  <!-- The goo filter of codepen.io/A_krohn/pen/ZOQrMp (after Adrien Denat's Codrops tutorial): a blur, an alpha
+       threshold, and feComposite of SourceGraphic over the result. The filter is the pen's, verbatim. The pen
+       applies it with CSS to an HTML button that scripted particles leave; here the button is a 160 x 56 rect
+       (padding 20px 40px around a 0.85em label, which is left out) on the pen's page colour, and the particles
+       (25 px circles, scaled as the pen's timeline scales them) are frozen before the click (none yet),
+       with fixed values where the pen draws random ones. Probe: compare with the browsers. -->
+  <defs>
+    <filter id="filter-goo-2">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="7" result="blur"/>
+      <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 19 -9" result="goo"/>
+      <feComposite in="SourceGraphic" in2="goo"/>
+    </filter>
+  </defs>
+  <rect width="400" height="200" fill="#8fc400"/>
+  <g filter="url(#filter-goo-2)">
+    <rect x="120" y="72" width="160" height="56" fill="#222"/>
+  </g>
+</svg>

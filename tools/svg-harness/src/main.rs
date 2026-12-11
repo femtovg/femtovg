@@ -62,6 +62,7 @@ Drawing:
 
 Output:
   --stats                Print one JSON line of counters, timings and peak memory to stderr
+  --filter-log           Print each filter that is not run, and the primitive its chain stops at, to stderr
   --tree                 Print the usvg tree to stderr (render)
   --tree-size            Print the size usvg resolved for the root and stop (render; OUT.png optional)
   -h, --help             Print this help
@@ -183,6 +184,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 }
             }
             "--stats" => args.stats = true,
+            "--filter-log" => args.scene.filter_log = true,
             "--tree" => args.tree = true,
             "--tree-size" => args.tree_size = true,
             "--frames" => args.frames = parse_number(&flag, &value()?)?,

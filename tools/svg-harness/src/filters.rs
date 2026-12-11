@@ -1,9 +1,10 @@
 //! usvg filter chains as femtovg layer passes: the chains this backend can run, the drop-shadow idioms it draws
-//! with the canvas shadow, and the `feTurbulence` chains it renders into an image.
+//! with the canvas shadow, the `feTurbulence` chains it renders into an image, and the graphs of two-input
+//! primitives it lays out as one chain of composites.
 
 use std::sync::Arc;
 
-use femtovg::{BlendMode, Color, CompositeOperation, ImageFilter, Transform2D, TurbulenceKind};
+use femtovg::{BlendMode, Color, CompositeInput, CompositeOperation, ImageFilter, Transform2D, TurbulenceKind};
 use usvg::filter::Filter;
 use usvg::filtra_types::{
     self as ft, ColorInterpolation, ColorMatrix, CompositeOperator, Input, Node, Primitive as Kind, TransferFunction,
@@ -58,6 +59,12 @@ impl FilterSpace {
         )
     }
 
+    /// Whether the map takes an axis-aligned rect to one: a scale, a flip or a quarter turn.
+    fn keeps_rects(&self) -> bool {
+        const EPSILON: f32 = 1e-6;
+        (self.kx.abs() < EPSILON && self.ky.abs() < EPSILON) || (self.sx.abs() < EPSILON && self.sy.abs() < EPSILON)
+    }
+
     /// The one deviation a shadow blurs by: the larger device one.
     pub fn shadow_sigma(&self, sigma: f32) -> f32 {
         let (x, y) = self.deviations(sigma, sigma);
@@ -66,7 +73,7 @@ impl FilterSpace {
 }
 
 /// The group's filter as layer passes, each in the colour space its primitive asks for: blurs, colour matrices,
-/// alpha transfers, morphologies and offsets chained from the source graphic or its alpha. Stops at a primitive it
+/// affine transfers, morphologies and offsets chained from the source graphic or its alpha. Stops at a primitive it
 /// cannot map, before a final `feBlend` (see `blur_blend`), and at a final `feMerge` or `feComposite` that composites
 /// the source graphic with the chain's result (`with_source`).
 pub struct LayerChain {
@@ -78,6 +85,8 @@ pub struct LayerChain {
     /// The Porter-Duff operator the group's filtered layer and the group itself composite under, and whether the
     /// layer draws first.
     pub with_source: Option<(CompositeOperation, bool)>,
+    /// The primitive an incomplete chain stops at.
+    pub stopped_at: Option<&'static str>,
 }
 
 impl LayerChain {
@@ -137,6 +146,7 @@ pub fn layer_chain(group: &usvg::Group, filters: &Filters, scale: f32, root: Tra
         linear: false,
         complete: true,
         with_source: None,
+        stopped_at: None,
     };
     let [f] = filters else {
         chain.complete = filters.is_empty();
@@ -183,7 +193,7 @@ pub fn layer_chain(group: &usvg::Group, filters: &Filters, scale: f32, root: Tra
                 Some(blur)
             }
             Kind::ColorMatrix(cm) if from_previous(&input(0)) => color_matrix(cm),
-            Kind::ComponentTransfer(ct) if from_previous(&input(0)) => alpha_transfer_matrix(ct),
+            Kind::ComponentTransfer(ct) if from_previous(&input(0)) => affine_transfer_matrix(ct),
             // A radius that is not positive on both axes disables the primitive (Filter Effects 1, 9.17).
             Kind::Morphology(m) if from_previous(&input(0)) && !(m.radius_x > 0.0 && m.radius_y > 0.0) => {
                 previous = Some(index);
@@ -198,6 +208,7 @@ pub fn layer_chain(group: &usvg::Group, filters: &Filters, scale: f32, root: Tra
         };
         let Some(pass) = pass else {
             chain.complete = matches!(prim.primitive, Kind::Blend(_));
+            chain.stopped_at = Some(primitive_name(&prim.primitive));
             break;
         };
         if previous.is_none() && matches!(primary_input(prim), Some(Input::SourceAlpha)) {
@@ -271,27 +282,21 @@ fn color_matrix(kind: &ColorMatrix) -> Option<ImageFilter> {
     }
 }
 
-/// A component transfer that leaves colour alone and maps alpha affinely (`feFuncA type="linear"` or a two-entry
-/// `table`) as the colour matrix row `a' = slope * a + intercept`. Anything else is not translated.
-fn alpha_transfer_matrix(ct: &ft::ComponentTransfer) -> Option<ImageFilter> {
-    if !matches!(ct.red, TransferFunction::Identity)
-        || !matches!(ct.green, TransferFunction::Identity)
-        || !matches!(ct.blue, TransferFunction::Identity)
-    {
-        return None;
-    }
-    let (slope, intercept) = match &ct.alpha {
-        TransferFunction::Identity => (1.0, 0.0),
-        TransferFunction::Linear { slope, intercept } => (*slope, *intercept),
-        TransferFunction::Table(values) if values.len() == 2 => (values[1] - values[0], values[0]),
-        _ => return None,
+/// A component transfer whose functions are all affine (`identity`, `linear`, or a two-entry `table`) as the colour
+/// matrix with `c' = slope * c + intercept` on each channel's diagonal. Anything else is not translated.
+fn affine_transfer_matrix(ct: &ft::ComponentTransfer) -> Option<ImageFilter> {
+    let affine = |function: &TransferFunction| match function {
+        TransferFunction::Identity => Some((1.0, 0.0)),
+        TransferFunction::Linear { slope, intercept } => Some((*slope, *intercept)),
+        TransferFunction::Table(values) if values.len() == 2 => Some((values[1] - values[0], values[0])),
+        _ => None,
     };
     let mut matrix = [0.0f32; 20];
-    matrix[0] = 1.0;
-    matrix[6] = 1.0;
-    matrix[12] = 1.0;
-    matrix[18] = slope;
-    matrix[19] = intercept;
+    for (row, function) in [&ct.red, &ct.green, &ct.blue, &ct.alpha].into_iter().enumerate() {
+        let (slope, intercept) = affine(function)?;
+        matrix[row * 6] = slope;
+        matrix[row * 5 + 4] = intercept;
+    }
     Some(ImageFilter::ColorMatrix { matrix })
 }
 
@@ -332,6 +337,31 @@ fn primitive_crop(group: &usvg::Group, f: &Filter, subregion: ft::Rect, root: Tr
         width: x1 - x0,
         height: y1 - y0,
     })
+}
+
+/// A primitive's subregion within the filter region for a graph chain, in root device pixels: x, y, width,
+/// height. Empty when nothing is inside both or the subregion has no size, which makes the primitive's result
+/// transparent. A flood fills every pixel its region touches, so an edge that lands on a pixel boundary must
+/// stay there: an edge within 1/256 px of a whole pixel, as f32 transforms leave it, is that pixel.
+fn graph_region(group: &usvg::Group, f: &Filter, subregion: ft::Rect, root: Transform2D) -> Option<[f32; 4]> {
+    let ts = group.abs_transform();
+    let region = f.rect().transform(ts)?;
+    let inside = user_rect(subregion)
+        .and_then(|r| r.transform(ts))
+        .and_then(|r| region.to_rect().intersect(&r.to_rect()));
+    let Some(r) = inside else {
+        return Some([0.0; 4]);
+    };
+    let snap = |v: f32| {
+        if (v - v.round()).abs() < 1.0 / 256.0 {
+            v.round()
+        } else {
+            v
+        }
+    };
+    let (x0, y0, x1, y1) = device_bounds(&root, r);
+    let (x0, y0, x1, y1) = (snap(x0), snap(y0), snap(x1), snap(y1));
+    Some([x0, y0, x1 - x0, y1 - y0])
 }
 
 /// The rects a browser hard-clips a filtered group to, in root space: the filter region bounds the source graphic
@@ -900,9 +930,9 @@ pub fn turbulence_plan(
             {
                 stencil = true;
             }
-            // An `feComponentTransfer` that only rescales alpha is one colour-matrix row.
+            // An `feComponentTransfer` of affine functions is one colour matrix.
             Kind::ComponentTransfer(ct) if from_previous(&input(0)) => {
-                chain.push(alpha_transfer_matrix(ct)?);
+                chain.push(affine_transfer_matrix(ct)?);
                 interpolation = p.color_interpolation;
             }
             // `feBlend` of the noise with the source graphic, last. For a mode where the order matters and the
@@ -969,4 +999,514 @@ pub fn turbulence_plan(
 /// A filtra rect as a usvg one; `None` when it is empty.
 fn user_rect(r: ft::Rect) -> Option<usvg::NonZeroRect> {
     usvg::NonZeroRect::from_xywh(r.x, r.y, r.width, r.height)
+}
+
+/// A primitive's element name, with a composite's operator.
+fn primitive_name(primitive: &Kind<usvg::Group>) -> &'static str {
+    match primitive {
+        Kind::Blend(_) => "feBlend",
+        Kind::ColorMatrix(_) => "feColorMatrix",
+        Kind::ComponentTransfer(_) => "feComponentTransfer",
+        Kind::Composite(c) => match c.operator {
+            CompositeOperator::Arithmetic { .. } => "feComposite arithmetic",
+            _ => "feComposite",
+        },
+        Kind::ConvolveMatrix(_) => "feConvolveMatrix",
+        Kind::DiffuseLighting(_) => "feDiffuseLighting",
+        Kind::DisplacementMap(_) => "feDisplacementMap",
+        Kind::DropShadow(_) => "feDropShadow",
+        Kind::Flood(_) => "feFlood",
+        Kind::GaussianBlur(_) => "feGaussianBlur",
+        Kind::Image(_) => "feImage",
+        Kind::Merge(_) => "feMerge",
+        Kind::Morphology(_) => "feMorphology",
+        Kind::Offset(_) => "feOffset",
+        Kind::SpecularLighting(_) => "feSpecularLighting",
+        Kind::Tile(_) => "feTile",
+        Kind::Turbulence(_) => "feTurbulence",
+    }
+}
+
+/// The filters' primitives with their inputs, for the filter log: `feOffset(SourceAlpha) feComposite(1 0) ...`.
+pub fn describe(filters: &Filters) -> String {
+    let input = |input: &Input| match input {
+        Input::SourceGraphic => "SourceGraphic".to_string(),
+        Input::SourceAlpha => "SourceAlpha".to_string(),
+        Input::Result(index) => index.to_string(),
+    };
+    let chains: Vec<String> = filters
+        .iter()
+        .map(|f| {
+            let nodes: Vec<String> = f
+                .nodes()
+                .iter()
+                .map(|node| {
+                    let inputs: Vec<String> = node.inputs.iter().map(input).collect();
+                    format!("{}({})", primitive_name(&node.primitive), inputs.join(" "))
+                })
+                .collect();
+            nodes.join(" ")
+        })
+        .collect();
+    chains.join(" | ")
+}
+
+/// One pass of a [`GraphChain`].
+#[derive(Clone, Copy)]
+pub enum GraphPass {
+    Filter(ImageFilter),
+    /// `feBlend` of the chain's image over a flood: the colour, in the blend's colour space, and its region in root
+    /// device pixels.
+    BlendFlood {
+        mode: BlendMode,
+        color: Color,
+        region: [f32; 4],
+    },
+    /// `feBlend` of the chain's image over the source graphic, precaptured in the blend's colour space.
+    BlendSource {
+        mode: BlendMode,
+        linear: bool,
+    },
+    /// `feComposite` of the chain's image with an `feImage`: the primitive's place in the filter, the pixels its
+    /// picture covers in root device space, and whether the composite runs in linearRGB. The picture is
+    /// precaptured (see [`GraphChain::images`]).
+    CompositeImage {
+        operator: femtovg::CompositeOperator,
+        other_first: bool,
+        node: usize,
+        region: [u32; 4],
+        linear: bool,
+    },
+}
+
+/// A filter whose primitives read results other than the one before them, as one chain of layer passes (see
+/// [`graph_chain`]), back in sRGB at its end.
+pub struct GraphChain {
+    pub passes: Vec<GraphPass>,
+}
+
+impl GraphChain {
+    /// Whether a pass blends with the precaptured source graphic, and in linearRGB.
+    pub fn blend_source(&self) -> Option<bool> {
+        self.passes.iter().find_map(|pass| match pass {
+            GraphPass::BlendSource { linear, .. } => Some(*linear),
+            _ => None,
+        })
+    }
+
+    /// The `feImage` pictures the passes read: each primitive's place in the filter, its pixels in root device
+    /// space, and whether it is read in linearRGB.
+    pub fn images(&self) -> impl Iterator<Item = (usize, [u32; 4], bool)> + '_ {
+        self.passes.iter().filter_map(|pass| match pass {
+            GraphPass::CompositeImage {
+                node, region, linear, ..
+            } => Some((*node, *region, *linear)),
+            _ => None,
+        })
+    }
+}
+
+/// The picture of the filter's `feImage` at `node`: the subtree usvg made of it, and the transform that places it
+/// in the user space of `group` (its primitive subregion's corner).
+pub fn fe_image(filters: &Filters, node: usize) -> Option<(&usvg::Group, usvg::Transform)> {
+    let [f] = filters else { return None };
+    let Kind::Image(root) = &f.nodes().get(node)?.primitive else {
+        return None;
+    };
+    let subregion = f.subregions()[node];
+    Some((root, usvg::Transform::from_translate(subregion.x, subregion.y)))
+}
+
+/// What a primitive's result is while a filter graph is laid out as one chain.
+#[derive(Clone, Copy, PartialEq)]
+enum Value {
+    /// The source graphic.
+    Source,
+    /// The source's alpha times a gain, clamped, with no colour.
+    Alpha(f32),
+    /// A flood: its colour (sRGB, not premultiplied) and its region in root device pixels.
+    Flood(Color, [f32; 4]),
+    /// The image the chain held after its pass of this number. Only the newest can be read.
+    Chain(u32),
+    /// An `feImage`: the primitive's place in the filter and the whole pixels its subregion touches, in root
+    /// device space (x, y, width, height).
+    Image(usize, [u32; 4]),
+}
+
+/// The second operation a two-input primitive runs as.
+#[derive(Clone, Copy)]
+enum Combine {
+    Composite(femtovg::CompositeOperator),
+    Blend(ft::BlendMode),
+}
+
+struct Graph<'a> {
+    group: &'a usvg::Group,
+    filter: &'a Filter,
+    root: Transform2D,
+    passes: Vec<GraphPass>,
+    /// The number of the value the chain's image holds; `None` while it is still the source graphic.
+    holds: Option<u32>,
+    count: u32,
+    /// The image is in linearRGB.
+    linear: bool,
+    /// The image has no colour (it derives from the source's alpha), so it is the same in either colour space.
+    colorless: bool,
+}
+
+impl Graph<'_> {
+    fn push(&mut self, filter: ImageFilter) {
+        self.passes.push(GraphPass::Filter(filter));
+    }
+
+    fn running(&self, value: Value) -> bool {
+        match value {
+            Value::Source => self.holds.is_none(),
+            Value::Chain(n) => self.holds == Some(n),
+            Value::Alpha(_) | Value::Flood(..) | Value::Image(..) => false,
+        }
+    }
+
+    /// Takes the image into the colour space of the primitive about to read it.
+    fn enter_space(&mut self, linear: bool) {
+        if self.linear != linear {
+            if !self.colorless {
+                self.push(color_space_pass(linear));
+            }
+            self.linear = linear;
+        }
+    }
+
+    /// A flood's colour in a colour space.
+    fn flood_color(color: Color, linear: bool) -> Color {
+        if linear {
+            linear_rgb(color)
+        } else {
+            color
+        }
+    }
+
+    fn as_input(value: Value, linear: bool) -> Option<CompositeInput> {
+        match value {
+            Value::Source => Some(CompositeInput::Source { to_linear_rgb: linear }),
+            Value::Alpha(gain) => Some(CompositeInput::SourceAlpha { gain }),
+            Value::Flood(color, region) => Some(CompositeInput::Flood {
+                color: Self::flood_color(color, linear),
+                region: Some(region),
+            }),
+            Value::Chain(_) | Value::Image(..) => None,
+        }
+    }
+
+    /// A composite pass of the chain's image with `other`.
+    fn composite(
+        &mut self,
+        operator: femtovg::CompositeOperator,
+        other: Value,
+        other_first: bool,
+        linear: bool,
+    ) -> Option<()> {
+        match other {
+            Value::Image(node, region) => self.passes.push(GraphPass::CompositeImage {
+                operator,
+                other_first,
+                node,
+                region,
+                linear,
+            }),
+            other => self.push(ImageFilter::Composite {
+                operator,
+                other: Self::as_input(other, linear)?,
+                other_first,
+            }),
+        }
+        Some(())
+    }
+
+    /// Makes `value` the chain's image, in the given colour space: where it is not already, the image is replaced
+    /// by it with a composite that keeps only its second input.
+    fn materialize(&mut self, value: Value, linear: bool) -> Option<()> {
+        if self.running(value) {
+            self.enter_space(linear);
+            return Some(());
+        }
+        match value {
+            // From the untouched source its alpha is one matrix, which a blur after it takes into its own draw.
+            Value::Alpha(gain) if self.holds.is_none() => {
+                let mut matrix = [0.0f32; 20];
+                matrix[18] = gain;
+                self.push(ImageFilter::ColorMatrix { matrix });
+            }
+            Value::Chain(_) => return None,
+            _ => self.composite(
+                femtovg::CompositeOperator::Arithmetic {
+                    k1: 0.0,
+                    k2: 0.0,
+                    k3: 1.0,
+                    k4: 0.0,
+                },
+                value,
+                false,
+                linear,
+            )?,
+        }
+        self.linear = linear;
+        self.colorless = matches!(value, Value::Alpha(_));
+        // Not the source any more, and no primitive's result yet.
+        self.holds = Some(0);
+        Some(())
+    }
+
+    /// The image now holds a new result.
+    fn result(&mut self) -> Value {
+        self.count += 1;
+        self.holds = Some(self.count);
+        Value::Chain(self.count)
+    }
+
+    /// Whether a primitive's subregion takes nothing from the filter region.
+    fn covers_region(&self, subregion: ft::Rect) -> bool {
+        let ts = self.group.abs_transform();
+        let (Some(region), Some(sub)) = (
+            self.filter.rect().transform(ts),
+            user_rect(subregion).and_then(|r| r.transform(ts)),
+        ) else {
+            return false;
+        };
+        const EPSILON: f32 = 1e-3;
+        sub.x() <= region.x() + EPSILON
+            && sub.y() <= region.y() + EPSILON
+            && sub.right() >= region.right() - EPSILON
+            && sub.bottom() >= region.bottom() - EPSILON
+    }
+
+    fn crop(&mut self, subregion: ft::Rect) {
+        if let Some([x, y, width, height]) = graph_region(self.group, self.filter, subregion, self.root) {
+            self.push(ImageFilter::Crop { x, y, width, height });
+        }
+    }
+
+    /// A primitive that leaves its input as it is: the same value where its subregion crops nothing, else the
+    /// input cropped.
+    fn pass_through(&mut self, value: Value, subregion: ft::Rect, linear: bool) -> Option<Value> {
+        if self.covers_region(subregion) {
+            return Some(value);
+        }
+        self.materialize(value, linear)?;
+        self.crop(subregion);
+        Some(self.result())
+    }
+
+    /// A one-input primitive's pass over `value`.
+    fn unary(&mut self, value: Value, pass: ImageFilter, subregion: ft::Rect, linear: bool) -> Option<Value> {
+        self.materialize(value, linear)?;
+        // A matrix that leaves colour alone keeps a colourless image colourless.
+        if let ImageFilter::ColorMatrix { matrix } = pass {
+            self.colorless &= matrix[..15].iter().all(|v| *v == 0.0);
+        }
+        self.push(pass);
+        self.crop(subregion);
+        Some(self.result())
+    }
+
+    /// A two-input primitive: `first` is its `in`.
+    fn binary(
+        &mut self,
+        combine: Combine,
+        first: Value,
+        second: Value,
+        subregion: ft::Rect,
+        linear: bool,
+    ) -> Option<Value> {
+        use femtovg::CompositeOperator as Op;
+        let combine = match combine {
+            Combine::Blend(ft::BlendMode::Normal) => Combine::Composite(Op::Over),
+            other => other,
+        };
+        // Over, a blend, lighter and xor leave the other input as it is where one is fully transparent.
+        let transparent = |value: Value| matches!(value, Value::Flood(color, _) if color.a <= 0.0);
+        if matches!(
+            combine,
+            Combine::Blend(_) | Combine::Composite(Op::Over | Op::Lighter | Op::Xor)
+        ) {
+            if transparent(second) {
+                return self.pass_through(first, subregion, linear);
+            }
+            if transparent(first) {
+                return self.pass_through(second, subregion, linear);
+            }
+        }
+        // The image is one input and the other rides the pass; when it is neither, it becomes the second.
+        let (other, other_first) = if self.running(first) {
+            (second, false)
+        } else if self.running(second) {
+            (first, true)
+        } else {
+            self.materialize(second, linear)?;
+            (first, true)
+        };
+        self.enter_space(linear);
+        match combine {
+            Combine::Composite(operator) => {
+                self.composite(operator, other, other_first, linear)?;
+                self.colorless &= matches!(other, Value::Alpha(_));
+            }
+            Combine::Blend(mode) => {
+                // The blend pass has the image on top: with it below, the mode must not care.
+                if other_first && !blend_commutes(mode) {
+                    return None;
+                }
+                let mode = fe_blend_mode(mode);
+                self.passes.push(match other {
+                    Value::Flood(color, region) => GraphPass::BlendFlood {
+                        mode,
+                        color: Self::flood_color(color, linear),
+                        region,
+                    },
+                    Value::Source => GraphPass::BlendSource { mode, linear },
+                    Value::Alpha(_) | Value::Chain(_) | Value::Image(..) => return None,
+                });
+                self.colorless = false;
+            }
+        }
+        self.crop(subregion);
+        Some(self.result())
+    }
+}
+
+/// A filter whose primitives read the source graphic, its alpha, a flood or an `feImage` beside the result before them - an
+/// inner shadow's `feComposite operator="arithmetic"` against the source's alpha, a flood composited or blended
+/// with the chain, a final merge with the source - as one chain of passes: the chain holds one image, and a
+/// two-input primitive runs as a composite (or blend) of that image with the other input, which the pass reads
+/// from the layer's capture or carries as a colour. `None` when a primitive needs an earlier result the chain no
+/// longer holds, or is not mapped.
+pub fn graph_chain(group: &usvg::Group, filters: &Filters, scale: f32, root: Transform2D) -> Option<GraphChain> {
+    let [f] = filters else { return None };
+    let space = FilterSpace::of(group, scale);
+    let subregions = f.subregions();
+    let mut graph = Graph {
+        group,
+        filter: f,
+        root,
+        passes: Vec::new(),
+        holds: None,
+        count: 0,
+        linear: false,
+        colorless: false,
+    };
+    let mut values: Vec<Value> = Vec::with_capacity(f.nodes().len());
+    for (index, prim) in f.nodes().iter().enumerate() {
+        let input = |i: usize| match prim.inputs.get(i) {
+            Some(Input::SourceGraphic) | None => Some(Value::Source),
+            Some(Input::SourceAlpha) => Some(Value::Alpha(1.0)),
+            Some(Input::Result(r)) => values.get(*r).copied(),
+        };
+        let linear = prim.color_interpolation == ColorInterpolation::LinearRgb;
+        let subregion = subregions[index];
+        let value = match &prim.primitive {
+            Kind::Flood(flood) => {
+                let color = flood_color(flood.color, flood.opacity);
+                // A flood's region is a rect of device pixels: under a rotation or a skew, where it is not, a
+                // flood that shows is not mapped.
+                if color.a > 0.0 && !space.keeps_rects() {
+                    return None;
+                }
+                Value::Flood(color, graph_region(group, f, subregion, root)?)
+            }
+            Kind::Image(_) => {
+                // As a flood's, its subregion is a rect of device pixels.
+                if !space.keeps_rects() {
+                    return None;
+                }
+                let [x, y, width, height] = graph_region(group, f, subregion, root)?;
+                let (x0, y0) = (x.floor().max(0.0), y.floor().max(0.0));
+                let (x1, y1) = ((x + width).ceil(), (y + height).ceil());
+                if x1 > x0 && y1 > y0 {
+                    Value::Image(index, [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+                } else {
+                    Value::Flood(Color::rgbaf(0.0, 0.0, 0.0, 0.0), [0.0; 4])
+                }
+            }
+            Kind::GaussianBlur(b) => match gaussian_blur(b, space) {
+                Some(blur) => graph.unary(input(0)?, blur, subregion, linear)?,
+                None => graph.pass_through(input(0)?, subregion, linear)?,
+            },
+            Kind::Offset(o) => {
+                let (dx, dy) = space.vector(o.dx, o.dy);
+                graph.unary(input(0)?, ImageFilter::Offset { dx, dy }, subregion, linear)?
+            }
+            Kind::Morphology(m) if !(m.radius_x > 0.0 && m.radius_y > 0.0) => {
+                graph.pass_through(input(0)?, subregion, linear)?
+            }
+            Kind::Morphology(m) => graph.unary(input(0)?, morphology(m, space), subregion, linear)?,
+            Kind::ColorMatrix(cm) => {
+                let pass = color_matrix(cm)?;
+                // A matrix that only scales the source's alpha stays an input a later pass reads in place
+                // (Figma's `hardAlpha`).
+                match (input(0)?, pass) {
+                    (Value::Alpha(gain), ImageFilter::ColorMatrix { matrix })
+                        if matrix[15..18] == [0.0; 3]
+                            && matrix[19] == 0.0
+                            && matrix[18] >= 0.0
+                            && graph.covers_region(subregion) =>
+                    {
+                        Value::Alpha(gain * matrix[18])
+                    }
+                    (value, pass) => graph.unary(value, pass, subregion, linear)?,
+                }
+            }
+            Kind::ComponentTransfer(ct) => graph.unary(input(0)?, affine_transfer_matrix(ct)?, subregion, linear)?,
+            Kind::Composite(c) => {
+                use femtovg::CompositeOperator as Op;
+                let operator = match c.operator {
+                    CompositeOperator::Over => Op::Over,
+                    CompositeOperator::In => Op::In,
+                    CompositeOperator::Out => Op::Out,
+                    CompositeOperator::Atop => Op::Atop,
+                    CompositeOperator::Xor => Op::Xor,
+                    CompositeOperator::Lighter => Op::Lighter,
+                    CompositeOperator::Arithmetic { k1, k2, k3, k4 } => Op::Arithmetic { k1, k2, k3, k4 },
+                };
+                graph.binary(Combine::Composite(operator), input(0)?, input(1)?, subregion, linear)?
+            }
+            Kind::Blend(b) => graph.binary(Combine::Blend(b.mode), input(0)?, input(1)?, subregion, linear)?,
+            // Each node over the ones before it.
+            Kind::Merge(_) => {
+                let mut below = input(0)?;
+                for i in 1..prim.inputs.len() {
+                    let last = i + 1 == prim.inputs.len();
+                    // Only the merge's own result is cropped to its subregion.
+                    let region = if last { subregion } else { ft_rect(f.rect()) };
+                    below = graph.binary(
+                        Combine::Composite(femtovg::CompositeOperator::Over),
+                        input(i)?,
+                        below,
+                        region,
+                        linear,
+                    )?;
+                }
+                if prim.inputs.len() == 1 {
+                    below = graph.pass_through(below, subregion, linear)?;
+                }
+                below
+            }
+            _ => return None,
+        };
+        values.push(value);
+    }
+    let last = *values.last()?;
+    let space = graph.linear;
+    graph.materialize(last, space)?;
+    graph.enter_space(false);
+    Some(GraphChain { passes: graph.passes })
+}
+
+/// A usvg rect as a filtra one.
+fn ft_rect(r: usvg::NonZeroRect) -> ft::Rect {
+    ft::Rect {
+        x: r.x(),
+        y: r.y(),
+        width: r.width(),
+        height: r.height(),
+    }
 }

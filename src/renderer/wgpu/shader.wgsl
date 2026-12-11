@@ -54,6 +54,7 @@ const SHADER_TYPE_FilterImageBlend: i32 = 15;
 const SHADER_TYPE_FilterImageMorphology: i32 = 16;
 const SHADER_TYPE_FilterImageOffset: i32 = 17;
 const SHADER_TYPE_FillBlur: i32 = 18;
+const SHADER_TYPE_FilterImageComposite: i32 = 19;
 
 const TAU: f32 = 6.28318530717958647692528676655900577;
 
@@ -223,6 +224,9 @@ fn shade(vertex: VertexOutput, clip: f32) -> vec4<f32> {
         }
         case SHADER_TYPE_FilterImageBlend: {
             return renderBlend(vertex, params);
+        }
+        case SHADER_TYPE_FilterImageComposite: {
+            return renderComposite(vertex, params);
         }
         case SHADER_TYPE_FilterImageMorphology: {
             return renderMorphology(vertex, params);

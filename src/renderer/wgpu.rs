@@ -2177,6 +2177,9 @@ fn single_pass_filter(
     let target_info = images.get(target_image).unwrap().info;
     params.shader_type = shader_type;
     let mut slots = slots;
+    if shader_type == ShaderType::FilterImageComposite {
+        slots[6] = f32::from(u8::from(command.blend_pass.backdrop_flipped));
+    }
     if shader_type == ShaderType::FilterImageBlend {
         let pass = command.blend_pass;
         slots[1] = f32::from(u8::from(pass.backdrop_flipped));

@@ -63,6 +63,7 @@ varying vec2 fpos;
  #define SHADER_TYPE_FilterImageMorphology 16
  #define SHADER_TYPE_FilterImageOffset 17
  #define SHADER_TYPE_FillBlur 18
+ #define SHADER_TYPE_FilterImageComposite 19
 
 float sdroundrect(vec2 pt, vec2 ext, float rad) {
     vec2 ext2 = ext - vec2(rad,rad);
@@ -416,6 +417,7 @@ vec4 renderColorMatrix();
 vec4 renderTurbulence();
 vec4 renderTransfer();
 vec4 renderBlend();
+vec4 renderComposite();
 vec4 renderMorphology();
 vec4 renderOffset();
 
@@ -470,6 +472,8 @@ void main(void) {
     result = renderTransfer();
 #elif SELECT_SHADER == SHADER_TYPE_FilterImageBlend
     result = renderBlend();
+#elif SELECT_SHADER == SHADER_TYPE_FilterImageComposite
+    result = renderComposite();
 #elif SELECT_SHADER == SHADER_TYPE_FilterImageMorphology
     result = renderMorphology();
 #elif SELECT_SHADER == SHADER_TYPE_FilterImageOffset
@@ -489,7 +493,7 @@ void main(void) {
 #endif
 
 #ifdef ENABLE_GLYPH_TEXTURE
-#if SELECT_SHADER != SHADER_TYPE_FilterImageBlend
+#if SELECT_SHADER != SHADER_TYPE_FilterImageBlend && SELECT_SHADER != SHADER_TYPE_FilterImageComposite
     // Textured tris
     vec4 mask = texture2D(glyphtex, ftcoord);
 
@@ -505,7 +509,7 @@ void main(void) {
     result *= mask;
 #endif
 #else
-#if SELECT_SHADER != SHADER_TYPE_Stencil && SELECT_SHADER != SHADER_TYPE_FilterImage && SELECT_SHADER != SHADER_TYPE_FilterImageColorMatrix && SELECT_SHADER != SHADER_TYPE_FilterImageTurbulence && SELECT_SHADER != SHADER_TYPE_FilterImageTransfer && SELECT_SHADER != SHADER_TYPE_FilterImageMorphology && SELECT_SHADER != SHADER_TYPE_FilterImageOffset
+#if SELECT_SHADER != SHADER_TYPE_Stencil && SELECT_SHADER != SHADER_TYPE_FilterImage && SELECT_SHADER != SHADER_TYPE_FilterImageColorMatrix && SELECT_SHADER != SHADER_TYPE_FilterImageTurbulence && SELECT_SHADER != SHADER_TYPE_FilterImageTransfer && SELECT_SHADER != SHADER_TYPE_FilterImageMorphology && SELECT_SHADER != SHADER_TYPE_FilterImageOffset && SELECT_SHADER != SHADER_TYPE_FilterImageComposite
         // Not stencil fill
         // Combine alpha
         result *= strokeAlpha * scissor;
