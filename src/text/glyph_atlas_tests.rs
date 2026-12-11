@@ -330,6 +330,37 @@ fn a_cold_run_queues_its_masks_as_one_command() {
     assert_eq!(kinds, "Mq");
 }
 
+/// A frame's runs add their masks to the command the first one queued for the texture: a
+/// renderer pays for each command with passes of its own.
+#[test]
+fn the_runs_of_a_frame_queue_a_textures_masks_as_one_command() {
+    let (mut canvas, font) = canvas();
+    for text in ["Batch", "Other", "Batch"] {
+        canvas
+            .stroke_glyph_run(font, &[], glyphs(text), &stroke_paint())
+            .unwrap();
+    }
+    let commands: Vec<_> = canvas
+        .commands
+        .iter()
+        .filter_map(|command| match &command.cmd_type {
+            CommandType::CoverageMasks { image, masks } => Some((*image, masks.cells.len())),
+            _ => None,
+        })
+        .collect();
+    // B a t c h O e r: "Other" shares t and h, and the second "Batch" is cached.
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0].1, 8);
+    assert_every_cached_glyph_has_its_mask_queued(&canvas);
+
+    // The next frame starts a command of its own.
+    canvas.flush_to_output(());
+    canvas
+        .stroke_glyph_run(font, &[], glyphs("Nix"), &stroke_paint())
+        .unwrap();
+    assert_eq!(queued_masks(&canvas).len(), 3);
+}
+
 /// Fills `letter` at `size` and returns how many masks the draw queued.
 #[cfg(not(feature = "swash"))]
 fn fill_at(canvas: &mut TestCanvas, font: FontId, letter: char, size: f32) -> usize {

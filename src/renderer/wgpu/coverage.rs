@@ -1,7 +1,8 @@
-//! `CommandType::CoverageMasks` on the GPU: a frame's masks for one image are
-//! two passes, however many they are. The first draws every edge as one
-//! instance into a float target, adding the signed area it sweeps; the second
-//! draws every mask's rect into the image, folding the sums by the fill rule.
+//! `CommandType::CoverageMasks` on the GPU: a frame's masks are one pass and
+//! one more for each image they go into, however many they are. The first
+//! draws every edge as one instance into a float target, adding the signed
+//! area it sweeps; the others draw the masks' rects into their image, folding
+//! the sums by the fill rule. The images lie side by side in the float target.
 
 use std::collections::HashMap;
 
@@ -33,16 +34,61 @@ pub(super) struct CoveragePass {
     edge_layout: wgpu::BindGroupLayout,
     cell_layout: wgpu::BindGroupLayout,
     instances: wgpu::Buffer,
-    /// The float target, as large as the largest image written so far.
+    /// The float target, as large as the largest frame of masks so far.
     sums: Option<wgpu::Texture>,
-    /// The size uniform and the bind groups of an image size.
-    sizes: HashMap<[u32; 2], (wgpu::BindGroup, wgpu::BindGroup)>,
+    /// The bind group of the edges: the float target's size.
+    edge_group: Option<wgpu::BindGroup>,
+    /// The bind group of the cells of an image size: the size and the float target.
+    sizes: HashMap<[u32; 2], wgpu::BindGroup>,
     staged: Vec<Instance>,
+    /// The frame's commands, each one image's masks.
+    batches: Vec<Batch>,
+    packing: Packing,
 }
 
-/// The instances of one image's masks: its edges, then its cells.
-pub(super) struct Batch {
-    pub(super) texture: wgpu::Texture,
+/// Where the next image's sums go in the float target: in rows, left to right.
+#[derive(Debug, Default)]
+struct Packing {
+    /// How many times the target was full and started over this frame.
+    sheet: u32,
+    next: [u32; 2],
+    row_height: u32,
+    /// The size the sheets need.
+    extent: [u32; 2],
+}
+
+/// The sums of as many images as fit this much share an edge pass: eight glyph
+/// atlas textures, 4 MiB of half floats.
+const SHEET_SIZE: [u32; 2] = [2048, 1024];
+
+impl Packing {
+    fn place(&mut self, size: [u32; 2]) -> (u32, [u32; 2]) {
+        if self.next[0] > 0 && self.next[0] + size[0] > SHEET_SIZE[0] {
+            self.next = [0, self.next[1] + self.row_height];
+            self.row_height = 0;
+        }
+        if self.next[1] > 0 && self.next[1] + size[1] > SHEET_SIZE[1] {
+            self.sheet += 1;
+            self.next = [0, 0];
+            self.row_height = 0;
+        }
+        let origin = self.next;
+        self.next[0] += size[0];
+        self.row_height = self.row_height.max(size[1]);
+        self.extent = [
+            self.extent[0].max(origin[0] + size[0]),
+            self.extent[1].max(origin[1] + size[1]),
+        ];
+        (self.sheet, origin)
+    }
+}
+
+/// The instances of one command, the masks of one image: its edges, then its cells.
+#[derive(Debug)]
+struct Batch {
+    texture: wgpu::Texture,
+    /// The edge pass the image's sums are in.
+    sheet: u32,
     edges: std::ops::Range<u32>,
     cells: std::ops::Range<u32>,
 }
@@ -146,30 +192,47 @@ impl CoveragePass {
                 mapped_at_creation: false,
             }),
             sums: None,
+            edge_group: None,
             sizes: HashMap::new(),
             staged: Vec::new(),
+            batches: Vec::new(),
+            packing: Packing::default(),
         }
     }
 
-    /// Adds one image's masks to the frame's instances.
-    pub(super) fn stage(&mut self, texture: wgpu::Texture, masks: &CoverageMasks) -> Batch {
+    /// Adds one command's masks to the frame's instances. The canvas sends an image's
+    /// masks of a frame as one command; each command costs a pass of its own.
+    pub(super) fn stage(&mut self, texture: &wgpu::Texture, masks: &CoverageMasks) {
+        let (sheet, origin) = self.packing.place([texture.width(), texture.height()]);
         let first = self.staged.len() as u32;
         for cell in &masks.cells {
             let (start, count) = cell.edges;
             let edges = &masks.edges[start as usize..(start + count) as usize];
-            self.staged
-                .extend(edges.iter().map(|&edge| Instance { edge, rect: cell.rect }));
+            let [x, y, width, height] = cell.rect;
+            let rect = [x + origin[0] as u16, y + origin[1] as u16, width, height];
+            self.staged.extend(edges.iter().map(|&edge| Instance { edge, rect }));
         }
         let cells = self.staged.len() as u32;
         self.staged.extend(masks.cells.iter().map(|cell| Instance {
-            edge: [f32::from(u8::from(cell.fill_rule == FillRule::EvenOdd)), 0.0, 0.0, 0.0],
+            edge: [
+                f32::from(u8::from(cell.fill_rule == FillRule::EvenOdd)),
+                origin[0] as f32,
+                origin[1] as f32,
+                0.0,
+            ],
             rect: cell.rect,
         }));
-        Batch {
-            texture,
+        self.batches.push(Batch {
+            texture: texture.clone(),
+            sheet,
             edges: first..cells,
             cells: cells..self.staged.len() as u32,
-        }
+        });
+    }
+
+    /// Whether the frame has masks staged.
+    pub(super) fn is_empty(&self) -> bool {
+        self.batches.is_empty()
     }
 
     /// The staged instances and the buffer they go into, grown to hold them.
@@ -185,21 +248,25 @@ impl CoveragePass {
         (&self.instances, bytes)
     }
 
-    /// Encodes the two passes of each batch and forgets the staged instances.
-    pub(super) fn encode(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, batches: &[Batch]) {
-        let most = batches.iter().fold([0, 0], |most: [u32; 2], batch| {
-            [most[0].max(batch.texture.width()), most[1].max(batch.texture.height())]
-        });
+    /// Encodes the passes of the staged masks and forgets them.
+    pub(super) fn encode(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        let batches = std::mem::take(&mut self.batches);
+        let most = std::mem::take(&mut self.packing).extent;
         if self
             .sums
             .as_ref()
             .is_none_or(|sums| sums.width() < most[0] || sums.height() < most[1])
         {
+            // Grown, never shrunk: the size takes part in every edge's position.
+            let size = self
+                .sums
+                .as_ref()
+                .map_or(most, |sums| [sums.width().max(most[0]), sums.height().max(most[1])]);
             self.sums = Some(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("femtovg coverage sums"),
                 size: wgpu::Extent3d {
-                    width: most[0],
-                    height: most[1],
+                    width: size[0],
+                    height: size[1],
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -211,6 +278,7 @@ impl CoveragePass {
                 texture_binding_view_dimension: None,
             }));
             // The bind groups hold the old target.
+            self.edge_group = None;
             self.sizes.clear();
         }
         let sums = self.sums.as_ref().expect("made above").create_view(&Default::default());
@@ -234,39 +302,28 @@ impl CoveragePass {
                 })
                 .forget_lifetime()
         };
-        for batch in batches {
-            let size = [batch.texture.width(), batch.texture.height()];
-            let (edge_layout, cell_layout) = (&self.edge_layout, &self.cell_layout);
-            let (edge_group, cell_group) = self.sizes.entry(size).or_insert_with(|| {
-                use wgpu::util::DeviceExt;
-                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("femtovg coverage image size"),
-                    contents: bytemuck::cast_slice(&[size[0] as f32, size[1] as f32, 0.0, 0.0]),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let size_entry = wgpu::BindGroupEntry {
+        let size_uniform = |size: [u32; 2]| {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("femtovg coverage target size"),
+                contents: bytemuck::cast_slice(&[size[0] as f32, size[1] as f32, 0.0, 0.0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let sums_size = [sums.texture().width(), sums.texture().height()];
+        let edge_layout = &self.edge_layout;
+        let edge_group = self.edge_group.get_or_insert_with(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: edge_layout,
+                entries: &[wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: uniform.as_entire_binding(),
-                };
-                (
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: None,
-                        layout: edge_layout,
-                        entries: std::slice::from_ref(&size_entry),
-                    }),
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: None,
-                        layout: cell_layout,
-                        entries: &[
-                            size_entry.clone(),
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&sums),
-                            },
-                        ],
-                    }),
-                )
-            });
+                    resource: size_uniform(sums_size).as_entire_binding(),
+                }],
+            })
+        });
+        // Sheets fill one after the other, so a sheet's batches are neighbours.
+        for sheet in batches.chunk_by(|a, b| a.sheet == b.sheet) {
             // The sums start from zero each time, which a tiler does without loading a texel.
             let mut edges = pass(
                 encoder,
@@ -274,21 +331,44 @@ impl CoveragePass {
                 &sums,
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             );
-            edges.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             edges.set_pipeline(&self.edge_pipeline);
             edges.set_bind_group(0, &*edge_group, &[]);
             edges.set_vertex_buffer(0, self.instances.slice(..));
-            edges.draw(0..4, batch.edges.clone());
+            for batch in sheet {
+                edges.draw(0..4, batch.edges.clone());
+            }
             drop(edges);
 
-            // The image keeps the masks it has: only the new ones' rects are drawn.
-            let image = batch.texture.create_view(&super::base_level());
-            let mut cells = pass(encoder, "femtovg coverage cells", &image, wgpu::LoadOp::Load);
-            cells.set_pipeline(&self.cell_pipeline);
-            cells.set_bind_group(0, &*cell_group, &[]);
-            cells.set_vertex_buffer(0, self.instances.slice(..));
-            cells.draw(0..4, batch.cells.clone());
+            for batch in sheet {
+                let size = [batch.texture.width(), batch.texture.height()];
+                let cell_layout = &self.cell_layout;
+                let cell_group = self.sizes.entry(size).or_insert_with(|| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: cell_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: size_uniform(size).as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&sums),
+                            },
+                        ],
+                    })
+                });
+                // The image keeps the masks it has: only the new ones' rects are drawn.
+                let image = batch.texture.create_view(&super::base_level());
+                let mut cells = pass(encoder, "femtovg coverage cells", &image, wgpu::LoadOp::Load);
+                cells.set_pipeline(&self.cell_pipeline);
+                cells.set_bind_group(0, &*cell_group, &[]);
+                cells.set_vertex_buffer(0, self.instances.slice(..));
+                cells.draw(0..4, batch.cells.clone());
+            }
         }
+        self.batches = batches;
+        self.batches.clear();
         self.staged.clear();
     }
 }

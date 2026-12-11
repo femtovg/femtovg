@@ -794,12 +794,7 @@ impl WGPURenderer {
 
     /// Queues the frame's coverage masks: staged for the two passes of each image, or
     /// rasterized here and uploaded with the frame's other uploads.
-    fn stage_coverage_masks(
-        &mut self,
-        images: &mut crate::image::ImageStore<Image>,
-        commands: &[super::Command],
-    ) -> Vec<coverage::Batch> {
-        let mut batches = Vec::new();
+    fn stage_coverage_masks(&mut self, images: &mut crate::image::ImageStore<Image>, commands: &[super::Command]) {
         for command in commands {
             let super::CommandType::CoverageMasks { image, masks } = &command.cmd_type else {
                 continue;
@@ -818,7 +813,7 @@ impl WGPURenderer {
             if let Some(texture) = target {
                 let device = &self.device;
                 let pass = self.coverage.get_or_insert_with(|| coverage::CoveragePass::new(device));
-                batches.push(pass.stage(texture, masks));
+                pass.stage(&texture, masks);
                 continue;
             }
             for cell in &masks.cells {
@@ -832,7 +827,6 @@ impl WGPURenderer {
                 self.coverage_scratch = (scratch, mask);
             }
         }
-        batches
     }
 
     /// Whether an upload to `image` waits for the next frame's command buffer
@@ -1259,13 +1253,13 @@ impl Renderer for WGPURenderer {
         // Unsliced, the copies come first in the frame's own command buffer, so a frame flushed before the one
         // before it is submitted cannot overwrite what that one draws with. Sliced, the frame is submitted during
         // the flush and uploads through the queue, ahead of its first slice (see `SubmissionSlicing`).
-        let coverage_batches = self.stage_coverage_masks(images, &commands);
+        self.stage_coverage_masks(images, &commands);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         self.encode_pending_copies(&mut encoder);
         // The frame's new masks come before its first pass: nothing earlier in the frame reads their texels.
-        if let Some(pass) = self.coverage.as_mut().filter(|_| !coverage_batches.is_empty()) {
+        if let Some(pass) = self.coverage.as_mut().filter(|pass| !pass.is_empty()) {
             let (buffer, bytes) = pass.instances(&self.device);
             if self.slicing.is_some() {
                 self.queue.write_buffer(buffer, 0, bytes);
@@ -1274,7 +1268,7 @@ impl Renderer for WGPURenderer {
                     .write_buffer(&mut encoder, buffer, 0, size)
                     .copy_from_slice(bytes);
             }
-            pass.encode(&self.device, &mut encoder, &coverage_batches);
+            pass.encode(&self.device, &mut encoder);
         }
         if self.slicing.is_some() {
             if !vertex_bytes.is_empty() {

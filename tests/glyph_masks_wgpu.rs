@@ -63,6 +63,35 @@ fn gpu_masks_agree_with_the_cpu_rasterizer() {
     }
 }
 
+/// A frame whose new glyphs take more than one atlas texture: the textures' sums lie side by
+/// side in one float target, and each texture's masks are read from its own part of it.
+#[test]
+fn gpu_masks_in_several_textures_agree_with_the_cpu_rasterizer() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let frame = |cpu: bool| {
+        let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+        renderer.set_cpu_coverage_masks(cpu);
+        render_rgba_on(&device, &queue, 1600, 400, Color::white(), renderer, |canvas| {
+            let font = canvas.add_font_mem(FONT).unwrap();
+            // 130 glyphs near 85 px, the most the atlas keeps: more texels than one 512 x 512
+            // texture has.
+            for (row, size) in [80.0, 83.0, 86.0, 89.0, 92.0].into_iter().enumerate() {
+                let paint = Paint::color(Color::black()).with_font(&[font]).with_font_size(size);
+                canvas
+                    .fill_text(4.3, 75.0 + 78.0 * row as f32, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", &paint)
+                    .unwrap();
+            }
+        })
+        .0
+    };
+    let (gpu, cpu) = (frame(false), frame(true));
+    assert!(ink(&cpu) > 100_000.0, "the page has text: {}", ink(&cpu));
+    let worst = gpu.iter().zip(&cpu).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 2, "GPU and CPU masks differ by {worst}/255");
+}
+
 /// The edge of a glyph takes any share of a pixel, not one of nine.
 #[test]
 fn a_mask_has_more_than_nine_coverage_levels() {

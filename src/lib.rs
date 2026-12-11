@@ -430,6 +430,8 @@ pub struct Canvas<T: Renderer> {
     overflow_state: State,
     warned_overflow: bool,
     commands: Vec<Command>,
+    /// Where in `commands` the frame's `CoverageMasks` of an image is.
+    mask_commands: fnv::FnvHashMap<ImageId, usize>,
     verts: Vec<Vertex>,
     images: ImageStore<T::Image>,
     pending_image_deletions: HashSet<ImageId>,
@@ -534,6 +536,7 @@ where
             overflow_state: State::default(),
             warned_overflow: false,
             commands: Vec::new(),
+            mask_commands: fnv::FnvHashMap::default(),
             verts: Vec::new(),
             images: ImageStore::new(),
             pending_image_deletions: HashSet::new(),
@@ -580,6 +583,7 @@ where
             overflow_state: State::default(),
             warned_overflow: false,
             commands: Vec::new(),
+            mask_commands: fnv::FnvHashMap::default(),
             verts: Vec::new(),
             images: ImageStore::new(),
             pending_image_deletions: HashSet::new(),
@@ -721,12 +725,8 @@ where
     /// Call this at the end of each frame.
     pub fn flush_to_output(&mut self, output: impl Into<T::RenderOutput>) -> T::CommandBuffer {
         self.upload_fill_masks();
-        let command_buffer = self.renderer.render(
-            output,
-            &mut self.images,
-            &self.verts,
-            std::mem::take(&mut self.commands),
-        );
+        let commands = self.take_commands();
+        let command_buffer = self.renderer.render(output, &mut self.images, &self.verts, commands);
         self.verts.clear();
         for image in self.clip_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);
@@ -891,6 +891,12 @@ where
         }
     }
 
+    /// The frame's commands, for the renderer.
+    fn take_commands(&mut self) -> Vec<Command> {
+        self.mask_commands.clear();
+        std::mem::take(&mut self.commands)
+    }
+
     fn append_cmd(&mut self, cmd: Command) {
         if self.commands_suppressed()
             && !matches!(
@@ -905,6 +911,25 @@ where
             return;
         }
         let mut cmd = cmd;
+        // One command an image and frame: each costs the renderer passes, and a frame of text has one
+        // for every run that brought a new glyph.
+        if let CommandType::CoverageMasks { image, .. } = &cmd.cmd_type {
+            let earlier = self
+                .mask_commands
+                .get(image)
+                .and_then(|&index| self.commands.get_mut(index));
+            if let Some(Command {
+                cmd_type: CommandType::CoverageMasks { masks: earlier, .. },
+                ..
+            }) = earlier
+            {
+                if let CommandType::CoverageMasks { masks, .. } = cmd.cmd_type {
+                    earlier.append(masks);
+                }
+                return;
+            }
+            self.mask_commands.insert(*image, self.commands.len());
+        }
         match cmd.cmd_type {
             CommandType::SetRenderTarget(_)
             | CommandType::RenderFilteredImage { .. }
@@ -2643,8 +2668,9 @@ where
     /// Call this at the end of each frame.
     pub fn flush(&mut self) {
         self.upload_fill_masks();
+        let commands = self.take_commands();
         self.renderer
-            .render_surfaceless(&mut self.images, &self.verts, std::mem::take(&mut self.commands));
+            .render_surfaceless(&mut self.images, &self.verts, commands);
         self.verts.clear();
         for image in self.clip_masks.end_frame() {
             self.images.remove(&mut self.renderer, image);

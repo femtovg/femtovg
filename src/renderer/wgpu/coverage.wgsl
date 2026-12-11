@@ -1,6 +1,8 @@
 // Coverage masks (CommandType::CoverageMasks): each edge of an outline adds, into a float
 // target, the signed area it sweeps to its right in every texel of its rows; a second draw
-// folds the sum by the fill rule into the mask image. See src/clip/coverage.rs for the same
+// folds the sum by the fill rule into the mask image. The float target holds the sums of
+// several images side by side: an edge's rect is where its mask's sums are in it, and a
+// cell carries where its image's sums start. See src/clip/coverage.rs for the same
 // sums on the CPU.
 
 // Sixteen bytes: WebGL 2 takes no uniform block of another size.
@@ -76,6 +78,7 @@ fn fs_edge(in: EdgeVertex) -> @location(0) vec4<f32> {
 struct CellVertex {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) even_odd: f32,
+    @location(1) @interpolate(flat) sums_origin: vec2<f32>,
 }
 
 @vertex
@@ -89,12 +92,13 @@ fn vs_cell(
     var out: CellVertex;
     out.position = clip_position(r.xy + r.zw * corner);
     out.even_odd = rule.x;
+    out.sums_origin = rule.yz;
     return out;
 }
 
 @fragment
 fn fs_cell(in: CellVertex) -> @location(0) vec4<f32> {
-    let winding = abs(textureLoad(sums, vec2<i32>(in.position.xy), 0).r);
+    let winding = abs(textureLoad(sums, vec2<i32>(in.position.xy + in.sums_origin), 0).r);
     let folded = winding - 2.0 * floor(0.5 * winding);
     let even_odd = select(folded, 2.0 - folded, folded > 1.0);
     let coverage = select(min(winding, 1.0), even_odd, in.even_odd > 0.5);
