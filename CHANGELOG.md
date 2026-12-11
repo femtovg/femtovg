@@ -11,8 +11,9 @@ All notable changes to this project will be documented in this file.
   blendable render target can turn the GPU passes on with it.
 - `Renderer::draws_fill_masks` tells a canvas whether to send its thin fills'
   masks as `CommandType::CoverageMasks` for the renderer to draw; the default is
-  `false`. `WGPURenderer::set_draw_fill_masks` turns it on for WGPU, where it
-  pays for frames that make a hundred masks or more. A renderer whose
+  `false`. WGPU draws them (`WGPURenderer::set_draw_fill_masks(false)` turns it
+  off), and rasterizes on the CPU in frames with fewer than a dozen new masks,
+  where a pass would cost more than it saves. A renderer whose
   `Renderer::keeps_coverage_sums` is true gets the masks' atlas as an image with
   `ImageFlags::COVERAGE_SUMS` and draws from it with
   `GlyphTexture::CoverageSums`: WGPU keeps the sums in a half-float atlas, writes

@@ -195,11 +195,24 @@ fn a_mask_made_where_another_was_starts_from_nothing() {
 /// is folded by the draw's own rule where it is read, as the rasterizer folds its own.
 #[test]
 fn a_mask_kept_as_sums_is_folded_by_the_fill_rule() {
+    // Alone, the two are rasterized on the CPU and uploaded into the atlas of sums; among
+    // thirty more slivers, the frame's masks are drawn in a pass.
+    for others in [0, 30] {
+        slivers_under_both_rules(others);
+    }
+}
+
+fn slivers_under_both_rules(others: usize) {
     let Some((device, queue)) = headless_device() else {
         return;
     };
     let rows = [40.0f32, 80.0];
     let draw = |canvas: &mut Canvas<WGPURenderer>, _: usize| {
+        for i in 0..others {
+            let mut path = Path::new();
+            path.rect(200.0 + 12.0 * i as f32, 150.3, 0.4, 60.0);
+            canvas.fill_path(&path, &Paint::color(Color::black()));
+        }
         for (y, rule) in rows.iter().zip([FillRule::EvenOdd, FillRule::NonZero]) {
             let mut path = Path::new();
             path.move_to(30.0, *y);
@@ -247,5 +260,8 @@ fn a_mask_kept_as_sums_is_folded_by_the_fill_rule() {
         .map(|(a, b)| a.abs_diff(*b))
         .max()
         .unwrap();
-    assert!(worst <= 2, "drawn and rasterized masks differ by {worst}/255");
+    assert!(
+        worst <= 2,
+        "{others} others: drawn and rasterized masks differ by {worst}/255"
+    );
 }
