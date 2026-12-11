@@ -71,7 +71,10 @@ fn fs_edge(in: EdgeVertex) -> @location(0) vec4<f32> {
     if (span > 1e-4) {
         share = (right_of(lo + span) - right_of(lo)) / span;
     }
-    let area = max(bottom - top, 0.0) * share;
+    // In 1024ths of a texel, which half floats add without rounding while a sum stays under
+    // two, and to a 1024th up to four: a row of a mask takes dozens of edges, and a sum
+    // rounded at each as it comes would be several 255ths off at its far end.
+    let area = floor(max(bottom - top, 0.0) * share * 1024.0 + 0.5) / 1024.0;
     return vec4<f32>(select(-area, area, down), 0.0, 0.0, 0.0);
 }
 

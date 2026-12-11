@@ -3,7 +3,7 @@
 //! passes that draw them on the GPU agree with the CPU's rasterizer.
 #![cfg(all(feature = "wgpu", feature = "textlayout"))]
 
-use femtovg::{renderer::WGPURenderer, Canvas, Color, Paint};
+use femtovg::{renderer::WGPURenderer, Canvas, Color, LineJoin, Paint};
 
 mod common;
 use common::{headless_device, render_rgba, render_rgba_on};
@@ -88,6 +88,34 @@ fn gpu_masks_in_several_textures_agree_with_the_cpu_rasterizer() {
     };
     let (gpu, cpu) = (frame(false), frame(true));
     assert!(ink(&cpu) > 100_000.0, "the page has text: {}", ink(&cpu));
+    let worst = gpu.iter().zip(&cpu).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 2, "GPU and CPU masks differ by {worst}/255");
+}
+
+/// A wide stroke's outline overlaps itself, so a row of its mask takes dozens of edges. The
+/// float target is of half floats: edge areas added as they come are rounded at each add, 4/255
+/// off by the right of these glyphs; in 1024ths they add exactly up to a winding of two.
+#[test]
+fn masks_of_many_edges_a_row_agree_with_the_cpu_rasterizer() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let frame = |cpu: bool| {
+        let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+        renderer.set_cpu_coverage_masks(cpu);
+        render_rgba_on(&device, &queue, 1200, 260, Color::white(), renderer, |canvas| {
+            let font = canvas.add_font_mem(FONT).unwrap();
+            let paint = Paint::color(Color::black())
+                .with_font(&[font])
+                .with_font_size(60.0)
+                .with_line_width(14.0)
+                .with_line_join(LineJoin::Round);
+            canvas.stroke_text(12.3, 100.0, "@%&WM#$8B", &paint).unwrap();
+        })
+        .0
+    };
+    let (gpu, cpu) = (frame(false), frame(true));
+    assert!(ink(&cpu) > 10_000.0, "the page has text: {}", ink(&cpu));
     let worst = gpu.iter().zip(&cpu).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     assert!(worst <= 2, "GPU and CPU masks differ by {worst}/255");
 }
