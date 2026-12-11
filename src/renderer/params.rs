@@ -203,9 +203,9 @@ impl Params {
                     let mut m1 = Transform2D::translation(0.0, -height * 0.5);
                     m1 *= m2;
 
-                    inv_transform = m1.inverse();
+                    inv_transform = m1.exact_inverse().unwrap_or_else(|| m1.inverse());
                 } else {
-                    inv_transform = transform.inverse();
+                    inv_transform = transform.exact_inverse().unwrap_or_else(|| transform.inverse());
                 }
 
                 params.shader_type = ShaderType::FillImage;

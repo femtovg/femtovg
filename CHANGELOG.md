@@ -11,7 +11,8 @@ All notable changes to this project will be documented in this file.
   It is what SVG `patternTransform` and Canvas 2D `CanvasPattern.setTransform`
   need: with `ImageFlags::REPEAT_X | REPEAT_Y` it draws sheared or non-uniformly
   scaled repeating patterns, which the centre, size and angle of `Paint::image`
-  cannot express.
+  cannot express. A transform that is not invertible or not finite draws
+  nothing, as in Canvas 2D.
 - `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
   to the first draw, and returns the error of the first that fails to build: call
   it after `new` to fall back to another renderer, or to build them ahead of time.

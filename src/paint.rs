@@ -541,6 +541,20 @@ impl PaintFlavor {
         gradient_colors_arms!(self)
     }
 
+    /// Whether this is an image paint whose transform maps its pattern onto a line or a
+    /// point, or is not finite: such a pattern covers nothing, and nothing is drawn, as
+    /// browsers draw nothing with a non-invertible `CanvasPattern` transform.
+    pub(crate) fn image_transform_is_singular(&self) -> bool {
+        match self {
+            Self::Image { transform, .. } => {
+                let [a, b, c, d, x, y] = transform.0;
+                let det = f64::from(a) * f64::from(d) - f64::from(c) * f64::from(b);
+                det == 0.0 || !det.is_finite() || !x.is_finite() || !y.is_finite()
+            }
+            _ => false,
+        }
+    }
+
     /// Returns true if this paint is an untransformed image paint without anti-aliasing at the edges in case of a fill
     pub(crate) fn is_straight_tinted_image(&self, shape_anti_alias: bool) -> bool {
         matches!(self, &Self::Image { angle, .. } if angle == 0.0 && !shape_anti_alias)
