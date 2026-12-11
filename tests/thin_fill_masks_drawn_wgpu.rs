@@ -83,9 +83,58 @@ fn thin_fills_drawn_by_the_renderer_agree_with_the_rasterized_ones() {
         let inked = rasterized.chunks_exact(4).filter(|px| px[1] < 250).count();
         assert!(inked > 3000, "frame {frame}: the fills are drawn ({inked} pixels)");
         let worst = drawn.iter().zip(rasterized).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        // A texel that several edges cross takes each one's area in 512ths.
         assert!(
-            worst <= 1,
+            worst <= 2,
             "frame {frame}: drawn and rasterized masks differ by {worst}/255"
         );
     }
+}
+
+/// One fill of many contours, wide: a bar at its right end, and 160 leaning strokes left of it
+/// whose ends lie at every height. Each row of the bar's texels has the area of every stroke
+/// end in that row added and taken off again. The sums are half floats; each edge's area is in
+/// 512ths, which they add exactly, where a sum rounded at each edge came out several 255ths
+/// off.
+#[test]
+fn a_wide_mask_of_many_contours_adds_up_without_rounding() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let frame = |cpu: bool| {
+        let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+        renderer.set_cpu_coverage_masks(cpu);
+        let draw = |canvas: &mut Canvas<WGPURenderer>, _| {
+            let mut seed = 99u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1u32 << 24) as f32
+            };
+            let mut path = Path::new();
+            path.rect(880.0, 40.0, 1.6, 50.0);
+            for i in 0..160 {
+                let x = 12.3 + i as f32 * 5.3;
+                let (top, bottom) = (40.0 + next() * 12.0, 62.0 + next() * 27.0);
+                path.move_to(x, top);
+                path.line_to(x + 0.35, top + 0.07);
+                path.line_to(x + 9.2, bottom);
+                path.line_to(x + 8.85, bottom - 0.07);
+                path.close();
+            }
+            canvas.fill_path(&path, &Paint::color(Color::black()));
+        };
+        render_frames_on(&device, &queue, W, H, Color::white(), renderer, 1, draw)
+            .0
+            .remove(0)
+    };
+    let (drawn, rasterized) = (frame(false), frame(true));
+    let inked = rasterized.chunks_exact(4).filter(|px| px[1] < 250).count();
+    assert!(inked > 2000, "the strokes are drawn ({inked} pixels)");
+    let worst = drawn
+        .iter()
+        .zip(&rasterized)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    assert!(worst <= 2, "drawn and rasterized masks differ by {worst}/255");
 }

@@ -90,7 +90,10 @@ void main() {
     if (span > 1e-4) {
         share = (right_of(lo + span) - right_of(lo)) / span;
     }
-    float area = max(bottom - top, 0.0) * share;
+    // In 512ths of a texel, which half floats add without rounding while a sum stays under
+    // four: a row of a wide mask takes hundreds of edges, and a sum rounded at each would
+    // be several 255ths off at its far end.
+    float area = floor(max(bottom - top, 0.0) * share * 512.0 + 0.5) / 512.0;
     color = vec4(v_corner.z * area, 0.0, 0.0, 0.0);
 }
 #endif
