@@ -29,6 +29,7 @@ fn filtered_center(device: &wgpu::Device, queue: &wgpu::Queue, src: Color, filte
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let renderer = WGPURenderer::new(device.clone(), queue.clone());
@@ -213,6 +214,7 @@ fn filter_preserves_source_orientation() {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let renderer = WGPURenderer::new(device.clone(), queue.clone());

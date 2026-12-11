@@ -9,7 +9,7 @@
 //! they don't fail on backend-less CI.
 #![cfg(feature = "wgpu")]
 
-use femtovg::{renderer::WGPURenderer, Canvas, Color, Paint, Path, RenderTarget};
+use femtovg::{renderer::WGPURenderer, Canvas, Color, LayerEffects, Paint, Path, RenderTarget};
 
 mod common;
 use common::headless_device;
@@ -40,6 +40,7 @@ fn render_to_pixels(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
 
     let renderer = WGPURenderer::new(device.clone(), queue.clone());
@@ -230,6 +231,52 @@ fn blur_spreads_coverage_beyond_edge() {
         sharp_px[3],
         blurred_px[3]
     );
+}
+
+/// The shadow's colour goes on after its blur, rounded once, as Canvas 2D
+/// orders it: a colour channel of one 8-bit step at alpha 0.6 is 0.6 of a
+/// step times the blurred coverage, so it rounds away where the coverage is
+/// under 0.83. Coloured before the blur, it would round to a whole step at
+/// full coverage and spread as one wherever the coverage is over a half.
+#[test]
+fn shadow_is_coloured_after_its_blur() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("skipping: no wgpu adapter available");
+        return;
+    };
+
+    let mut rect = Path::new();
+    rect.rect(40.0, 10.0, 32.0, 32.0); // occupies [40,72) x [10,42)
+    let shadowed = |color: Color| {
+        render_to_pixels(&device, &queue, |canvas| {
+            canvas.set_shadow_color(color);
+            canvas.set_shadow_offset(0.0, 30.0);
+            canvas.set_shadow_blur(12.0);
+            canvas.fill_path(&rect, &Paint::color(Color::rgb(0, 0, 0)));
+        })
+    };
+    // The blurred coverage, from the shadow in opaque white.
+    let coverage = shadowed(Color::rgb(255, 255, 255));
+    let faint = shadowed(Color::rgbaf(1.0 / 255.0, 0.0, 0.0, 0.6));
+    let mut checked = 0;
+    for y in 0..H {
+        for x in 0..W {
+            if (40..72).contains(&x) && (10..42).contains(&y) {
+                continue;
+            }
+            let a = pixel(&coverage, x, y)[3] as f32 / 255.0;
+            if !(0.55..=0.78).contains(&a) {
+                continue;
+            }
+            assert_eq!(
+                pixel(&faint, x, y)[..3],
+                [0, 0, 0],
+                "({x}, {y}) at coverage {a:.3}: the colour was spread before the blur"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no pixel has coverage between 0.55 and 0.78");
 }
 
 /// Drop shadows must also render under offscreen image render targets, not just
@@ -671,5 +718,49 @@ fn decoration_shares_the_single_text_shadow() {
             "{name}: the decoration line must cast a shadow (coverage {cover} \
              vs plain {plain_shadow_cover})"
         );
+    }
+}
+
+/// A layer's shadow is cast by content the scissor, or the canvas, leaves
+/// out (#342): a red rect entirely past the canvas's right, top or left
+/// edge - beyond the store's rounding too - shadowed 70 px back into view,
+/// lands its shadow inside the scissor and stays clipped itself. With a
+/// blur the shadow softens but is still there.
+#[test]
+fn a_layer_casts_the_shadow_of_content_outside_its_scissor() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("skipping: no wgpu adapter available");
+        return;
+    };
+    // (rect, offset, a pixel in the shadow, a pixel where the rect would be)
+    let placements = [
+        ("right", (70.0, 8.0, 40.0, 32.0), (-70.0, 0.0), (10, 24), (40, 24)),
+        ("above", (8.0, -80.0, 32.0, 40.0), (0.0, 80.0), (16, 10), (16, 50)),
+        ("left", (-80.0, 8.0, 40.0, 32.0), (80.0, 0.0), (10, 24), (40, 24)),
+    ];
+    for blur in [0.0f32, 4.0] {
+        for (side, (x, y, w, h), (dx, dy), shadow_at, clear_at) in placements {
+            let pixels = render_to_pixels(&device, &queue, |canvas| {
+                canvas.scissor(0.0, 0.0, 32.0, 64.0);
+                canvas.set_shadow_color(Color::rgb(0, 255, 0));
+                canvas.set_shadow_offset(dx, dy);
+                canvas.set_shadow_blur(blur);
+                assert!(canvas.begin_layer(&LayerEffects::new()));
+                let mut rect = Path::new();
+                rect.rect(x, y, w, h);
+                canvas.fill_path(&rect, &Paint::color(Color::rgb(255, 0, 0)));
+                canvas.end_layer();
+            });
+            let shadow = pixel(&pixels, shadow_at.0, shadow_at.1);
+            assert!(
+                shadow[1] > 150 && shadow[0] < 90 && shadow[3] > 150,
+                "{side}, blur {blur}: the shadow lands inside the scissor at {shadow_at:?}, got {shadow:?}"
+            );
+            let clipped = pixel(&pixels, clear_at.0, clear_at.1);
+            assert!(
+                clipped[0] < 90,
+                "{side}, blur {blur}: the rect itself stays out of view, got {clipped:?}"
+            );
+        }
     }
 }

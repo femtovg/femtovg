@@ -3,132 +3,179 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- Added `Paint::set_image_transform` / `with_image_transform`: an image
-  paint can now carry a full affine transform from its own coordinate space
-  into user space, applied before the canvas transform - the image
-  counterpart of `set_gradient_transform`, and what SVG `patternTransform`
-  and Canvas 2D `CanvasPattern.setTransform` need. Together with
-  `ImageFlags::REPEAT_X | REPEAT_Y` it draws sheared or non-uniformly scaled
-  repeating patterns, which the centre/size/angle parameters of
-  `Paint::image` cannot express.
-- Fixed Gaussian blurs wider than one blur pass can render (a standard deviation
-  above 8 device pixels) coming out narrower than requested. A layer filter, a
-  filter chain or a shadow blurred past that limit now runs as several passes
-  that compose to the requested width, and its offscreen padding follows the
-  true reach; blurs within the limit render exactly as before. The wgpu backend
-  also reuses one blur buffer across passes instead of allocating one per pass.
-  Fixes the Google Workspace SVG icon, amongst several others.
-- Fixed strokes thinner than a pixel drawing too faint: their alpha was scaled
-  by the square of the device width (a nanovg heuristic), so a 0.2 px line
-  carried 4% of its coverage and a 0.5 px line 25%. The scale is now linear -
-  a 0.5 px line is 50% - which is the coverage Skia's hairline path puts down
-  and what both browsers render. Fine detail drawn with sub-pixel strokes
-  (hatching, iris lines, thin outlines at small zoom) was visibly lighter than
-  in a browser before.
-- Fixed filled paths landing a pixel too wide when the contour runs clockwise.
-  The antialiasing fringe is extruded along each point's miter vector, whose
-  direction follows the order the points are in, so a clockwise contour pushed
-  it outward instead of inward - `Path::rect()` and `Path::circle()` emit
-  counter-clockwise and were exact, while an SVG arc with `sweep = 1`, or any
-  imported path wound the other way, was a pixel fat all round. Fills now cover
-  the same pixels either way, and the authored winding still selects holes for
-  `FillRule::NonZero`. This also takes most of the over-inking out of thin
-  filled shapes, which were paying the same pixel on both edges.
-- Added `ImageFilter::Turbulence`, the SVG `feTurbulence` primitive, generated on
-  the GPU from the SVG 1.1 reference algorithm - the same Park-Miller generator
-  and Perlin lattice Chromium and Firefox run, so a seed gives a browser's noise.
-  The lattice is uploaded once per seed as a 512 KB texture with the spec's two
-  dependent permutation lookups pre-composed, so every fetch is addressed
-  straight from the pixel (the shape tile-based mobile GPUs pipeline) at eight
-  fetches per octave for all four channels; the last four seeds stay cached. A
-  `transform` maps noise space onto the output so the pattern scales with the
-  content, and `stitchTiles` is supported. Added `ImageFilter::LinearRgbToSrgb`
-  and `SrgbToLinearRgb`, the sRGB transfer curve as a pass, so a chain can run
-  in linearRGB the way SVG filters do by default and hand back what a browser
-  displays; an adjacent pair folds away.
-- Added `Canvas::filter_image_chain()`, which applies a list of image filters in
-  one call the way a Canvas `ctx.filter` list (`"blur(5px) brightness(1.2)"`) or
-  an SVG filter chain does. Consecutive color-matrix filters fold into a single
-  GPU pass (`ImageFilter::fold_with()`) when doing so is exact - a matrix that
-  can push a channel outside [0, 1] keeps its own pass so its clamp still
-  happens, matching per-filter clamping in browsers and Skia. Non-folding passes
-  share two source-sized scratch images (a blur pass adds one internal buffer of
-  its own), so peak transient memory is bounded regardless of chain length.
-  `ImageFilter::identity()` is the explicit no-op filter.
-- Fixed `ImageFilter::GaussianBlur` with a zero, negative or non-finite
-  standard deviation blanking the image instead of leaving it unchanged, and
-  with a very large one using inconsistent coefficients. Both backends now
-  clamp the value the same way.
-- Fixed multi-stop gradients whose last stop ends before 1.0: the rest of the
-  ramp was left transparent (or holding stale texture data) instead of the last
-  stop's color, as SVG's default `spreadMethod="pad"` and Canvas gradients
-  render it. Showed as a wedge cut out of the Firefox logo's flame.
-- Added layer masks: `LayerEffects::with_mask()` multiplies a layer's alpha by
-  a mask image placed in device space, using either its luminance times alpha
-  (SVG `mask`'s default `mask-type`, via the new
-  `ImageFilter::luminance_to_alpha()`) or its alpha. Masks apply after the
-  layer's filters, as in SVG, and reserve their coverage images with the
-  layer's store, so a masked layer the transient budget cannot fit passes
-  through as a whole (`begin_layer()` returns `false`) rather than composite
-  unmasked.
-- Added layers: `Canvas::begin_layer()` and `end_layer()` draw a group into an
-  offscreen image and composite it back with `LayerEffects` - group opacity, so
-  overlapping shapes fade as one like an SVG group, and/or an image-filter
-  chain. The offscreen image is sized to the current scissor rect (under any
-  axis-aligned scale, so a device-pixel-ratio scale still bounds it) plus the
-  blur reach of the whole chain (successive blurs compound in quadrature),
-  not the whole canvas or render target. A rounded or rotated scissor clips
-  the layer's composite once, after its filters, where it was set - a blur
-  samples content past the clip edge, as SVG's `clip-path` over a filtered
-  group does - instead of also clipping the draws inside the layer (which
-  squared the edge coverage and, in a blur-padded store, landed in the wrong
-  place). `begin_layer()` returns whether the
-  layer captured: `false` means it passed through with its effects dropped -
-  over the transient budget, past the backend's texture limit
-  (`Renderer::max_texture_size()`, 2048 on a VideoCore IV), or degenerate
-  bounds. Layers stay open across a flush of the same size; a `set_size()`
-  that changes the size, and `reset()`, discard open layers as a Canvas 2D
-  reset does. A layer opened under a non-invertible transform draws nothing,
-  as in Canvas 2D. The web-platform-tests layer suite is ported where the API
-  can express it (`tests/wpt_layers_wgpu.rs`). The shadow state in effect at 
-  `begin_layer()` is cast once by the layer's result (the Canvas 2D `beginLayer()` 
-  rule, and what SVG `feDropShadow` on a group means) and resets inside the layer,
-  so children are not each shadowed on their own.
-- A layer's backing images return to a pool at `end_layer()` and the next
-  layer of the same size takes them (commands run in order, so this needs no
-  synchronization; store sizes round up to 64 px so siblings with different
-  blur reaches share one), as do filter-chain scratches and shadow coverage; a
-  frame's transient memory is therefore its deepest nesting, not its layer
-  count - at 1080p a viewport-sized layer is 4.7 MB and thirteen blurred ones
-  would fill 256 MiB, while real artwork opens hundreds per frame.
-  `Canvas::set_transient_image_budget()` caps what is held at once (default
-  256 MiB) and `transient_image_bytes()` reports it; past the cap, layers pass
-  through (`begin_layer()` returns `false` - a layer reserves every image its
-  effects draw through, a filter chain's result and scratches included, with
-  its store, so it is admitted whole or not at all; each open filtered level
-  holds its result and scratches for its whole life, so nesting filtered
-  layers costs their sum), `filter_image_chain()`
-  returns `ErrorKind::TransientImageBudgetExceeded`, and shadows are skipped
-  rather than allocate. Shadow coverage rounds to 8 px, not the layers' 64,
-  since shadows are many and small.
-- Fixed two-stop gradients fading a transparent stop through the wrong colors:
-  the stop's own color was discarded, so `transparent` to blue turned a plain
-  light blue instead of darkening, and transparent red to blue lost its red.
-  Two-stop and multi-stop gradients now interpolate the same way, fixing flame
-  gradient accuracy in Firefox's kit.svg embedded art, and now matching
-  Canvas and SVG gradient behaviors in multiple web browsers.
-- Added two-point radial gradients, the general Canvas
-  `createRadialGradient(x0, y0, r0, x1, y1, r1)` form where the start and end
-  circles can have different centres. New `Paint` constructors
-  `two_point_radial_gradient()` and `two_point_radial_gradient_stops()`;
-  concentric gradients keep using the existing cheaper path.
-- Added gradient transforms, the role of SVG's `gradientTransform`: new `Paint`
-  methods `set_gradient_transform()` and `with_gradient_transform()` transform
-  the gradient without affecting the shape it fills, which is how SVG tools
-  express skewed or unevenly scaled gradients.
-- Fixed the WGPU backend painting a nonzero fill's whole bounding box after an
-  even-odd fill, because the even-odd fill left winding counts in the stencil
-  buffer. Showed as a block above the bow tie of the DuckDuckGo logo.
+### Added
+
+- `Paint::set_image_transform` / `with_image_transform`: an image paint carries
+  an affine transform from its own coordinate space into user space, applied
+  before the canvas transform, as `set_gradient_transform` does for gradients.
+  It is what SVG `patternTransform` and Canvas 2D `CanvasPattern.setTransform`
+  need: with `ImageFlags::REPEAT_X | REPEAT_Y` it draws sheared or non-uniformly
+  scaled repeating patterns, which the centre, size and angle of `Paint::image`
+  cannot express.
+- `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
+  to the first draw, and returns the error of the first that fails to build: call
+  it after `new` to fall back to another renderer, or to build them ahead of time.
+
+### Changed
+
+- `OpenGl::new` builds 3 shader programs instead of 27. Each other program is
+  built by the first draw that needs it, in the frame that draws it: start-up is
+  faster on drivers with a slow shader compiler, at the cost of a one-time stall
+  in the first frame that draws each new kind of paint (gradient, image, text,
+  filter). Programs that are never drawn with take no driver memory. A draw whose
+  program fails to build is skipped, and the error is logged.
+- WGPU uses memoryless stencil attachments for offscreen fills on adapters that
+  report a memory saving. An offscreen layer pays for a persistent stencil when
+  its clip needs one and the transient budget has room.
+
+### Fixed
+
+- wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
+  of the layer that used it before. Its fills drew only where the old clip was.
+
+### Fixed
+
+- wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
+  of the layer that used it before. Its fills drew only where the old clip was.
+- Antialiased fills keep their edge at acute convex corners and no longer
+  draw spikes where a flattened curve doubles back. Thin compound fills such
+  as rings use the coverage mask up to the two-pixel threshold.
+- `Canvas::clear_rect` on OpenGL stores the premultiplied color, as the WGPU
+  renderer does. A translucent clear stored the straight color, which drew too
+  bright when the target was composited (rgba(128, 128, 128, 0.5) over white
+  gave 255 instead of 191).
+
+## [0.29.1] - 2026-12-05
+
+### Changed
+
+- Lowered MSRV to 1.92. 0.29.0 declared 1.96, which only the examples need.
+
+## [0.29.0] - 2026-12-05
+
+### Breaking changes
+
+- Bumped the WGPU renderer to WGPU 31.x. femtovg no longer enables wgpu's
+  `std` feature, which it needed only for `wgpu::util::StagingBelt` on the web.
+
+### Changed
+
+- Bumped MSRV to 1.96.
+- `Canvas::create_image` on OpenGL uploads the pixels once instead of twice and no
+  longer allocates a zeroed buffer as large as the image, which lowers peak memory.
+  A strided source (such as `ImgRef::sub_image`) is still uploaded twice.
+- `Canvas::draw_glyph_commands`: the images of `GlyphDrawCommands::color_glyphs`
+  must now hold premultiplied alpha, and are drawn with the paint's opacity.
+  A custom rasterizer that uploads straight alpha gets dark edges.
+- Faster drawing of solid fills, disjoint axis-aligned strokes and text.
+
+### Fixed
+
+- Text from the glyph atlas no longer moves a pixel depending on what the canvas
+  drew before, and follows a fractional position without the `swash` feature:
+  glyphs are placed on device pixels and drawn at their own size, not stretched.
+- OpenGL: `Canvas::create_image` and `Canvas::update_image` upload a strided
+  source (such as `ImgRef::sub_image`) correctly; its rows were read the image's
+  width apart instead of the stride apart, which skewed the image.
+- A `Canvas::create_image` that fails after allocating no longer leaks the image.
+- Complex-script text: right-to-left words in fonts that split off marks (such
+  as Noto Sans Arabic) no longer lose their first letters, and marks that
+  belong below the baseline are no longer drawn above it.
+- Color emoji: now drawn with the paint's opacity and global alpha instead of
+  fully opaque; COLR glyphs no longer have dark edges, take the paint's color
+  for layers that use the text's color (palette index 0xFFFF) instead of grey,
+  and are drawn under a skew, rotation or size that draws text as outlines.
+
+## [0.28.0] - 2026-10-26
+
+### Breaking changes
+
+- `ImageFilter::GaussianBlur` takes a standard deviation per axis (`sigma_x`,
+  `sigma_y`) instead of `sigma`. `ImageFilter::gaussian_blur(sigma)` builds the
+  isotropic blur.
+- `CompositeOperation` and `BlendFactor` are now `#[non_exhaustive]`.
+- `renderer::CommandType` has new `StartBlur` and `FinishBlur` variants and
+  `renderer::ShaderType` a new `FillBlur` variant, which a `Renderer`
+  implemented outside the crate must handle.
+- On wasm32 in the browser, the OpenGL renderer's `NativeTexture` is now a
+  `web_sys::WebGlTexture` instead of a glow texture key.
+- Gradient stops with a non-finite offset or color are now ignored, as SVG
+  specifies.
+
+### Added
+
+- Layers: `Canvas::begin_layer()` and `end_layer()` draw a group offscreen and
+  composite it with `LayerEffects`: group opacity, an image filter chain, a
+  shadow, a mask (`with_mask()`) and a blend mode (`with_blend()`). Offscreen
+  images are pooled and capped by `Canvas::set_transient_image_budget()`
+  (256 MiB by default).
+- `Canvas::clip_path()` and `clip_paths()` clip to arbitrary paths with a fill
+  rule and an antialiased edge, scoped by `save()`/`restore()`. Their CPU masks
+  are capped by `Canvas::set_clip_mask_budget()`.
+- `Canvas::filter_image_chain()` applies a list of image filters, folding
+  consecutive color matrices into one pass.
+- New image filters: `Morphology`, `Offset`, `Crop`, `Blend`, `Turbulence`,
+  `LinearRgbToSrgb` and `SrgbToLinearRgb`, plus `ImageFilter::identity()` and
+  `luminance_to_alpha()`.
+- `Canvas::blur_rect()` and `blur_path()` blur the current render target in
+  place, for backdrop blur.
+- `Canvas::with_render_target()` runs a side pass on another target and
+  returns to the current one.
+- Gradients: two-point radial gradients (`Paint::two_point_radial_gradient()`),
+  gradient transforms (`Paint::with_gradient_transform()`), interpolation in
+  other color spaces (`Paint::with_interpolation_space()` and `ColorSpace`) and
+  premultiplied interpolation (`Paint::with_premultiplied_interpolation()`).
+- `WGPURenderer::set_submission_slicing()` splits a frame into several
+  submissions to lower peak driver memory on Metal with many layers.
+  `Canvas::renderer()` and `renderer_mut()` give access to the renderer.
+- Support for the `wasm32-unknown-emscripten` target.
+
+### Changed
+
+- Rendering matches browsers more closely: thin fills are no longer too dark
+  (`Canvas::set_thin_fill_masks(false)` restores the old behavior), sub-pixel
+  strokes are no longer too faint, clockwise contours are no longer a pixel too
+  wide, and curves are flattened more accurately.
+- Gaussian blurs above 8 device pixels of sigma run at a downsampled size,
+  which is much faster for large blurs. The maximum sigma rises from 128 to
+  512, and blurs now fade to transparent at the image edge.
+- The WGPU backend honors `ImageFlags::GENERATE_MIPMAPS`.
+- `Canvas::add_font_dir()` and `TextContext::add_font_dir()` also return the
+  ids of fonts loaded from subdirectories.
+- `save()` stops growing the state stack past 16,384 levels.
+
+### Performance
+
+- WGPU: fewer render passes, bind groups and pipeline rebuilds; uniforms and
+  upload staging are reused across frames.
+- Fills use less CPU and vertex memory, and degenerate curves are no longer
+  over-subdivided (up to 5x faster encoding on some SVG content).
+- Faster glyph rasterization with the `swash` feature.
+
+### Fixed
+
+- Text: stale glyph advances, widths and line breaks after small changes of
+  font size, letter spacing or `max_width`; missing glyphs kept after adding a
+  font that covers them; misplaced glyphs at negative x with `swash`.
+- Color emoji (PNG glyphs): now drawn when stroked, above about 507 pixels and
+  outside the glyph atlas; no longer a pixel too large or re-uploaded for each
+  subpixel offset; a panic with `swash` and `textlayout` is fixed.
+- `fill_glyph_run()` and `stroke_glyph_run()` now cast one shadow per run.
+- Gradients: transparent stops fading through the wrong colors, the ramp after
+  a last stop below 1.0, two-point radial gradients losing a stop's hue, and
+  multi-stop gradients sampled half a texel off their colors.
+- Paths: zero-length edges from repeated points, a `Path` extended after being
+  drawn still drawing as the old path, a `Path` drawn again after the device
+  pixel ratio changed keeping its old flattening, and collinear fills drawing a
+  line (#341).
+- Clipping and compositing: stray paint with `copy`, `source-in` and similar
+  operations under a path clip, thin even-odd clip holes, and WGPU filling a
+  bounding box after an even-odd fill.
+- Blur: wide blurs coming out too narrow, and zero, negative or non-finite
+  sigma blanking the image.
+- Layer shadows now include content from outside the scissor.
+- WGPU: a frame no longer draws with uploads of a later frame flushed before it
+  was submitted.
 
 ## [0.27.0] - 2026-08-31
 
@@ -625,3 +672,6 @@ All notable changes to this project will be documented in this file.
 [0.25.1]: https://github.com/femtovg/femtovg/releases/tag/v0.25.1
 [0.26.0]: https://github.com/femtovg/femtovg/releases/tag/v0.26.0
 [0.27.0]: https://github.com/femtovg/femtovg/releases/tag/v0.27.0
+[0.28.0]: https://github.com/femtovg/femtovg/releases/tag/v0.28.0
+[0.29.0]: https://github.com/femtovg/femtovg/releases/tag/v0.29.0
+[0.29.1]: https://github.com/femtovg/femtovg/releases/tag/v0.29.1

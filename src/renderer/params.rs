@@ -1,7 +1,8 @@
 use crate::{
+    clip::{ClipCoverage, MaskCoverage},
     geometry::Position,
-    paint::{GlyphTexture, GradientColors},
-    ImageFlags, ImageStore, PaintFlavor, PixelFormat, Scissor, Transform2D,
+    paint::{GlyphTexture, GradientColors, Transfer},
+    Color, ImageFlags, ImageStore, PaintFlavor, PixelFormat, Scissor, Transform2D,
 };
 
 use super::ShaderType;
@@ -27,9 +28,110 @@ pub struct Params {
     pub(crate) image_blur_filter_sigma: f32,
     pub(crate) image_blur_filter_coeff: [f32; 3],
     pub(crate) conic_start_angle: f32,
+    /// The clip shape in force on the draw's target, if any.
+    pub(crate) clip: Option<ClipCoverage>,
+    /// The coverage mask in force on the draw's target, if any.
+    pub(crate) clip_mask: Option<MaskCoverage>,
+    /// The colour-space conversion an image paint applies to each texel, if
+    /// any.
+    pub(crate) image_transfer: Option<Transfer>,
+    /// Whether a two-stop gradient's endpoints are premultiplied (see
+    /// [`set_two_stop_colors`](Self::set_two_stop_colors)).
+    pub(crate) gradient_premultiplied: bool,
 }
 
+/// Where both backends' uniform arrays keep [`Params::gradient_premultiplied`]:
+/// the paint matrix's second column's w (`frag[4].w` in GLSL, `paint_mat[1].w`
+/// in WGSL), which no gradient paint reads. A color-matrix filter keeps its
+/// own values there, so the flag is written only when set.
+pub(crate) const GRADIENT_PREMULTIPLIED_INDEX: usize = 19;
+
 impl Params {
+    /// Uploads a two-stop gradient's endpoints for the shader to mix.
+    ///
+    /// Straight endpoints are premultiplied after the mix, so a transparent
+    /// stop keeps its hue: the interpolation Canvas and SVG gradients apply,
+    /// and the one the multi-stop LUT bakes by default. Premultiplied
+    /// endpoints are mixed as they are: the interpolation CSS gradients apply.
+    fn set_two_stop_colors(&mut self, start_color: Color, end_color: Color, premultiplied: bool) {
+        let (start_color, end_color) = if premultiplied {
+            (start_color.premultiplied(), end_color.premultiplied())
+        } else {
+            (start_color, end_color)
+        };
+        self.inner_col = start_color.to_array();
+        self.outer_col = end_color.to_array();
+        self.gradient_premultiplied = premultiplied;
+    }
+
+    /// A blur's Gaussian of `sigma` along `direction`, a unit axis, over a
+    /// premultiplied source of `extent` pixels, drawn as a fill with no clip:
+    /// it samples where `sample_transform` maps each fragment's position and
+    /// clamps its taps at the source's edges.
+    pub(crate) fn blur_axis(extent: [f32; 2], sigma: f32, direction: [f32; 2], sample_transform: &Transform2D) -> Self {
+        let (coeff, sigma) = super::gaussian_blur_coefficients(sigma);
+        Self {
+            paint_mat: sample_transform.to_mat3x4(),
+            inner_col: [1.0; 4],
+            scissor_ext: [1.0, 1.0],
+            scissor_scale: [1.0, 1.0],
+            extent,
+            stroke_mult: 1.0,
+            stroke_thr: -1.0,
+            shader_type: ShaderType::FillBlur,
+            image_blur_filter_direction: direction,
+            image_blur_filter_sigma: sigma,
+            image_blur_filter_coeff: coeff,
+            ..Self::default()
+        }
+    }
+
+    /// A blur's last draw: [`blur_axis`](Self::blur_axis) along y, scaled by
+    /// `alpha` and clipped by `clip` as a fill is.
+    pub(crate) fn blur_fill(
+        extent: [f32; 2],
+        sigma: f32,
+        sample_transform: &Transform2D,
+        alpha: f32,
+        clip: &crate::clip::DrawClip,
+        fringe_width: f32,
+    ) -> Self {
+        let mut params = Self {
+            inner_col: [alpha; 4],
+            ..Self::blur_axis(extent, sigma, [0.0, 1.0], sample_transform)
+        };
+        params.set_scissor(&clip.scissor, fringe_width);
+        params.with_clip(clip)
+    }
+
+    /// The parameters of a stencil-only pass - winding accumulation, clip
+    /// arm/resolve: the stencil shader, no paint, no stroke threshold.
+    pub(crate) fn stencil() -> Self {
+        Self {
+            stroke_thr: -1.0,
+            shader_type: ShaderType::Stencil,
+            ..Self::default()
+        }
+    }
+
+    /// Gates the draw by the clip shape and the coverage mask in force on
+    /// its target, if any.
+    pub(crate) fn with_clip(mut self, clip: &crate::clip::DrawClip) -> Self {
+        self.clip = clip.shape;
+        self.clip_mask = clip.mask;
+        self
+    }
+
+    /// Gates a stencil pass by the coverage mask in force when it is hard.
+    /// The fill's cover then discards the pixels the mask takes less than
+    /// half of, which leaves the stencil there as it was: the winding pass
+    /// has to discard the same pixels, or the count it leaves there is never
+    /// zeroed and the next fill takes it for its own.
+    pub(crate) fn with_hard_clip_mask(mut self, clip: &crate::clip::DrawClip) -> Self {
+        self.clip_mask = clip.mask.filter(|mask| mask.hard);
+        self
+    }
+
     pub(crate) fn new<T>(
         images: &ImageStore<T>,
         global_transform: &Transform2D,
@@ -41,26 +143,7 @@ impl Params {
         stroke_thr: f32,
     ) -> Self {
         let mut params = Self::default();
-
-        // Scissor
-        let (scissor_ext, scissor_scale) = if let Some(ext) = scissor.extent {
-            if ext[0] < -0.5 || ext[1] < -0.5 {
-                ([1.0, 1.0], [1.0, 1.0])
-            } else {
-                params.scissor_mat = scissor.transform.inverse().to_mat3x4();
-
-                let Transform2D([a, b, c, d, ..]) = scissor.transform;
-                let scissor_scale = [a.hypot(c) / fringe_width, b.hypot(d) / fringe_width];
-
-                (ext, scissor_scale)
-            }
-        } else {
-            ([1.0, 1.0], [1.0, 1.0])
-        };
-
-        params.scissor_ext = scissor_ext;
-        params.scissor_scale = scissor_scale;
-        params.scissor_radius = scissor.radius;
+        params.set_scissor(scissor, fringe_width);
 
         params.stroke_mult = (stroke_width * 0.5 + fringe_width * 0.5) / fringe_width;
         params.stroke_thr = stroke_thr;
@@ -79,7 +162,8 @@ impl Params {
                 params.inner_col = color;
                 params.outer_col = color;
                 params.shader_type = ShaderType::FillColor;
-                inv_transform = global_transform.inverse();
+                // A solid color does not depend on the paint transform.
+                return params;
             }
             &PaintFlavor::Image {
                 id,
@@ -89,6 +173,7 @@ impl Params {
                 angle,
                 tint,
                 transform: image_transform,
+                transfer,
             } => {
                 let Some(image_info) = images.info(*id) else {
                     return params;
@@ -96,6 +181,7 @@ impl Params {
 
                 params.extent[0] = *width;
                 params.extent[1] = *height;
+                params.image_transfer = *transfer;
 
                 let color = tint;
 
@@ -177,14 +263,12 @@ impl Params {
                 params.feather = 1.0f32.max(d);
 
                 match colors {
-                    GradientColors::TwoStop { start_color, end_color } => {
-                        // Two-stop endpoints upload straight (unpremultiplied):
-                        // the shader mixes them per fragment and premultiplies
-                        // the result, so transparent stops keep their hue - the
-                        // interpolation Canvas and SVG gradients apply, and the
-                        // same one the multi-stop LUT bakes texel by texel.
-                        params.inner_col = start_color.to_array();
-                        params.outer_col = end_color.to_array();
+                    GradientColors::TwoStop {
+                        start_color,
+                        end_color,
+                        interpolation,
+                    } => {
+                        params.set_two_stop_colors(*start_color, *end_color, interpolation.premultiplied);
                         params.shader_type = ShaderType::FillGradient;
                     }
                     GradientColors::MultiStop { .. } => {
@@ -211,11 +295,12 @@ impl Params {
                 params.radius = *radius;
                 params.feather = *feather;
                 match colors {
-                    GradientColors::TwoStop { start_color, end_color } => {
-                        // Straight endpoints; the shader premultiplies post-mix
-                        // (see the linear-gradient arm).
-                        params.inner_col = start_color.to_array();
-                        params.outer_col = end_color.to_array();
+                    GradientColors::TwoStop {
+                        start_color,
+                        end_color,
+                        interpolation,
+                    } => {
+                        params.set_two_stop_colors(*start_color, *end_color, interpolation.premultiplied);
                         params.shader_type = ShaderType::FillGradient;
                     }
                     GradientColors::MultiStop { .. } => {
@@ -250,11 +335,12 @@ impl Params {
                 params.radius = effective_r;
                 params.feather = 1.0f32.max(f);
                 match colors {
-                    GradientColors::TwoStop { start_color, end_color } => {
-                        // Straight endpoints; the shader premultiplies post-mix
-                        // (see the linear-gradient arm).
-                        params.inner_col = start_color.to_array();
-                        params.outer_col = end_color.to_array();
+                    GradientColors::TwoStop {
+                        start_color,
+                        end_color,
+                        interpolation,
+                    } => {
+                        params.set_two_stop_colors(*start_color, *end_color, interpolation.premultiplied);
                         params.shader_type = ShaderType::FillGradient;
                     }
                     GradientColors::MultiStop { .. } => {
@@ -276,11 +362,12 @@ impl Params {
                 params.conic_start_angle = *start_angle;
 
                 match colors {
-                    GradientColors::TwoStop { start_color, end_color } => {
-                        // Straight endpoints; the shader premultiplies post-mix
-                        // (see the linear-gradient arm).
-                        params.inner_col = start_color.to_array();
-                        params.outer_col = end_color.to_array();
+                    GradientColors::TwoStop {
+                        start_color,
+                        end_color,
+                        interpolation,
+                    } => {
+                        params.set_two_stop_colors(*start_color, *end_color, interpolation.premultiplied);
                         params.shader_type = ShaderType::FillGradientConic;
                     }
                     GradientColors::MultiStop { .. } => {
@@ -312,9 +399,12 @@ impl Params {
                 params.radius = *r0;
                 params.feather = *r1 - *r0;
                 match colors {
-                    GradientColors::TwoStop { start_color, end_color } => {
-                        params.inner_col = start_color.premultiplied().to_array();
-                        params.outer_col = end_color.premultiplied().to_array();
+                    GradientColors::TwoStop {
+                        start_color,
+                        end_color,
+                        interpolation,
+                    } => {
+                        params.set_two_stop_colors(*start_color, *end_color, interpolation.premultiplied);
                         params.shader_type = ShaderType::FillGradientTwoPointRadial;
                     }
                     GradientColors::MultiStop { .. } => {
@@ -327,6 +417,27 @@ impl Params {
         params.paint_mat = inv_transform.to_mat3x4();
 
         params
+    }
+
+    fn set_scissor(&mut self, scissor: &Scissor, fringe_width: f32) {
+        let (scissor_ext, scissor_scale) = if let Some(ext) = scissor.extent {
+            if ext[0] < -0.5 || ext[1] < -0.5 {
+                ([1.0, 1.0], [1.0, 1.0])
+            } else {
+                self.scissor_mat = scissor.transform.inverse().to_mat3x4();
+
+                let Transform2D([a, b, c, d, ..]) = scissor.transform;
+                let scissor_scale = [a.hypot(c) / fringe_width, b.hypot(d) / fringe_width];
+
+                (ext, scissor_scale)
+            }
+        } else {
+            ([1.0, 1.0], [1.0, 1.0])
+        };
+
+        self.scissor_ext = scissor_ext;
+        self.scissor_scale = scissor_scale;
+        self.scissor_radius = scissor.radius;
     }
 
     pub(crate) fn uses_glyph_texture(self) -> bool {

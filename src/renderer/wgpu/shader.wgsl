@@ -21,6 +21,18 @@ struct Params {
     // is frag[13].x in the flat uniform array written from Rust.
     scissor_radius: f32,
     conic_start_angle: f32,
+    // Whether the coverage mask of a draw under one takes a pixel whole or
+    // not at all (see clipMaskCoverage). Where the mask's corner lies and
+    // the pixels it spans are scissor_mat[0].zw and scissor_mat[1].zw, which
+    // the scissor does not read; scissor_mat[2].zw is one of them as a share
+    // of the mask's image, for a backend that cannot read a texel by index.
+    clip_mask_hard: f32,
+    // The clip shape of a draw under one (see clipMask): where its corners'
+    // ellipses are centered, the rows of the map from device pixels to its
+    // frame, and that map's offset with the half extents plus half a fringe.
+    clip_inner: vec2<f32>,
+    clip_linear: vec4<f32>,
+    clip_offset_outer: vec4<f32>,
 }
 
 const SHADER_TYPE_FillGradient: i32 = 0;
@@ -38,6 +50,10 @@ const SHADER_TYPE_FillGradientTwoPointRadial: i32 = 11;
 const SHADER_TYPE_FillImageGradientTwoPointRadial: i32 = 12;
 const SHADER_TYPE_FilterImageTurbulence: i32 = 13;
 const SHADER_TYPE_FilterImageTransfer: i32 = 14;
+const SHADER_TYPE_FilterImageBlend: i32 = 15;
+const SHADER_TYPE_FilterImageMorphology: i32 = 16;
+const SHADER_TYPE_FilterImageOffset: i32 = 17;
+const SHADER_TYPE_FillBlur: i32 = 18;
 
 const TAU: f32 = 6.28318530717958647692528676655900577;
 
@@ -104,9 +120,35 @@ var glyph_texture: texture_2d<f32>;
 @binding(4)
 var glyph_sampler: sampler;
 
+@group(1)
+@binding(5)
+var clip_mask_texture: texture_2d<f32>;
+
 
 @fragment
 fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
+    return shade(vertex, 1.0);
+}
+
+// The entry point of a draw under a clip shape: no other draw evaluates one.
+@fragment
+fn fs_main_clip(vertex: VertexOutput) -> @location(0) vec4<f32> {
+    return shade(vertex, clipMask(vertex.fpos));
+}
+
+// The entry points of a draw under a coverage mask, and under a mask and a
+// shape: no other draw reads one.
+@fragment
+fn fs_main_mask(vertex: VertexOutput) -> @location(0) vec4<f32> {
+    return shade(vertex, clipMaskCoverage(vertex.fpos));
+}
+
+@fragment
+fn fs_main_clip_mask(vertex: VertexOutput) -> @location(0) vec4<f32> {
+    return shade(vertex, clipMask(vertex.fpos) * clipMaskCoverage(vertex.fpos));
+}
+
+fn shade(vertex: VertexOutput, clip: f32) -> vec4<f32> {
     var result: vec4<f32>;
     let shader_type_int: i32 = i32(params.shader_type);
 
@@ -156,13 +198,12 @@ fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
             // below (like the other gradient cases); returning here would skip
             // the clip and antialiasing, so conic fills would ignore scissors.
             let d = conicAngleFraction(vertex, params);
-            // Straight endpoints, premultiplied post-mix (see renderGradient).
             let mixed = ditherGradient(mix(params.inner_col,params.outer_col,d), vertex.position.xy);
-            result = vec4<f32>(mixed.rgb * mixed.a, mixed.a);
+            result = premultiplyGradient(mixed, params);
         }
         case SHADER_TYPE_FillImageGradientConic: {
             let d = conicAngleFraction(vertex, params);
-            result = ditherGradient(textureSample(image_texture, image_sampler, vec2<f32>(d, 0.0)), vertex.position.xy);
+            result = ditherGradient(textureSample(image_texture, image_sampler, lutCoord(d)), vertex.position.xy);
         }
         case SHADER_TYPE_FilterImageColorMatrix: {
             return renderColorMatrix(vertex, params);
@@ -180,12 +221,24 @@ fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
         case SHADER_TYPE_FilterImageTransfer: {
             return renderTransfer(vertex, params);
         }
+        case SHADER_TYPE_FilterImageBlend: {
+            return renderBlend(vertex, params);
+        }
+        case SHADER_TYPE_FilterImageMorphology: {
+            return renderMorphology(vertex, params);
+        }
+        case SHADER_TYPE_FilterImageOffset: {
+            return renderOffset(vertex, params);
+        }
+        case SHADER_TYPE_FillBlur: {
+            result = renderFillBlur(vertex, params);
+        }
         default: {
             result = vec4<f32>(0.0, 0.0, 1.0, 1.0);
         }
     }
 
-    var scissor: f32 = scissorMask(vertex.fpos, params);
+    var scissor: f32 = scissorMask(vertex.fpos, params) * clip;
 
     if (params.glyph_texture_type != 0.0) {
         // Textured tris
@@ -194,8 +247,9 @@ fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
         if (params.glyph_texture_type == 1) {
             mask = vec4<f32>(mask.x);
         } else {
-            result = vec4<f32>(1, 1, 1, 1);
-            mask = vec4<f32>(mask.xyz * mask.w, mask.w);
+            // A color glyph keeps its own colors and takes the paint's opacity. The texture holds
+            // premultiplied colors.
+            result = vec4<f32>(result.a);
         }
 
         mask *= scissor;
@@ -207,137 +261,6 @@ fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     return result;
-}
-
-fn renderColorMatrix(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    // The 4x5 color matrix is packed into the scissor/paint matrix slots (dead
-    // during a filter pass): scissor_mat columns 0..2 hold the first 12 values,
-    // paint_mat columns 0..1 the last 8. Apply in unpremultiplied sRGB space,
-    // clamp to [0,1], then re-premultiply — unpremultiplying avoids edge halos
-    // and the clamp keeps overflowing matrices from producing out-of-range/NaN.
-    var c: vec4<f32> = textureSample(image_texture, image_sampler, vertex.fpos.xy / params.extent);
-    if (c.a > 0.0) {
-        c = vec4<f32>(c.rgb / c.a, c.a);
-    }
-    let m0 = params.scissor_mat[0];
-    let m1 = params.scissor_mat[1];
-    let m2 = params.scissor_mat[2];
-    let m3 = params.paint_mat[0];
-    let m4 = params.paint_mat[1];
-    let r = m0.x * c.r + m0.y * c.g + m0.z * c.b + m0.w * c.a + m1.x;
-    let g = m1.y * c.r + m1.z * c.g + m1.w * c.b + m2.x * c.a + m2.y;
-    let b = m2.z * c.r + m2.w * c.g + m3.x * c.b + m3.y * c.a + m3.z;
-    let a = m3.w * c.r + m4.x * c.g + m4.y * c.b + m4.z * c.a + m4.w;
-    let outc = clamp(vec4<f32>(r, g, b, a), vec4<f32>(0.0), vec4<f32>(1.0));
-    return vec4<f32>(outc.rgb * outc.a, outc.a);
-}
-
-// SVG feTurbulence (SVG 1.1 section 15.19), all four channels at once. The
-// image texture is the lattice built by src/turbulence.rs: texel (bx, by) of
-// the left 256 columns holds the unit gradient vectors of channels 0 and 1 at
-// lattice corner (bx, by), the right 256 columns those of channels 2 and 3,
-// each component stored as (g + 1) / 2. The reference code's integer
-// truncation and 0xff mask become floor() and a floored modulo, the same
-// arithmetic as the GLSL ES 1.00 shader so both backends agree, and the
-// PerlinN offset that kept its integers positive drops out, so the stitch
-// thresholds arrive from Rust without it.
-const TURBULENCE_MAX_OCTAVES: f32 = 10.0;
-
-fn turbulenceWrap(corner: vec2<f32>) -> vec2<f32> {
-    return corner - 256.0 * floor(corner / 256.0);
-}
-
-fn turbulenceGradients(corner: vec2<f32>, pair: f32) -> vec4<f32> {
-    let uv = vec2<f32>(corner.x + pair * 256.0 + 0.5, corner.y + 0.5) / vec2<f32>(512.0, 256.0);
-    return textureSample(image_texture, image_sampler, uv) * 2.0 - 1.0;
-}
-
-// One octave of classic Perlin noise at v: the spec's noise2() for the four
-// channels. stitch is (tile width, tile height, wrap x, wrap y) in lattice units.
-fn turbulenceOctave(v: vec2<f32>, stitch: vec4<f32>, stitching: bool) -> vec4<f32> {
-    var b0 = floor(v);
-    let r0 = v - b0;
-    var b1 = b0 + 1.0;
-    let r1 = r0 - 1.0;
-    if (stitching) {
-        if (b0.x >= stitch.z) { b0.x -= stitch.x; }
-        if (b1.x >= stitch.z) { b1.x -= stitch.x; }
-        if (b0.y >= stitch.w) { b0.y -= stitch.y; }
-        if (b1.y >= stitch.w) { b1.y -= stitch.y; }
-    }
-    b0 = turbulenceWrap(b0);
-    b1 = turbulenceWrap(b1);
-    let c10 = vec2<f32>(b1.x, b0.y);
-    let c01 = vec2<f32>(b0.x, b1.y);
-    let gA00 = turbulenceGradients(b0, 0.0);
-    let gB00 = turbulenceGradients(b0, 1.0);
-    let gA10 = turbulenceGradients(c10, 0.0);
-    let gB10 = turbulenceGradients(c10, 1.0);
-    let gA01 = turbulenceGradients(c01, 0.0);
-    let gB01 = turbulenceGradients(c01, 1.0);
-    let gA11 = turbulenceGradients(b1, 0.0);
-    let gB11 = turbulenceGradients(b1, 1.0);
-    let r10 = vec2<f32>(r1.x, r0.y);
-    let r01 = vec2<f32>(r0.x, r1.y);
-    let u00 = vec4<f32>(dot(r0, gA00.xy), dot(r0, gA00.zw), dot(r0, gB00.xy), dot(r0, gB00.zw));
-    let u10 = vec4<f32>(dot(r10, gA10.xy), dot(r10, gA10.zw), dot(r10, gB10.xy), dot(r10, gB10.zw));
-    let u01 = vec4<f32>(dot(r01, gA01.xy), dot(r01, gA01.zw), dot(r01, gB01.xy), dot(r01, gB01.zw));
-    let u11 = vec4<f32>(dot(r1, gA11.xy), dot(r1, gA11.zw), dot(r1, gB11.xy), dot(r1, gB11.zw));
-    let s = r0 * r0 * (3.0 - 2.0 * r0);
-    return mix(mix(u00, u10, s.x), mix(u01, u11, s.x), s.y);
-}
-
-fn renderTurbulence(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    // Slots (see ImageFilter::single_pass): scissor_mat[0] = inverse transform
-    // a b c d, scissor_mat[1] = e f and the base frequency, scissor_mat[2] =
-    // octaves, fractal flag and the stitch tile size, paint_mat[0] = the stitch
-    // wrap thresholds and flag. Each output pixel is evaluated at its integer
-    // index mapped into noise space.
-    let m0 = params.scissor_mat[0];
-    let m1 = params.scissor_mat[1];
-    let m2 = params.scissor_mat[2];
-    let m3 = params.paint_mat[0];
-    let px = floor(vertex.fpos.xy);
-    let p = vec2<f32>(m0.x * px.x + m0.z * px.y + m1.x, m0.y * px.x + m0.w * px.y + m1.y);
-    var v = p * m1.zw;
-    let octaves = m2.x;
-    let fractal = m2.y > 0.5;
-    var stitch = vec4<f32>(m2.zw, m3.xy);
-    let stitching = m3.z > 0.5;
-    var sum = vec4<f32>(0.0);
-    var ratio: f32 = 1.0;
-    for (var o: f32 = 0.0; o < TURBULENCE_MAX_OCTAVES; o += 1.0) {
-        // Constant loop bound with the octave count breaking out, as in the
-        // GLES 2.0 shader, so both backends sum the same octaves.
-        if (o >= octaves) {
-            break;
-        }
-        let n = turbulenceOctave(v, stitch, stitching);
-        sum += select(abs(n), n, fractal) / ratio;
-        v *= 2.0;
-        ratio *= 2.0;
-        stitch *= 2.0;
-    }
-    let c = clamp(select(sum, (sum + 1.0) / 2.0, fractal), vec4<f32>(0.0), vec4<f32>(1.0));
-    return vec4<f32>(c.rgb * c.a, c.a);
-}
-
-// The sRGB transfer curve (IEC 61966-2-1) on unpremultiplied color, alpha
-// untouched: scissor_mat[0].x > 0.5 converts linearRGB to sRGB, otherwise the
-// reverse.
-fn renderTransfer(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    var c: vec4<f32> = textureSample(image_texture, image_sampler, vertex.fpos.xy / params.extent);
-    if (c.a > 0.0) {
-        c = vec4<f32>(c.rgb / c.a, c.a);
-    }
-    let x = clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    var y: vec3<f32>;
-    if (params.scissor_mat[0].x > 0.5) {
-        y = mix(x * 12.92, 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055, step(vec3<f32>(0.0031308), x));
-    } else {
-        y = mix(x / 12.92, pow((x + 0.055) / 1.055, vec3<f32>(2.4)), step(vec3<f32>(0.04045), x));
-    }
-    return vec4<f32>(y * c.a, c.a);
 }
 
 fn conicAngleFraction(vertex: VertexOutput, params: Params) -> f32 {
@@ -431,15 +354,20 @@ fn renderGradientTwoPointRadial(vertex: VertexOutput, params: Params) -> vec4<f3
     if (!r.covered) {
         return vec4<f32>(0.0);
     }
-    return ditherGradient(mix(params.inner_col, params.outer_col, r.t), vertex.position.xy);
+    let color = ditherGradient(mix(params.inner_col, params.outer_col, r.t), vertex.position.xy);
+    return premultiplyGradient(color, params);
 }
 
 fn renderImageGradientTwoPointRadial(vertex: VertexOutput, params: Params) -> vec4<f32> {
     let r: RadialT = radialTwoPointT(vertex, params);
+    // textureSample() has to come before the early return: WGSL allows it
+    // only in uniform control flow, and r.covered differs between fragments.
+    // Chrome rejects the shader module otherwise; naga accepts it either way.
+    let color: vec4<f32> = textureSample(image_texture, image_sampler, lutCoord(r.t));
     if (!r.covered) {
         return vec4<f32>(0.0);
     }
-    return ditherGradient(textureSample(image_texture, image_sampler, vec2<f32>(r.t, 0.0)), vertex.position.xy);
+    return ditherGradient(color, vertex.position.xy);
 }
 
 fn sdroundrect(pt: vec2<f32>, ext: vec2<f32>, rad: f32) -> f32 {
@@ -461,6 +389,45 @@ fn scissorMask(p: vec2<f32>, params: Params) -> f32 {
     return clamp(sc.x,0.0,1.0) * clamp(sc.y,0.0,1.0);
 }
 
+// The clip taken as a shape: coverage of a box with elliptical corners, in
+// a frame where one unit is one fringe width across each side. Past a
+// corner's center the distance is the first-order one to its ellipse, exact
+// for a circle: k1 is one on the ellipse, and its gradient in device pixels
+// is g along the frame's rows - unit vectors, at a right angle only without
+// a skew. A box with square corners has their centers out of reach.
+fn clipMask(p: vec2<f32>) -> f32 {
+    let at = vec2<f32>(dot(params.clip_linear.xy, p), dot(params.clip_linear.zw, p)) + params.clip_offset_outer.xy;
+    let reach = abs(at);
+    let corner = reach - params.clip_inner;
+    if (corner.x > 0.0 && corner.y > 0.0) {
+        let radii = params.clip_offset_outer.zw - vec2<f32>(0.5, 0.5) - params.clip_inner;
+        let k = corner / radii;
+        let k1 = length(k);
+        let g = k / radii;
+        let lean = dot(params.clip_linear.xy, params.clip_linear.zw) * sign(at.x) * sign(at.y);
+        return clamp(0.5 - (k1 - 1.0) * k1 / sqrt(dot(g, g) + 2.0 * g.x * g.y * lean), 0.0, 1.0);
+    }
+    let cover = clamp(params.clip_offset_outer.zw - reach, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+    return cover.x * cover.y;
+}
+
+// The clip taken as a coverage mask: the texel under the fragment, of a mask
+// that holds one for each pixel of the clip's bounds and nothing along its
+// border - what a fragment past the mask reads. An operation that coverage
+// cannot bound takes the pixels the clip covers by half or more, whole.
+fn clipMaskCoverage(p: vec2<f32>) -> f32 {
+    let size = params.scissor_mat[1].zw;
+    let at = clamp(p - params.scissor_mat[0].zw, vec2<f32>(0.5, 0.5), size - vec2<f32>(0.5, 0.5));
+    let coverage = textureLoad(clip_mask_texture, vec2<i32>(at), 0).r;
+    if (params.clip_mask_hard != 0.0) {
+        if (coverage < 0.5) {
+            discard;
+        }
+        return 1.0;
+    }
+    return coverage;
+}
+
 // Stroke - from [0..1] to clipped pyramid, where the slope is 1px.
 fn strokeMask(vertex: VertexOutput, params: Params) -> f32 {
     return min(1.0, (1.0-abs(vertex.ftcoord.x*2.0-1.0))*params.stroke_mult) * min(1.0, vertex.ftcoord.y);
@@ -480,16 +447,29 @@ fn ditherGradient(color: vec4<f32>, fragcoord: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(color.rgb + d, color.a);
 }
 
+// Premultiplies a two-stop gradient's mixed color, unless its endpoints arrive
+// premultiplied (see GRADIENT_PREMULTIPLIED_INDEX), and clamps the color channels
+// to [0, alpha], which the dither can step outside.
+fn premultiplyGradient(color: vec4<f32>, params: Params) -> vec4<f32> {
+    let premultiplied = params.paint_mat[1].w;
+    let rgb = clamp(color.rgb * max(color.a, premultiplied), vec3<f32>(0.0), vec3<f32>(color.a));
+    return vec4<f32>(rgb, color.a);
+}
+
 fn renderGradient(vertex: VertexOutput, params: Params) -> vec4<f32> {
     // Calculate gradient color using box gradient
     let pt: vec2<f32> = (params.paint_mat * vec3<f32>(vertex.fpos, 1.0)).xy;
 
     let d: f32 = clamp((sdroundrect(pt, params.extent, params.radius) + params.feather*0.5) / params.feather, 0.0, 1.0);
-    // Endpoints arrive straight (unpremultiplied) so transparent stops keep
-    // their hue through the mix - the interpolation Canvas and SVG gradients
-    // apply; premultiply here for the compositing pipeline.
     let color: vec4<f32> = ditherGradient(mix(params.inner_col,params.outer_col,d), vertex.position.xy);
-    return vec4<f32>(color.rgb * color.a, color.a);
+    return premultiplyGradient(color, params);
+}
+
+// Where a gradient LUT is sampled for position `d`. Texel i holds the color
+// at i / 255, so map d = 0 and d = 1 onto the end texels' centres: the pads
+// then get the exact stop colors instead of a blend with the next texel.
+fn lutCoord(d: f32) -> vec2<f32> {
+    return vec2<f32>(d * (255.0 / 256.0) + 0.5 / 256.0, 0.0);
 }
 
 // Image-based Gradient; sample a texture using the gradient position.
@@ -498,39 +478,86 @@ fn renderImageGradient(vertex: VertexOutput, params: Params) -> vec4<f32> {
     let pt: vec2<f32> = (params.paint_mat * vec3<f32>(vertex.fpos, 1.0)).xy;
 
     let d: f32 = clamp((sdroundrect(pt, params.extent, params.radius) + params.feather*0.5) / params.feather, 0.0, 1.0);
-    return ditherGradient(textureSample(image_texture, image_sampler, vec2<f32>(d, 0.0)), vertex.position.xy);
+    return ditherGradient(textureSample(image_texture, image_sampler, lutCoord(d)), vertex.position.xy);
+}
+
+// The sRGB transfer curve (IEC 61966-2-1) on a premultiplied color, run on
+// the unpremultiplied color, alpha untouched: to sRGB when to_srgb, else to
+// linearRGB.
+fn transferColor(color: vec4<f32>, to_srgb: bool) -> vec4<f32> {
+    var c: vec4<f32> = color;
+    if (c.a > 0.0) {
+        c = vec4<f32>(c.rgb / c.a, c.a);
+    }
+    let x = clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var y: vec3<f32>;
+    if (to_srgb) {
+        // mix evaluates both sides: keep pow off 0, where an exp2(log2) under fast math can give a NaN that
+        // mix carries even at weight 0. The clamp only touches the side step leaves out.
+        y = mix(x * 12.92, 1.055 * pow(max(x, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055, step(vec3<f32>(0.0031308), x));
+    } else {
+        y = mix(x / 12.92, pow((x + 0.055) / 1.055, vec3<f32>(2.4)), step(vec3<f32>(0.04045), x));
+    }
+    return vec4<f32>(y * c.a, c.a);
+}
+
+// A sampled image texel as the paint uses it: premultiplied, converted by
+// the paint's transfer if it has one - rounded to 8 bits, as the transfer's
+// pass stores its result - then tinted.
+fn paintTexel(texel: vec4<f32>, params: Params) -> vec4<f32> {
+    var color: vec4<f32> = texel;
+    if (params.tex_type == 1) { color = vec4(color.xyz * color.w, color.w); }
+    if (params.tex_type == 2) { color = vec4(color.x); }
+    // The transfer is the paint matrix's first column's w (0 none, 1 to
+    // sRGB, 2 to linearRGB), which no image paint reads.
+    let transfer = params.paint_mat[0].w;
+    if (transfer > 0.5) {
+        color = floor(transferColor(color, transfer < 1.5) * 255.0 + 0.5) / 255.0;
+    }
+    // Apply color tint and alpha.
+    return color * params.inner_col;
 }
 
 fn renderImage(vertex: VertexOutput, params: Params) -> vec4<f32> {
     // Calculate color from texture
     let pt: vec2<f32> = (params.paint_mat * vec3<f32>(vertex.fpos, 1.0)).xy / params.extent;
 
-    var color: vec4<f32> = textureSample(image_texture, image_sampler, pt);
-
-    if (params.tex_type == 1) { color = vec4(color.xyz * color.w, color.w); }
-    if (params.tex_type == 2) { color = vec4(color.x); }
-
-    // Apply color tint and alpha.
-    color *= params.inner_col;
-    return color;
+    // Half a level toward the larger mip: browsers minify sharper than plain
+    // trilinear (Chromium samples the larger level, Firefox downsamples
+    // directly); no effect without mipmaps or under magnification.
+    return paintTexel(textureSampleBias(image_texture, image_sampler, pt, -0.5), params);
 }
 
 fn renderPlainTextureCopy(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    var color: vec4<f32> = textureSample(image_texture, image_sampler, vertex.ftcoord);
-
-    if (params.tex_type == 1) { color = vec4(color.xyz * color.w, color.w); }
-    if (params.tex_type == 2) { color = vec4(color.x); }
-    // Apply color tint and alpha.
-    color *= params.inner_col;
-    return color;
+    return paintTexel(textureSampleBias(image_texture, image_sampler, vertex.ftcoord, -0.5), params);
 }
 
-fn renderFilteredImage(vertex: VertexOutput, params: Params) -> vec4<f32> {
+// A blur tap, premultiplied: a straight-alpha source is converted per tap,
+// so the sum is a sum of premultiplied colors as the blur's definition
+// wants (converting the sum afterwards squared any alpha the taps lost). A
+// tap beyond the image reads transparent, as a filter's input is beyond its
+// edge in SVG and Canvas 2D, instead of the edge texel clamped outward; its
+// weight stays in the sum, so an edge fades. A blur's own draws clamp to the
+// edge instead: their reach and a fill's fringe pass the source's edges.
+// With `radius` set, the tap reads the source's alpha alone, (0, 0, 0, a):
+// an alpha-only color matrix fused into the filter's first draw.
+fn blurTap(pos: vec2<f32>, params: Params) -> vec4<f32> {
+    let uv = pos / params.extent;
+    let inside = (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) || i32(params.shader_type) == SHADER_TYPE_FillBlur;
+    var color: vec4<f32> = textureSample(image_texture, image_sampler, uv);
+    if (params.tex_type == 1) { color = vec4<f32>(color.xyz * color.w, color.w); }
+    if (params.radius > 0.5) { color = vec4<f32>(0.0, 0.0, 0.0, color.w); }
+    return color * select(0.0, 1.0, inside);
+}
+
+// The Gaussian along image_blur_filter_direction, centered on `center` in
+// source pixels.
+fn blurAt(center: vec2<f32>, params: Params) -> vec4<f32> {
     let sampleCount: f32 = ceil(3.0 * params.image_blur_filter_sigma);
 
     var gaussian_coeff: vec3<f32> = params.image_blur_filter_coeff;
 
-    var color_sum: vec4<f32> = textureSample(image_texture, image_sampler, vertex.fpos.xy / params.extent) * gaussian_coeff.x;
+    var color_sum: vec4<f32> = blurTap(center, params) * gaussian_coeff.x;
     var coefficient_sum: f32 = gaussian_coeff.x;
     gaussian_coeff.x *= gaussian_coeff.y;
     gaussian_coeff.y *= gaussian_coeff.z;
@@ -543,8 +570,8 @@ fn renderFilteredImage(vertex: VertexOutput, params: Params) -> vec4<f32> {
         if (i >= sampleCount) {
             break;
         }
-        color_sum += textureSample(image_texture, image_sampler, (vertex.fpos.xy - i * params.image_blur_filter_direction) / params.extent) * gaussian_coeff.x;
-        color_sum += textureSample(image_texture, image_sampler, (vertex.fpos.xy + i * params.image_blur_filter_direction) / params.extent) * gaussian_coeff.x;
+        color_sum += blurTap(center - i * params.image_blur_filter_direction, params) * gaussian_coeff.x;
+        color_sum += blurTap(center + i * params.image_blur_filter_direction, params) * gaussian_coeff.x;
         coefficient_sum += 2.0 * gaussian_coeff.x;
 
         // Compute the coefficients incrementally:
@@ -553,10 +580,22 @@ fn renderFilteredImage(vertex: VertexOutput, params: Params) -> vec4<f32> {
         gaussian_coeff.y *= gaussian_coeff.z;
     }
 
-    var color: vec4<f32> = color_sum / coefficient_sum;
+    return color_sum / coefficient_sum;
+}
 
-    if (params.tex_type == 1) { color = vec4<f32>(color.xyz * color.w, color.w); }
+fn renderFilteredImage(vertex: VertexOutput, params: Params) -> vec4<f32> {
+    // The quad's texture coordinates say where in the source it samples.
+    var color: vec4<f32> = blurAt(vertex.ftcoord, params);
+
+    // A color matrix fused into this second draw.
+    if (params.feather > 0.5) { color = colorMatrixOn(color, params); }
     if (params.tex_type == 2) { color = vec4<f32>(color.x); }
 
     return color;
+}
+
+// A blur's draw as a fill: its texture coordinates carry the fill's fringe,
+// so paint_mat maps the fragment to where it samples.
+fn renderFillBlur(vertex: VertexOutput, params: Params) -> vec4<f32> {
+    return blurAt((params.paint_mat * vec3<f32>(vertex.fpos, 1.0)).xy, params) * params.inner_col.a;
 }

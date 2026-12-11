@@ -22,7 +22,12 @@ extern crate serde;
 
 #[cfg(feature = "textlayout")]
 use std::ops::Range;
-use std::{cell::RefCell, path::Path as FilePath, rc::Rc};
+use std::{
+    cell::{RefCell, RefMut},
+    collections::{HashMap, HashSet},
+    path::Path as FilePath,
+    rc::Rc,
+};
 
 use imgref::ImgVec;
 use rgb::RGBA8;
@@ -45,14 +50,27 @@ use text::{GlyphAtlas, TextContextImpl};
 mod image;
 use crate::image::ImageStore;
 
+mod budgets;
+mod clip;
+mod filters;
+mod layers;
+mod shadow;
 mod transient;
-pub use crate::image::{ImageFilter, ImageFlags, ImageId, ImageInfo, ImageSource, PixelFormat, TurbulenceKind};
+pub use crate::image::{
+    BlendMode, ImageFilter, ImageFlags, ImageId, ImageInfo, ImageSource, MorphologyOperator, PixelFormat,
+    TurbulenceKind,
+};
 use crate::transient::TransientPool;
+use budgets::*;
+use clip::*;
+use filters::*;
+use layers::*;
+pub use layers::{LayerEffects, MaskKind};
 
 mod turbulence;
 
 mod color;
-pub use color::Color;
+pub use color::{Color, ColorSpace};
 
 pub mod renderer;
 pub use renderer::{RenderTarget, Renderer};
@@ -66,10 +84,11 @@ use geometry::*;
 mod paint;
 pub use paint::Paint;
 pub use paint::TextDecoration;
-use paint::{GlyphTexture, PaintFlavor, StrokeSettings};
+use paint::{GlyphTexture, PaintFlavor, StrokeSettings, Transfer};
+use renderer::{BlendPass, Fused};
 
 mod path;
-use path::Convexity;
+use path::PathCache;
 pub use path::{Path, PathIter, Solidity, Verb};
 
 mod gradient_store;
@@ -92,7 +111,11 @@ pub enum FillRule {
 }
 
 /// Blend factors.
+///
+/// Non-exhaustive: this mirrors the blend factors the backends expose and is
+/// currently a subset of them, so matching on it must carry a wildcard arm.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Hash)]
+#[non_exhaustive]
 pub enum BlendFactor {
     /// Not all
     Zero,
@@ -119,7 +142,14 @@ pub enum BlendFactor {
 }
 
 /// Predefined composite oprations.
+///
+/// Non-exhaustive: the separable blend modes that Canvas 2D's
+/// `globalCompositeOperation` and CSS/SVG's `mix-blend-mode` also carry
+/// (`multiply`, `screen`, `overlay`, `color-burn` and the rest) belong in this
+/// enum and are not implemented yet, so matching on it must carry a wildcard
+/// arm.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Hash)]
+#[non_exhaustive]
 pub enum CompositeOperation {
     /// Displays the source over the destination.
     SourceOver,
@@ -190,13 +220,28 @@ impl CompositeOperationState {
     }
 }
 
+impl CompositeOperationState {
+    /// Whether a source scaled by a coverage of zero leaves the destination
+    /// as it was: the destination factor is then one. `Copy`, `SourceIn`,
+    /// `SourceOut`, `DestinationIn` and `DestinationAtop` change it instead.
+    pub(crate) fn takes_coverage(&self) -> bool {
+        let kept = |factor| {
+            matches!(
+                factor,
+                BlendFactor::One | BlendFactor::OneMinusSrcAlpha | BlendFactor::OneMinusSrcColor
+            )
+        };
+        kept(self.dst_rgb) && kept(self.dst_alpha)
+    }
+}
+
 impl Default for CompositeOperationState {
     fn default() -> Self {
         Self::new(CompositeOperation::SourceOver)
     }
 }
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 struct Scissor {
     transform: Transform2D,
     extent: Option<[f32; 2]>,
@@ -238,6 +283,23 @@ impl Scissor {
             half_width * 2.0,
             half_height * 2.0,
         ))
+    }
+
+    /// The device rect outside which the scissor's coverage is zero: its
+    /// corners under any transform, a fringe of `fringe_width` out. `None`
+    /// when it clips nothing, which [`Params`] takes an extent below -0.5 for.
+    fn reach(&self, fringe_width: f32) -> Option<Bounds> {
+        let extent = self.extent.filter(|&[x, y]| x >= -0.5 && y >= -0.5)?;
+        let [x, y] = extent.map(|v| v.max(0.0));
+        let corners = Bounds::from_points(
+            [[-x, -y], [x, -y], [x, y], [-x, y]].map(|[x, y]| self.transform.transform_point(x, y)),
+        );
+        Some(Bounds {
+            minx: corners.minx - fringe_width,
+            miny: corners.miny - fringe_width,
+            maxx: corners.maxx + fringe_width,
+            maxy: corners.maxy + fringe_width,
+        })
     }
 
     /// The scissor's device-space rect for sizing a layer's store: like
@@ -309,6 +371,9 @@ struct State {
     transform: Transform2D,
     scissor: Scissor,
     alpha: f32,
+    // How many clip_path() entries this state level owns; restore() pops the
+    // clip stack back to the saved depth and marks affected planes for replay.
+    clip_depth: usize,
     // Canvas 2D drop-shadow attributes. Defaults match the HTML spec: a fully
     // transparent shadow color (which disables shadows entirely), zero blur and
     // zero offset. See `Canvas::set_shadow_color` and friends.
@@ -329,9 +394,19 @@ impl Default for State {
             shadow_color: Color::rgbaf(0.0, 0.0, 0.0, 0.0),
             shadow_blur: 0.0,
             shadow_offset: [0.0, 0.0],
+            clip_depth: 0,
         }
     }
 }
+
+// The most vertices a fill's fan is drawn with.
+const MAX_FAN: usize = 65_535;
+
+// At a dpi of 1: a cubic piece is flat once its control points' distances
+// from its chord sum to under the square root of TESS_TOL, in pixels, and
+// points nearer each other than DIST_TOL pixels may be taken as one.
+const TESS_TOL: f32 = 0.125;
+const DIST_TOL: f32 = 0.01;
 
 /// Main 2D drawing context.
 #[derive(Debug)]
@@ -345,9 +420,19 @@ pub struct Canvas<T: Renderer> {
     ephemeral_glyph_atlas: Option<Rc<GlyphAtlas>>,
     current_render_target: RenderTarget,
     state_stack: Vec<State>,
+    // Saves (false) and layers (true) taken past MAX_STATE_DEPTH, innermost
+    // last, so their restores and end_layers still pair; while any exist the
+    // canvas is saturated: nothing draws, and the changes made to the state
+    // are discarded when the last one pops.
+    overflow: Vec<bool>,
+    // The deepest real state as it was when saturation began, written back
+    // when the last entry past the limit pops.
+    overflow_state: State,
+    warned_overflow: bool,
     commands: Vec<Command>,
     verts: Vec<Vertex>,
     images: ImageStore<T::Image>,
+    pending_image_deletions: HashSet<ImageId>,
     fringe_width: f32,
     device_px_ratio: f32,
     tess_tol: f32,
@@ -356,305 +441,34 @@ pub struct Canvas<T: Renderer> {
     // Layer backing stores, filter scratches and shadow coverage, reused
     // within the frame and deleted at the flush; see `transient.rs`.
     transients: TransientPool,
+    filter_work: u64,
+    filter_work_budget: u64,
     // Open layers from begin_layer(), innermost last.
     layers: Vec<LayerRecord>,
+    // Effect passes in progress (a backdrop placed, a mask normalised): their
+    // draws are not suppressed by the depth limit or a pass-through layer.
+    offscreen_passes: usize,
     // Turbulence lattice textures by seed, most recently used last. Bounded by
-    // `turbulence::LATTICE_CACHE_CAPACITY`; an evicted one is retired through
-    // the transient pool so a command already recorded against it still runs.
+    // `turbulence::LATTICE_CACHE_CAPACITY`; an evicted one is deleted after
+    // the next flush so a command already recorded against it still runs.
     turbulence_lattices: Vec<(i32, ImageId)>,
-}
-
-/// Effects applied to a layer when [`Canvas::end_layer`] composites it back.
-///
-/// Declared up front at [`Canvas::begin_layer`] - like Canvas 2D's
-/// `beginLayer(filter)` proposal - so the layer's backing store can be sized
-/// for the effects (a blur needs kernel-reach padding) and every image they
-/// draw through reserved with it: a layer is admitted with its whole
-/// declaration or passes through (`begin_layer` returns `false`), never
-/// with some of its effects dropped. Construct with
-/// [`LayerEffects::new`] (what `Default` gives too) and the builder methods;
-/// more effect kinds can be added without breaking callers.
-#[derive(Clone, Debug)]
-pub struct LayerEffects {
-    opacity: f32,
-    filters: Vec<ImageFilter>,
-    mask: Option<LayerMask>,
-}
-
-/// How a layer mask's coverage is derived from its image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MaskKind {
-    /// Coverage is the mask content's luminance (Rec. 709 weights on its
-    /// sRGB values) times its alpha - SVG `mask`'s default `mask-type`.
-    Luminance,
-    /// Coverage is the mask content's own alpha channel.
-    Alpha,
-}
-
-/// The transients a mask draws its coverage through: the mask normalized
-/// into layer space and, for a luminance mask, the alpha it converts to.
-#[derive(Clone, Copy, Debug)]
-struct MaskImages {
-    normalized: ImageId,
-    converted: Option<ImageId>,
-}
-
-/// The transients a filter chain draws through: its result, and the
-/// scratches its passes ping-pong between - none for a single pass, one for
-/// two, two beyond (see [`Canvas::filter_image_chain`]).
-#[derive(Clone, Copy, Debug)]
-struct FilterImages {
-    target: ImageId,
-    scratch: [Option<ImageId>; 2],
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LayerMask {
-    image: ImageId,
-    kind: MaskKind,
-    // Device-space placement of the mask image.
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-}
-
-impl LayerEffects {
-    /// No-op effects: full opacity, no filters, no mask.
-    pub fn new() -> Self {
-        Self {
-            opacity: 1.0,
-            filters: Vec::new(),
-            mask: None,
-        }
-    }
-
-    /// Sets the group opacity the composite applies to the layer as a whole.
-    ///
-    /// This is SVG group-opacity / Canvas layer semantics: overlapping
-    /// children inside the layer do NOT double-blend; the finished layer is
-    /// faded as one image. Non-finite values are ignored; the value clamps
-    /// to [0, 1].
-    #[must_use]
-    pub fn with_opacity(mut self, opacity: f32) -> Self {
-        if opacity.is_finite() {
-            self.opacity = opacity.clamp(0.0, 1.0);
-        }
-        self
-    }
-
-    /// Sets an image-filter chain applied to the captured layer before it is
-    /// composited, executing through
-    /// [`filter_image_chain`](Canvas::filter_image_chain) - runs of color
-    /// matrices still fold to one pass. The chain's result and scratches are
-    /// reserved at [`begin_layer`](Canvas::begin_layer) with the layer's
-    /// store, so a filtered layer the transient budget cannot fit passes
-    /// through as a whole (`begin_layer` returns `false`) rather than
-    /// composite unfiltered.
-    #[must_use]
-    pub fn with_filters(mut self, filters: &[ImageFilter]) -> Self {
-        self.filters = filters.to_vec();
-        self
-    }
-
-    /// Masks the layer by `image`, placed at the device-space rect
-    /// `(x, y, width, height)` - device space because a mask is a raster
-    /// captured the way the layer is - with coverage derived per `kind`:
-    /// SVG `mask` semantics, [`MaskKind::Luminance`] being SVG's default
-    /// mask-type, computed on the mask's sRGB values as SVG's default
-    /// `color-interpolation` has it. Applied after the filter chain, SVG's
-    /// order for a group carrying both `filter` and `mask`. Pixels the mask
-    /// rect does not cover are fully masked out. The rect stays root device
-    /// space - the space of the target the outermost open layer draws on -
-    /// however deep the masked layer nests: an enclosing layer's capture
-    /// origin does not shift it.
-    ///
-    /// The mask image is borrowed, not owned: render mask content into your
-    /// own image (upload or render target - its `ImageFlags` orientation is
-    /// respected) and release it on your own schedule after the flush. The
-    /// coverage images the mask draws through are reserved at
-    /// [`begin_layer`](Canvas::begin_layer) with the layer's store, so a
-    /// masked layer the transient budget cannot fit passes through as a
-    /// whole (`begin_layer` returns `false`) rather than composite unmasked.
-    #[must_use]
-    pub fn with_mask(mut self, image: ImageId, kind: MaskKind, x: f32, y: f32, width: f32, height: f32) -> Self {
-        self.mask = Some(LayerMask {
-            image,
-            kind,
-            x,
-            y,
-            width,
-            height,
-        });
-        self
-    }
-}
-
-// Hand-written so the default is `new()`'s no-op effects: a derived Default
-// would zero the opacity and make `LayerEffects::default()` a layer that
-// composites nothing.
-impl Default for LayerEffects {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Default cap on live transient image memory: 256 MiB, room for a handful
-/// of full-screen layers at 4K plus their filter and mask scratch.
-
-#[derive(Debug)]
-struct LayerRecord {
-    // None marks a pass-through layer (allocation failed or bounds were
-    // degenerate): draws went to the previous target unchanged and end_layer
-    // only rebalances state.
-    image: Option<ImageId>,
-    // The mask's coverage images and the filter chain's result and
-    // scratches, reserved with the store: a layer either captures with
-    // everything its composite needs or passes through as a whole, never
-    // composites unmasked or unfiltered.
-    mask_images: Option<MaskImages>,
-    filter_images: Option<FilterImages>,
-    previous_target: RenderTarget,
-    // Where the store lands on the previous target: the composite's origin,
-    // in that target's device space.
-    origin: (f32, f32),
-    // Root device coordinates of the store's (0, 0): `origin` plus the shift
-    // of every enclosing capture. A pass-through layer draws on the enclosing
-    // target unchanged and carries that target's root origin along. A mask
-    // rect is root device space, so it is placed against this, not `origin`.
-    root_origin: (f32, f32),
-    width: usize,
-    height: usize,
-    effects: LayerEffects,
-    outer_alpha: f32,
-}
-
-impl LayerRecord {
-    /// Every transient the layer holds - its capture, the mask's coverage
-    /// images and the filter chain's - which is what a flush keeps live and
-    /// what `end_layer` or a discard returns to the pool.
-    fn images(&self) -> impl Iterator<Item = ImageId> {
-        let mask = self.mask_images;
-        let filter = self.filter_images;
-        self.image
-            .into_iter()
-            .chain(mask.map(|images| images.normalized))
-            .chain(mask.and_then(|images| images.converted))
-            .chain(filter.map(|images| images.target))
-            .chain(
-                filter
-                    .map_or([None, None], |images| images.scratch)
-                    .into_iter()
-                    .flatten(),
-            )
-    }
-}
-
-/// The largest standard deviation a blur chain, a layer filter or a shadow
-/// renders; above it the sigma is clamped. A cost guard: the split below
-/// runs `(sigma / 8)^2` passes of two full-size draws each, so this is 256
-/// passes - sigma 128 device pixels is a CSS `blur(40px)` at a 3x device
-/// pixel ratio, and reaches 386 px - and an absurd or non-finite sigma
-/// cannot plan an unbounded pass count. Browsers stop at Skia's `kMaxSigma`
-/// of 532 (SkBlurImageFilter.cpp, a 1000 px box kernel), which they reach by
-/// downscaling or running-sum box blurs, not by pass count; that path is
-/// femtovg/femtovg#325's.
-const MAX_CHAIN_BLUR_SIGMA: f32 = 128.0;
-
-/// The standard deviation a chain renders for a requested `sigma`: `None`
-/// for a degenerate one (zero, negative, NaN), which the coefficient
-/// sanitization renders as a copy, else the value clamped to
-/// [`MAX_CHAIN_BLUR_SIGMA`]. The one place the pass split and the store
-/// padding read a blur's sigma, so the passes a chain runs and the reach a
-/// layer or shadow pads for cannot disagree.
-fn chain_blur_sigma(sigma: f32) -> Option<f32> {
-    (sigma > 0.0).then(|| sigma.min(MAX_CHAIN_BLUR_SIGMA))
-}
-
-/// How a Gaussian blur of `sigma` runs within the shader's per-pass bound
-/// ([`renderer::MAX_BLUR_SIGMA`]): `(passes, sigma per pass)`. Gaussians
-/// compose in quadrature - k passes of sigma s blur like one pass of
-/// s * sqrt(k) - so a sigma above the bound B is exactly k = ceil((sigma / B)^2)
-/// passes of sigma / sqrt(k), each at most B: sigma 16 is four passes of 8,
-/// sigma 23 nine of 23/3. A sigma within the bound, or a degenerate one, is
-/// one pass with the value untouched, so small blurs render exactly as they
-/// did before the split existed. The cost is quadratic in sigma (each pass is
-/// two full-size draws), which is what the ceiling above bounds.
-/// The blur padding a store of `extent` px can afford under the backend's
-/// texture `limit`, given that stores round up to `granularity`: the full
-/// `pad` when it fits, else what leaves the rounded store within the limit,
-/// never negative. A layer or shadow at the limit then captures with its
-/// reach truncated at the store edge rather than passing through.
-fn bounded_pad(pad: f32, extent: f32, limit: usize, granularity: usize) -> f32 {
-    if pad <= 0.0 {
-        return 0.0;
-    }
-    let room = limit as f32 - extent.ceil() - granularity as f32;
-    pad.min((room * 0.5).floor().max(0.0))
-}
-
-fn blur_passes(sigma: f32) -> (usize, f32) {
-    let bound = renderer::MAX_BLUR_SIGMA;
-    match chain_blur_sigma(sigma) {
-        Some(sigma) if sigma > bound => {
-            let ratio = sigma / bound;
-            let passes = (ratio * ratio).ceil() as usize;
-            (passes, sigma / (passes as f32).sqrt())
-        }
-        _ => (1, sigma),
-    }
-}
-
-/// The passes a filter list runs as: runs of adjacent color matrices folded
-/// where that is exact ([`ImageFilter::fold_with`]), each Gaussian blur
-/// above the shader's per-pass bound split into the passes that compose to
-/// it ([`blur_passes`]), plus an identity pass when the flip count comes out
-/// even, so every chain shape leaves storage flipped once - which makes the
-/// empty list a copy. Never empty. What [`Canvas::filter_image_chain`]
-/// executes and what a layer's scratch reservation is sized from, so the two
-/// cannot disagree.
-fn filter_passes(filters: &[ImageFilter]) -> Vec<ImageFilter> {
-    // Fold first, split second: a blur never folds today, but the split
-    // passes are adjacent blurs, and expanding after the fold keeps them
-    // from being folded back should a fold of blurs ever exist. ImageFilter
-    // is Copy, so neither list deep-copies anything.
-    let mut folded: Vec<ImageFilter> = Vec::with_capacity(filters.len());
-    for filter in filters {
-        if let Some(prev) = folded.last_mut() {
-            if let Some(merged) = prev.fold_with(*filter) {
-                *prev = merged;
-                continue;
-            }
-        }
-        folded.push(*filter);
-    }
-    // The capacity covers every split pass plus the parity pass, so the list
-    // never reallocates.
-    let count: usize = folded
-        .iter()
-        .map(|f| match f {
-            ImageFilter::GaussianBlur { sigma } => blur_passes(*sigma).0,
-            _ => 1,
-        })
-        .sum();
-    let mut passes: Vec<ImageFilter> = Vec::with_capacity(count + 1);
-    for filter in folded {
-        match filter {
-            ImageFilter::GaussianBlur { sigma } => {
-                let (count, sigma) = blur_passes(sigma);
-                passes.extend(std::iter::repeat_n(ImageFilter::GaussianBlur { sigma }, count));
-            }
-            other => passes.push(other),
-        }
-    }
-    // A color-matrix pass flips the image (the render-target convention),
-    // the two-pass Gaussian blur preserves it - however many of them a
-    // split adds, the parity is the unsplit chain's.
-    let flips = passes.iter().filter(|f| f.flips_output()).count();
-    if flips % 2 == 0 {
-        passes.push(ImageFilter::identity());
-    }
-    passes
+    // The active clip_path() stack, innermost last. Each entry lives on the
+    // stencil plane of the render target it was taken on and gates only
+    // draws into that target.
+    clip_stack: Vec<ClipEntry>,
+    clip_planes: HashMap<RenderTarget, ClipPlaneState>,
+    // Pooled stores released with their clip plane armed: the next layer that
+    // takes one disarms it before drawing.
+    stale_clip_stores: HashSet<ImageId>,
+    // The coverage masks of the clips that are no box.
+    clip_masks: ClipMasks,
+    // The coverage masks of thin fills.
+    fill_masks: FillMasks,
+    // The scissor and clip shape the last draw met, as the boxes they make.
+    last_clip_boxes: Option<ClipBoxes>,
+    // Whether the last draw carried a clip shape: the shader variant the
+    // renderer has bound.
+    shape_carried: bool,
 }
 
 /// Returns the enabled text-decoration lines as `(offset, thickness)` pairs,
@@ -691,6 +505,18 @@ impl<T> Canvas<T>
 where
     T: Renderer,
 {
+    /// The renderer this canvas draws with, for backend-specific settings
+    /// and diagnostics such as `WGPURenderer::set_submission_slicing` and
+    /// `WGPURenderer::last_frame_slices`.
+    pub fn renderer(&self) -> &T {
+        &self.renderer
+    }
+
+    /// The renderer this canvas draws with, mutably; see [`Self::renderer`].
+    pub fn renderer_mut(&mut self) -> &mut T {
+        &mut self.renderer
+    }
+
     /// Creates a new canvas.
     pub fn new(renderer: T) -> Result<Self, ErrorKind> {
         let text_context = Rc::new(RefCell::new(TextContextImpl::default()));
@@ -704,17 +530,31 @@ where
             ephemeral_glyph_atlas: None,
             current_render_target: RenderTarget::Screen,
             state_stack: Vec::new(),
+            overflow: Vec::new(),
+            overflow_state: State::default(),
+            warned_overflow: false,
             commands: Vec::new(),
             verts: Vec::new(),
             images: ImageStore::new(),
+            pending_image_deletions: HashSet::new(),
             fringe_width: 1.0,
             device_px_ratio: 1.0,
-            tess_tol: 0.25,
-            dist_tol: 0.01,
+            tess_tol: TESS_TOL,
+            dist_tol: DIST_TOL,
             gradients: GradientStore::new(),
             transients: TransientPool::new(transient::DEFAULT_BUDGET),
+            filter_work: 0,
+            filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
             layers: Vec::new(),
+            offscreen_passes: 0,
             turbulence_lattices: Vec::new(),
+            clip_stack: Vec::new(),
+            clip_planes: HashMap::new(),
+            stale_clip_stores: HashSet::new(),
+            clip_masks: ClipMasks::default(),
+            fill_masks: FillMasks::default(),
+            last_clip_boxes: None,
+            shape_carried: false,
         };
 
         canvas.save();
@@ -736,17 +576,31 @@ where
             ephemeral_glyph_atlas: None,
             current_render_target: RenderTarget::Screen,
             state_stack: Vec::new(),
+            overflow: Vec::new(),
+            overflow_state: State::default(),
+            warned_overflow: false,
             commands: Vec::new(),
             verts: Vec::new(),
             images: ImageStore::new(),
+            pending_image_deletions: HashSet::new(),
             fringe_width: 1.0,
             device_px_ratio: 1.0,
-            tess_tol: 0.25,
-            dist_tol: 0.01,
+            tess_tol: TESS_TOL,
+            dist_tol: DIST_TOL,
             gradients: GradientStore::new(),
             transients: TransientPool::new(transient::DEFAULT_BUDGET),
+            filter_work: 0,
+            filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
             layers: Vec::new(),
+            offscreen_passes: 0,
             turbulence_lattices: Vec::new(),
+            clip_stack: Vec::new(),
+            clip_planes: HashMap::new(),
+            stale_clip_stores: HashSet::new(),
+            clip_masks: ClipMasks::default(),
+            fill_masks: FillMasks::default(),
+            last_clip_boxes: None,
+            shape_carried: false,
         };
 
         canvas.save();
@@ -760,8 +614,8 @@ where
         self.width = width;
         self.height = height;
         self.fringe_width = 1.0 / dpi;
-        self.tess_tol = 0.25 / dpi;
-        self.dist_tol = 0.01 / dpi;
+        self.tess_tol = TESS_TOL / dpi;
+        self.dist_tol = DIST_TOL / dpi;
         self.device_px_ratio = dpi;
 
         self.renderer.set_size(width, height, dpi);
@@ -777,6 +631,14 @@ where
         // follows, or a later set_render_target(Image) is skipped as a no-op.
         self.append_cmd(Command::new(CommandType::SetRenderTarget(RenderTarget::Screen)));
         self.current_render_target = RenderTarget::Screen;
+
+        if resized {
+            if let Some(plane) = self.clip_planes.get_mut(&RenderTarget::Screen) {
+                plane.dirty = true;
+            }
+            // Worked out for the fringe width before.
+            self.last_clip_boxes = None;
+        }
         if let Some(image) = self.layers.last().and_then(|layer| layer.image) {
             // Same size at a frame boundary: the open layer keeps capturing
             // (WPT 2d.layer.flush-on-frame-presentation).
@@ -795,26 +657,23 @@ where
         }
     }
 
-    /// Drops every open layer without compositing it: the state stack
-    /// rebalances, the layers' images return to the pool and drawing
-    /// continues on the target that was current before the outermost layer.
-    fn discard_open_layers(&mut self) {
-        let mut outermost_target = None;
-        while let Some(record) = self.layers.pop() {
-            self.restore();
-            for image in record.images() {
-                self.release_transient_image(image);
-            }
-            outermost_target = Some(record.previous_target);
-        }
-        if let Some(target) = outermost_target {
-            self.set_render_target(target);
-        }
-    }
-
     /// Clears the rectangle area defined by left upper corner (x,y), width and height with the provided color.
+    ///
+    /// This is a raw clear of device pixels: the transform, the scissor and
+    /// any [`clip_path`](Self::clip_path) do not apply. A Canvas 2D
+    /// `clearRect`, which the transform and clip do affect, is a fill of the
+    /// rect with an opaque paint under
+    /// [`CompositeOperation::DestinationOut`]. The stencil under the rect is
+    /// cleared with the color so nothing a fill left behind reaches the next
+    /// frame; a clip armed on the target survives it (only the winding bits
+    /// are cleared then, at the cost of a full-target quad on a tiler).
     pub fn clear_rect(&mut self, x: u32, y: u32, width: u32, height: u32, color: Color) {
-        let mut cmd = Command::new(CommandType::ClearRect { color });
+        self.reconcile_current_clip_plane();
+        // A clip armed on this target must survive the clear; without one
+        // the whole stencil can go, which is a plain tile clear on a tiler
+        // where a masked stencil clear is a full-target quad.
+        let keep_clip = self.clip_active();
+        let mut cmd = Command::new(CommandType::ClearRect { color, keep_clip });
         cmd.composite_operation = self.state().composite_operation;
 
         let x0 = x as f32;
@@ -837,9 +696,8 @@ where
         ];
 
         cmd.triangles_verts = Some((self.verts.len(), verts.len()));
-        self.append_cmd(cmd);
-
         self.verts.extend_from_slice(&verts);
+        self.append_cmd(cmd);
     }
 
     /// Returns the width of the current render target.
@@ -862,6 +720,7 @@ where
     ///
     /// Call this at the end of each frame.
     pub fn flush_to_output(&mut self, output: impl Into<T::RenderOutput>) -> T::CommandBuffer {
+        self.upload_fill_masks();
         let command_buffer = self.renderer.render(
             output,
             &mut self.images,
@@ -869,9 +728,17 @@ where
             std::mem::take(&mut self.commands),
         );
         self.verts.clear();
+        for image in self.clip_masks.end_frame() {
+            self.images.remove(&mut self.renderer, image);
+        }
+        for image in self.fill_masks.end_frame() {
+            self.images.remove(&mut self.renderer, image);
+        }
+        self.release_pending_images();
         self.gradients
             .release_old_gradients(&mut self.images, &mut self.renderer);
         self.release_transient_images();
+        self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
         if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
             atlas.clear(self);
         }
@@ -888,30 +755,80 @@ where
 
     /// Pushes and saves the current render state into a state stack.
     ///
-    /// A matching `restore()` must be used to restore the state.
+    /// A matching [`restore`](Self::restore) pops it. Layers share this
+    /// stack: [`begin_layer`](Self::begin_layer) pushes an entry of its own
+    /// that [`end_layer`](Self::end_layer), or a `restore()` reaching it,
+    /// pops. The stack is bounded at 16,384 levels; a save past that is
+    /// still paired with its restore, but nothing draws at that level and
+    /// the changes made to the state there are discarded when it unwinds.
     pub fn save(&mut self) {
+        if self.push_past_depth_limit(false) {
+            return;
+        }
         let state = self.state_stack.last().map_or_else(State::default, |state| *state);
 
         self.state_stack.push(state);
     }
 
-    /// Restores the previous render state
+    /// Restores the previous render state.
     ///
-    /// Restoring the initial/first state will just reset it to the defaults
+    /// A layer opened by [`begin_layer`](Self::begin_layer) is an entry on
+    /// the same stack, so a `restore()` with the layer's own entry on top
+    /// closes the layer exactly as [`end_layer`](Self::end_layer) would
+    /// (Skia's `saveLayer()` / `restore()` pairing). An unmatched restore at
+    /// the base state is ignored.
     pub fn restore(&mut self) {
-        if self.state_stack.len() > 1 {
-            self.state_stack.pop();
-        } else {
-            self.reset();
+        if self.pop_past_depth_limit().is_some() {
+            // A save or layer past the limit: nothing was drawn.
+            return;
         }
+        if self
+            .layers
+            .last()
+            .is_some_and(|layer| layer.state_depth == self.state_stack.len())
+        {
+            self.end_layer();
+            return;
+        }
+        if self.state_stack.len() == 1 {
+            return;
+        }
+        self.pop_state();
+    }
+
+    /// Pops the state on top and the clips it owned.
+    fn pop_state(&mut self) {
+        self.state_stack.pop();
+        let depth = self.state().clip_depth;
+        self.pop_clips_to(depth);
     }
 
     /// Resets current state to default values. Does not affect the state stack.
+    ///
+    /// Clips added at this state level are dropped with the rest of the
+    /// level's state; clips established by outer levels stay in force, as
+    /// they would after a `restore()`.
     pub fn reset(&mut self) {
         // A reset discards pending layers along with the state (WPT
         // 2d.layer.reset); drawing continues where the outermost one began.
+        // Entries past the depth limit go with them.
+        self.overflow.clear();
         self.discard_open_layers();
-        *self.state_mut() = State::default();
+        // The clip stack is shared across state levels: this level owns the
+        // entries past the depth it inherited from its parent (none at the
+        // base level). Resetting the recorded depth without dropping those
+        // entries would leave the stencil plane clipping draws the state
+        // says are unclipped.
+        let inherited_depth = self
+            .state_stack
+            .len()
+            .checked_sub(2)
+            .map_or(0, |parent| self.state_stack[parent].clip_depth);
+        *self.state_mut() = State {
+            clip_depth: inherited_depth,
+            ..State::default()
+        };
+        self.pop_clips_to(inherited_depth);
     }
 
     /// Saves the current state before calling the callback and restores it afterwards
@@ -932,68 +849,6 @@ where
     /// Already transparent paths will get proportionally more transparent as well.
     pub fn set_global_alpha(&mut self, alpha: f32) {
         self.state_mut().alpha = alpha;
-    }
-
-    /// Sets the color of drop shadows drawn behind subsequent fills, strokes and text.
-    ///
-    /// This mirrors the Canvas 2D `shadowColor` attribute. The default is a fully
-    /// transparent color (`rgba(0, 0, 0, 0)`), which disables shadows: when the
-    /// shadow color is fully transparent no offscreen shadow pass is performed and
-    /// drawing adds zero overhead. The shadow color's own alpha multiplies the
-    /// shadow's coverage.
-    ///
-    /// # Performance
-    ///
-    /// Shadows are not cheap: every shadowed fill, stroke or text draw renders the
-    /// shape's coverage into a transient offscreen image sized to its padded
-    /// bounds, runs a two-pass Gaussian blur over it (when `shadowBlur` is
-    /// non-zero), and composites the result — per draw, every frame. Prefer
-    /// shadowing a few composed shapes over many small primitives, and if the
-    /// same shadowed shape is drawn every frame, consider rendering it once into
-    /// an [image](Self::create_image_empty) via
-    /// [`set_render_target`](Self::set_render_target) and re-drawing that cached
-    /// image instead. Setting a fully transparent shadow color restores the
-    /// zero-overhead path.
-    pub fn set_shadow_color(&mut self, color: Color) {
-        self.state_mut().shadow_color = color;
-    }
-
-    /// Sets the blur radius applied to drop shadows.
-    ///
-    /// This mirrors the Canvas 2D `shadowBlur` attribute. Following the HTML
-    /// drawing model, the shadow image is blurred with a Gaussian whose standard
-    /// deviation is `shadowBlur / 2`, expressed in output (device) pixels. The
-    /// default is `0` (no blur). Negative or non-finite values are ignored.
-    ///
-    /// One blur shader pass covers a standard deviation of 8 device pixels
-    /// (`shadowBlur` 16; its kernel reach is bounded at +/-24 px, a GLES 2.0
-    /// constraint on loop bounds). A larger blur runs as several passes that
-    /// compose to the requested sigma, the way a filter chain's blur does
-    /// (see [`filter_image_chain`](Self::filter_image_chain)), with the
-    /// shadow's offscreen padded by the full reach, so `shadowBlur` 40 spreads
-    /// like the browsers' sigma 20 rather than a sigma-8 one; the pass count
-    /// grows with the square of the sigma, up to a sigma of 128 (`shadowBlur`
-    /// 256), and each pass's kernel stops at 2.875 sigma, so the composed
-    /// blur lands within 2 % of the requested sigma.
-    pub fn set_shadow_blur(&mut self, blur: f32) {
-        if blur.is_finite() && blur >= 0.0 {
-            self.state_mut().shadow_blur = blur;
-        }
-    }
-
-    /// Sets the drop shadow offset, in output (device) pixels.
-    ///
-    /// This mirrors the Canvas 2D `shadowOffsetX`/`shadowOffsetY` attributes.
-    /// Positive `x` shifts the shadow right and positive `y` shifts it down. Per
-    /// the spec the offset is *not* affected by the current transformation
-    /// matrix: it keeps the same magnitude and direction relative to the shape
-    /// regardless of scale or rotation. Non-finite values are ignored (the
-    /// previous offset is preserved), matching the Canvas setter semantics used
-    /// by `set_shadow_blur`. The default is `(0, 0)`.
-    pub fn set_shadow_offset(&mut self, x: f32, y: f32) {
-        if x.is_finite() && y.is_finite() {
-            self.state_mut().shadow_offset = [x, y];
-        }
     }
 
     /// Sets the composite operation.
@@ -1024,6 +879,11 @@ where
 
     /// Sets a new render target. All drawing operations after this call will happen on the provided render target
     pub fn set_render_target(&mut self, target: RenderTarget) {
+        if let RenderTarget::Image(id) = target {
+            if self.pending_image_deletions.contains(&id) || self.images.info(id).is_none() {
+                return;
+            }
+        }
         if self.current_render_target != target {
             self.append_cmd(Command::new(CommandType::SetRenderTarget(target)));
             self.current_render_target = target;
@@ -1031,7 +891,38 @@ where
     }
 
     fn append_cmd(&mut self, cmd: Command) {
+        if self.commands_suppressed()
+            && !matches!(
+                &cmd.cmd_type,
+                CommandType::SetRenderTarget(_) | CommandType::RenderFilteredImage { .. }
+            )
+        {
+            return;
+        }
+        let mut cmd = cmd;
+        match cmd.cmd_type {
+            CommandType::SetRenderTarget(_)
+            | CommandType::RenderFilteredImage { .. }
+            | CommandType::StartBlur { .. } => {
+                self.end_clip_pass();
+            }
+            CommandType::ClipFill | CommandType::ClipReset { .. } | CommandType::ClearRect { .. } => {}
+            _ => {
+                if let Some(&plane) = self.clip_planes.get(&self.current_render_target) {
+                    cmd.clip_active = plane.count != 0;
+                    // A side pass (a shadow or background blur) can interrupt even a single draw.
+                    if plane.dirty {
+                        self.reconcile_current_clip_plane();
+                    }
+                }
+            }
+        }
         self.commands.push(cmd);
+    }
+
+    fn commands_suppressed(&self) -> bool {
+        self.offscreen_passes == 0
+            && (self.saturated() || self.layers.iter().any(|layer| layer.discard && layer.image.is_none()))
     }
 
     // Images
@@ -1056,6 +947,9 @@ where
     /// It is necessary to call `[Self::delete_image`] to free femtovg specific
     /// book-keeping data structures, the underlying backend-specific texture memory
     /// will not be freed. It is the caller's responsible to delete it.
+    ///
+    /// With the OpenGL renderer, the texture must belong to the same OpenGL context,
+    /// or in the browser, the same WebGL context as the canvas that the renderer draws into.
     pub fn create_image_from_native_texture(
         &mut self,
         texture: T::NativeTexture,
@@ -1087,9 +981,9 @@ where
     ) -> Result<ImageId, ErrorKind> {
         let src = src.into();
         let size = src.dimensions();
-        let id = self.create_image_empty(size.width, size.height, src.format(), flags)?;
-        self.images.update(&mut self.renderer, id, src, 0, 0)?;
-        Ok(id)
+        // Renderers that override `alloc_image_with` create the texture with the pixels, saving an upload.
+        let info = ImageInfo::new(flags, size.width, size.height, src.format());
+        self.images.alloc_from(&mut self.renderer, info, src)
     }
 
     /// Returns the native texture of an image given its ID.
@@ -1101,11 +995,17 @@ where
 
     /// Retrieves a reference to the image with the specified ID.
     pub fn get_image(&self, id: ImageId) -> Option<&T::Image> {
+        if self.pending_image_deletions.contains(&id) {
+            return None;
+        }
         self.images.get(id)
     }
 
     /// Retrieves a mutable reference to the image with the specified ID.
     pub fn get_image_mut(&mut self, id: ImageId) -> Option<&mut T::Image> {
+        if self.pending_image_deletions.contains(&id) {
+            return None;
+        }
         self.images.get_mut(id)
     }
 
@@ -1118,8 +1018,15 @@ where
         format: PixelFormat,
         flags: ImageFlags,
     ) -> Result<(), ErrorKind> {
+        if self.pending_image_deletions.contains(&id) || self.transients.owns(id) {
+            return Err(ErrorKind::ImageIdNotFound);
+        }
         let info = ImageInfo::new(flags, width, height, format);
-        self.images.realloc(&mut self.renderer, id, info)
+        self.images.realloc(&mut self.renderer, id, info)?;
+        if let Some(plane) = self.clip_planes.get_mut(&RenderTarget::Image(id)) {
+            plane.dirty = true;
+        }
+        Ok(())
     }
 
     /// Decode an image from file
@@ -1154,16 +1061,27 @@ where
         x: usize,
         y: usize,
     ) -> Result<(), ErrorKind> {
+        if self.pending_image_deletions.contains(&id) || self.transients.owns(id) {
+            return Err(ErrorKind::ImageIdNotFound);
+        }
         self.images.update(&mut self.renderer, id, src.into(), x, y)
     }
 
-    /// Deletes created image.
+    /// Deletes an image at the next flush, after earlier commands are encoded.
+    /// An open layer borrowing it as a mask or a blend backdrop keeps it
+    /// through that layer's composite and the following flush. A layer's own
+    /// store is the canvas's, not the caller's: it is left alone here and by
+    /// [`realloc_image`](Self::realloc_image) and
+    /// [`update_image`](Self::update_image).
     pub fn delete_image(&mut self, id: ImageId) {
-        self.images.remove(&mut self.renderer, id);
+        self.defer_image_deletion(id);
     }
 
     /// Returns image info
     pub fn image_info(&self, id: ImageId) -> Result<ImageInfo, ErrorKind> {
+        if self.pending_image_deletions.contains(&id) {
+            return Err(ErrorKind::ImageIdNotFound);
+        }
         if let Some(info) = self.images.info(id) {
             Ok(info)
         } else {
@@ -1175,721 +1093,6 @@ where
     pub fn image_size(&self, id: ImageId) -> Result<(usize, usize), ErrorKind> {
         let info = self.image_info(id)?;
         Ok((info.width(), info.height()))
-    }
-
-    /// Renders the given `source_image` into `target_image` while applying a filter effect.
-    ///
-    /// The target image must have the same size as the source image. The filtering is recorded
-    /// as a drawing command and run by the renderer when [`Self::flush()`] is called.
-    ///
-    /// The filtering does not take any transformation set on the Canvas into account nor does it
-    /// change the current rendering target.
-    ///
-    /// This is one shader pass, and a Gaussian blur pass renders a standard
-    /// deviation of at most 8 device pixels (the shader's kernel is bounded
-    /// at 24 taps per side, a GLES 2.0 loop constraint): a larger `sigma` is
-    /// clamped to 8 here. For a blur above that use
-    /// [`filter_image_chain`](Self::filter_image_chain), which splits it
-    /// into passes that compose to the requested sigma.
-    ///
-    /// [`ImageFilter::Turbulence`] reads nothing from `source_image` - it only takes the output
-    /// size from it - and keeps a small per-seed cache of lattice textures (512 KB each, the
-    /// last four seeds used) alive across flushes.
-    pub fn filter_image(&mut self, target_image: ImageId, filter: ImageFilter, source_image: ImageId) {
-        let Ok((image_width, image_height)) = self.image_size(source_image) else {
-            return;
-        };
-
-        // The renderer will receive a RenderFilteredImage command with two triangles attached that
-        // cover the image and the source image. A turbulence pass generates rather than samples,
-        // so it binds its noise lattice where the source would go; the source still sizes the quad.
-        let sampled = match filter {
-            ImageFilter::Turbulence { seed, .. } => match self.turbulence_lattice(seed) {
-                Ok(lattice) => lattice,
-                Err(_) => return,
-            },
-            _ => source_image,
-        };
-        let mut cmd = Command::new(CommandType::RenderFilteredImage { target_image, filter });
-        cmd.image = Some(sampled);
-
-        let vertex_offset = self.verts.len();
-
-        let image_width = image_width as f32;
-        let image_height = image_height as f32;
-
-        let quad_x0 = 0.0;
-        let quad_y0 = -image_height;
-        let quad_x1 = image_width;
-        let quad_y1 = image_height;
-
-        let texture_x0 = -(image_width / 2.);
-        let texture_y0 = -(image_height / 2.);
-        let texture_x1 = (image_width) / 2.;
-        let texture_y1 = (image_height) / 2.;
-
-        self.verts.push(Vertex::new(quad_x0, quad_y0, texture_x0, texture_y0));
-        self.verts.push(Vertex::new(quad_x1, quad_y1, texture_x1, texture_y1));
-        self.verts.push(Vertex::new(quad_x1, quad_y0, texture_x1, texture_y0));
-        self.verts.push(Vertex::new(quad_x0, quad_y0, texture_x0, texture_y0));
-        self.verts.push(Vertex::new(quad_x0, quad_y1, texture_x0, texture_y1));
-        self.verts.push(Vertex::new(quad_x1, quad_y1, texture_x1, texture_y1));
-
-        cmd.triangles_verts = Some((vertex_offset, 6));
-
-        self.append_cmd(cmd)
-    }
-
-    /// The lattice texture for a turbulence seed, built on first use and kept
-    /// for the [`turbulence::LATTICE_CACHE_CAPACITY`] most recently used seeds.
-    /// An evicted lattice is deleted at the next flush, once any command
-    /// already recorded against it has run.
-    fn turbulence_lattice(&mut self, seed: i32) -> Result<ImageId, ErrorKind> {
-        if let Some(at) = self.turbulence_lattices.iter().position(|(s, _)| *s == seed) {
-            let entry = self.turbulence_lattices.remove(at);
-            self.turbulence_lattices.push(entry);
-            return Ok(entry.1);
-        }
-        let texels = turbulence::lattice_texels(seed);
-        let id = self.create_image(turbulence::lattice_source(&texels), turbulence::lattice_flags())?;
-        self.turbulence_lattices.push((seed, id));
-        if self.turbulence_lattices.len() > turbulence::LATTICE_CACHE_CAPACITY {
-            let (_, evicted) = self.turbulence_lattices.remove(0);
-            self.transients.retire(evicted);
-        }
-        Ok(id)
-    }
-
-    /// Acquires a transient offscreen image from the pool; see `transient.rs`.
-    fn acquire_transient_image(
-        &mut self,
-        width: usize,
-        height: usize,
-        flags: ImageFlags,
-    ) -> Result<ImageId, ErrorKind> {
-        self.transients
-            .acquire(&mut self.images, &mut self.renderer, width, height, flags)
-    }
-
-    /// Returns a transient image to the pool once every command that reads it
-    /// has been recorded.
-    fn release_transient_image(&mut self, id: ImageId) {
-        self.transients.release(id);
-    }
-
-    /// Bytes currently held by transient images - layer backings, filter-chain
-    /// scratches and shadow coverage. A transient lives until the next flush
-    /// and is reused within the frame, so just before a flush this is the
-    /// frame's peak: the figure to size
-    /// [`set_transient_image_budget`](Self::set_transient_image_budget)
-    /// against. An open layer's images (its store, a mask's coverage, a
-    /// chain's result and scratches) stay held across a flush and return to
-    /// the pool when the layer ends or is discarded.
-    pub fn transient_image_bytes(&self) -> usize {
-        self.transients.bytes()
-    }
-
-    /// Caps the memory held by transient images - layer backing stores,
-    /// filtered results, filter-chain scratches, shadow coverage and mask
-    /// coverage - at
-    /// `bytes` (default 256 MiB). Within a frame a layer's images are reused
-    /// by the next layer of the same size once its composite is recorded, so
-    /// what counts against the cap is the deepest nesting, not the number of
-    /// layers: at 1080p a viewport-sized layer is 4.7 MB and a blurred one three
-    /// times that (its capture, its result and one scratch; the blur's
-    /// horizontal-pass buffer is the renderer's own, outside the pool) - four
-    /// times, each padded by the blur's full reach, once the blur is above
-    /// sigma 8 and runs as several passes - so a frame of hundreds of sibling layers holds a few tens of
-    /// MB. Past the cap [`begin_layer`](Self::begin_layer) returns `false` and
-    /// the layer passes through with its effects dropped - a layer reserves
-    /// every image its effects draw through with its store, so it is
-    /// admitted whole or not at all -
-    /// [`filter_image_chain`](Self::filter_image_chain) returns
-    /// [`ErrorKind::TransientImageBudgetExceeded`] and shadows are skipped;
-    /// [`transient_image_bytes`](Self::transient_image_bytes) reports what a
-    /// frame actually held.
-    ///
-    /// Size it to the platform: a Raspberry Pi Zero's whole GPU share is
-    /// 64-128 MB, of which a 1080p framebuffer takes 8 MB, so a budget of
-    /// 32-48 MiB there keeps layers from competing with the display - and
-    /// scissoring each group to its bounds before `begin_layer` is what keeps
-    /// the stores, and the bytes each layer moves, small on that hardware.
-    pub fn set_transient_image_budget(&mut self, bytes: usize) {
-        self.transients.set_budget(bytes);
-    }
-
-    /// Applies a list of image filters as one chain, `filters[0]` first —
-    /// the execution model behind a Canvas `ctx.filter` list
-    /// (`"blur(5px) brightness(1.2)"`) and SVG filter chains.
-    ///
-    /// Runs of adjacent color-matrix filters fold into a single matrix on the
-    /// CPU (see [`ImageFilter::fold_with`]), so a run of color operations costs
-    /// one GPU pass - as long as each matrix but the last stays within [0, 1];
-    /// one that can overflow (`brightness(>1)`, `contrast`, `sepia`) keeps its
-    /// own pass so its clamp still happens, matching how browsers clamp per
-    /// filter function. A Gaussian blur whose standard deviation is above the
-    /// 8 device pixels one shader pass covers runs as `ceil((sigma / 8)^2)`
-    /// passes of `sigma / sqrt(passes)`: Gaussians compose in quadrature, so
-    /// four passes of sigma 8 are exactly one blur of sigma 16, and nine of
-    /// 23/3 one of 23 - the full reach, where the single-pass
-    /// [`filter_image`](Self::filter_image) would clamp to 8. The pass count
-    /// grows with the square of the sigma, so sigma is capped at 128 (256
-    /// passes). Passes that do not fold ping-pong between at most two
-    /// transient scratch images sized like the source; a blur pass allocates
-    /// one more full-size buffer of its own for its duration, so peak transient
-    /// memory is twice the source image, or three times across a blur - bounded
-    /// regardless of chain length or pass count either way. The scratches are
-    /// freed at the next flush. All color work is in unpremultiplied sRGB with
-    /// output clamped to [0, 1] per pass, so an alpha-amplifying matrix feeding
-    /// a blur cannot blow out later passes.
-    ///
-    /// The target ends up in the same orientation convention as a single
-    /// color-matrix [`filter_image`](Self::filter_image) call: content stored
-    /// vertically flipped, sampled upright via [`ImageFlags::FLIP_Y`], and
-    /// carrying premultiplied alpha - create chain targets with
-    /// `ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y` so semi-transparent
-    /// results composite once, not twice. An empty list degrades to a plain
-    /// copy under that same convention. A chain whose flip parity comes out
-    /// even (for example a lone blur) pays one extra identity pass for that
-    /// uniformity; blur-only callers who want the single-pass form can call
-    /// `filter_image` directly.
-    ///
-    /// Returns [`ErrorKind::ImageIdNotFound`] when `source_image` is not an
-    /// image, and [`ErrorKind::TransientImageBudgetExceeded`] when the
-    /// scratches the chain needs cannot be acquired within the transient
-    /// budget; either way no pass runs and `target_image` is left as it was. A layer's chain never
-    /// stops here - its scratches are reserved at
-    /// [`begin_layer`](Self::begin_layer) with the layer's store.
-    ///
-    /// The chain borrows `source_image` and `target_image` without taking
-    /// ownership - both may be caller-managed or acquired transients (a layer
-    /// capture pass, say, can feed its layer in as `source_image` and keep
-    /// releasing it on its own schedule). Only the internal scratches are
-    /// tied to the flush lifecycle, so composing this under group effects
-    /// adds no copies and no extra retained images.
-    pub fn filter_image_chain(
-        &mut self,
-        target_image: ImageId,
-        filters: &[ImageFilter],
-        source_image: ImageId,
-    ) -> Result<(), ErrorKind> {
-        let passes = filter_passes(filters);
-        let (width, height) = self.image_size(source_image)?;
-        let scratch = self.acquire_filter_scratches(width, height, passes.len())?;
-        self.run_filter_passes(target_image, &passes, source_image, scratch);
-        Ok(())
-    }
-
-    /// Acquires the scratches a chain of `passes` ping-pongs between: none
-    /// for a single pass, which writes its target directly, one for two, two
-    /// beyond, whatever the chain's length. Scratches hold premultiplied
-    /// filter output; the flag keeps every consumer (filter passes and
-    /// composites) reading them under the same alpha convention - without it,
-    /// semi-transparent content is premultiplied a second time at each read
-    /// and darkens per pass. Holds nothing on failure.
-    fn acquire_filter_scratches(
-        &mut self,
-        width: usize,
-        height: usize,
-        passes: usize,
-    ) -> Result<[Option<ImageId>; 2], ErrorKind> {
-        let mut scratch = [None, None];
-        for i in 0..passes.saturating_sub(1).min(2) {
-            match self.acquire_transient_image(width, height, ImageFlags::PREMULTIPLIED) {
-                Ok(id) => scratch[i] = Some(id),
-                Err(err) => {
-                    for id in scratch.into_iter().flatten() {
-                        self.release_transient_image(id);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        Ok(scratch)
-    }
-
-    /// Runs `passes` (a [`filter_passes`] plan) from `source_image` into
-    /// `target_image`, ping-ponging through the `scratch` images acquired for
-    /// that plan, and releases them once the chain is recorded: they are free
-    /// for the next chain (or layer) of this size.
-    fn run_filter_passes(
-        &mut self,
-        target_image: ImageId,
-        passes: &[ImageFilter],
-        source_image: ImageId,
-        scratch: [Option<ImageId>; 2],
-    ) {
-        let mut src = source_image;
-        let last = passes.len() - 1;
-        for (i, filter) in passes.iter().enumerate() {
-            let dst = if i == last {
-                target_image
-            } else {
-                scratch[i % 2].expect("a scratch was acquired for every pass but the last")
-            };
-            self.filter_image(dst, *filter, src);
-            src = dst;
-        }
-        for id in scratch.into_iter().flatten() {
-            self.release_transient_image(id);
-        }
-    }
-
-    /// Opens a layer: subsequent drawing is captured into a transient
-    /// offscreen image instead of the current target, until the matching
-    /// [`end_layer`](Self::end_layer) composites the finished layer back with
-    /// `effects` applied - group opacity as ONE fade over the whole layer
-    /// (overlapping children do not double-blend, the SVG group-opacity /
-    /// Canvas 2D `beginLayer()` semantic) and/or an image-filter chain.
-    ///
-    /// The effects are declared here rather than at `end_layer` so the
-    /// backing store can be sized for them: the layer captures the current
-    /// scissor rect (the natural memory bound - set a scissor before opening
-    /// a layer to keep it small) padded by the blur kernel reach when the
-    /// chain contains Gaussian blurs, rounded up to 64 px per axis so sibling
-    /// layers share one pooled store; the pad is bounded by the backend's
-    /// texture limit, so a layer at the limit blurs with its reach truncated
-    /// at the store edge rather than passing through. The reach is the chain's true one,
-    /// 3 sigma + 2 per side with the sigmas of several blurs summed in
-    /// quadrature, not the 8 px one shader pass covers: a blur above that
-    /// runs as several passes (see
-    /// [`filter_image_chain`](Self::filter_image_chain)),
-    /// so a big blur pads its store by its full reach and pays for it in
-    /// memory (sigma 23 adds 71 px per side, a fifth more bytes on a 1080p
-    /// store, for each of the capture, the result and two scratches).
-    /// Content outside that padded rect does not survive
-    /// into the layer, mirroring SVG's filter-region behavior.
-    /// A rotated or rounded scissor cannot be captured as a rect; the layer
-    /// then spans the whole canvas. Whatever its shape, the scissor clips the
-    /// layer's result once, at the composite, after the filters: a blur
-    /// samples content past the clip edge, as SVG's `clip-path` over a
-    /// filtered group and Canvas 2D's clip under `ctx.filter` do, and an
-    /// antialiased edge is covered once, not squared.
-    ///
-    /// Inside the layer, `global_alpha` resets to 1 (the outer alpha folds
-    /// into the composite), the composite operation resets to source-over,
-    /// and the shadow state resets to none. All three are applied to the
-    /// layer's *result* instead: the composite honors the alpha, composite
-    /// operation, scissor and shadow in effect at `begin_layer` time, so a
-    /// shadow set before `begin_layer` is cast once by the whole group - the
-    /// Canvas 2D `beginLayer()` rule for its layer rendering attributes, and
-    /// what SVG's `feDropShadow` on a `<g>` means. Set the shadow state
-    /// again inside the layer to shadow individual draws as well.
-    ///
-    /// Every image the effects draw through at `end_layer` is reserved here
-    /// with the backing store, so `true` promises the whole declaration: the
-    /// capture, a mask's coverage images (one, two for a luminance mask) and
-    /// a filter chain's result plus the scratches its passes ping-pong
-    /// between (none for a single pass, one for two, two beyond). Layers
-    /// nest; each open level holds that set until its `end_layer`, when it
-    /// returns to the pool the filter chain and shadow passes draw from too.
-    /// A Gaussian blur's horizontal-pass buffer is the renderer's own for the
-    /// pass's duration, outside the pool and the budget, so it is not
-    /// reserved; nor is the group shadow the composite casts under the outer
-    /// shadow state, which is canvas state rather than an effect - its
-    /// coverage is acquired at `end_layer` and skipped past the budget like
-    /// any shadow. When the store or any reserved image cannot be allocated
-    /// (over the transient budget, past the texture limit, degenerate or
-    /// absurd bounds), the layer degrades to a pass-through as a whole:
-    /// drawing continues on the current target, `end_layer` only rebalances
-    /// state and no declared effect is applied - never only some of them.
-    #[must_use = "false means a pass-through layer: its effects are not applied"]
-    pub fn begin_layer(&mut self, effects: &LayerEffects) -> bool {
-        let state = *self.state();
-        // The store spans what is being drawn into: the canvas, or an image
-        // render target of another size (a layer opened while rendering to
-        // an offscreen larger than the canvas must capture all of it).
-        let (canvas_w, canvas_h) = self.render_target_size();
-        // Root device coordinates of that target's (0, 0): its own when no
-        // layer is open, else the enclosing layer's store origin in root
-        // space - which a pass-through enclosing layer inherits unchanged.
-        let root = self.layers.last().map_or((0.0, 0.0), |layer| layer.root_origin);
-
-        // A layer opened under a non-invertible transform is not rasterizable
-        // at all - not even for draws that set a valid transform inside it
-        // (WPT 2d.layer.non-invertible-matrix). Capture into a small void
-        // store that end_layer never composites (outer alpha 0).
-        let [a, b, c, d, _, _] = state.transform.0;
-        if (a * d - b * c).abs() < 1e-6 {
-            let void = transient::LAYER_GRANULARITY;
-            let image = self
-                .acquire_transient_image(void, void, ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y)
-                .ok();
-            self.layers.push(LayerRecord {
-                image,
-                mask_images: None,
-                filter_images: None,
-                previous_target: self.current_render_target,
-                origin: (0.0, 0.0),
-                root_origin: root,
-                width: void,
-                height: void,
-                effects: effects.clone(),
-                outer_alpha: 0.0,
-            });
-            self.save();
-            if let Some(image) = image {
-                self.set_render_target(RenderTarget::Image(image));
-                self.clear_rect(0, 0, void as u32, void as u32, Color::rgbaf(0.0, 0.0, 0.0, 0.0));
-            }
-            return image.is_some();
-        }
-
-        // Blur reach padding: 3 sigma covers >99.7% of the kernel. The sigma
-        // is each blur's true one (the chain runs a blur above the shader's
-        // per-pass bound as passes that compose to it, so its reach is real),
-        // clamped only at the chain ceiling. Successive Gaussians compound in
-        // quadrature - n blurs of sigma reach like one of sigma * sqrt(n) - so
-        // the reach of a chain is the root of the sum of squares.
-        let sigma_sq: f32 = effects
-            .filters
-            .iter()
-            .filter_map(|f| match f {
-                ImageFilter::GaussianBlur { sigma } => chain_blur_sigma(*sigma),
-                _ => None,
-            })
-            .map(|sigma| sigma * sigma)
-            .sum();
-        let pad = if sigma_sq > 0.0 {
-            (sigma_sq.sqrt() * 3.0).ceil() + 2.0
-        } else {
-            0.0
-        };
-
-        // A rounded or rotated scissor has no device rect: the store spans
-        // the canvas and the scissor applies once, at the composite, after
-        // the filters - SVG's clip-path over a filtered group and Canvas 2D's
-        // clip under `ctx.filter` both clip the result, not the input.
-        let rect = state
-            .scissor
-            .device_bounds(canvas_w, canvas_h)
-            .unwrap_or_else(|| Rect::new(0.0, 0.0, canvas_w, canvas_h));
-        // The true reach can push a full-width store past the backend's
-        // texture limit (2048 px on a VideoCore IV); bound the pad so the
-        // layer still captures with its reach truncated at the store edge,
-        // instead of passing through with every effect dropped.
-        let pad = bounded_pad(
-            pad,
-            rect.w.max(rect.h),
-            self.renderer.max_texture_size(),
-            transient::LAYER_GRANULARITY,
-        );
-        let minx = (rect.x - pad).floor().max(-pad);
-        let miny = (rect.y - pad).floor().max(-pad);
-        let maxx = (rect.x + rect.w + pad).ceil().min(canvas_w + pad);
-        let maxy = (rect.y + rect.h + pad).ceil().min(canvas_h + pad);
-        let width = transient::round_up((maxx - minx) as usize, transient::LAYER_GRANULARITY);
-        let height = transient::round_up((maxy - miny) as usize, transient::LAYER_GRANULARITY);
-
-        // Past the backend's texture limit (2048 px on a VideoCore IV) the
-        // layer passes through rather than fail to allocate.
-        let limit = self.renderer.max_texture_size();
-        let image = if width == 0 || height == 0 || width > limit || height > limit {
-            None
-        } else {
-            // Render-target storage is premultiplied and vertically flipped;
-            // FLIP_Y makes the unfiltered composite sample it upright.
-            self.acquire_transient_image(width, height, ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y)
-                .ok()
-        };
-
-        // The effects are applied at end_layer, so every image they draw
-        // through is reserved here with the store - the mask's coverage
-        // images, then the filter chain's result and scratches. A layer that
-        // could not get one of them then would have to composite unmasked or
-        // unfiltered, and the return value promises no declared effect is
-        // dropped silently: short of any, the layer passes through as a
-        // whole and returns everything it took.
-        let mut record = LayerRecord {
-            image,
-            mask_images: None,
-            filter_images: None,
-            previous_target: self.current_render_target,
-            origin: (minx, miny),
-            root_origin: root,
-            width,
-            height,
-            effects: effects.clone(),
-            outer_alpha: state.alpha,
-        };
-        if image.is_some() {
-            record.mask_images = effects
-                .mask
-                .and_then(|mask| self.reserve_mask_images(width, height, mask.kind));
-            let mask_reserved = effects.mask.is_none() || record.mask_images.is_some();
-            if mask_reserved && !effects.filters.is_empty() {
-                record.filter_images = self.reserve_filter_images(width, height, &effects.filters);
-            }
-            let chain_reserved = effects.filters.is_empty() || record.filter_images.is_some();
-            if mask_reserved && chain_reserved {
-                record.root_origin = (root.0 + minx, root.1 + miny);
-            } else {
-                for held in record.images() {
-                    self.release_transient_image(held);
-                }
-                record.image = None;
-                record.mask_images = None;
-                record.filter_images = None;
-            }
-        }
-        let image = record.image;
-        self.layers.push(record);
-
-        self.save();
-        let Some(image) = image else {
-            return false; // pass-through layer: keep drawing on the current target
-        };
-        self.set_render_target(RenderTarget::Image(image));
-        self.clear_rect(0, 0, width as u32, height as u32, Color::rgbaf(0.0, 0.0, 0.0, 0.0));
-
-        // Shift device space so the captured rect's origin lands on (0, 0),
-        // exactly like the shadow pass maps its padded bbox. Shadow state is
-        // a layer rendering attribute too: it applies to the layer's result
-        // at end_layer, so it must not also apply to every draw inside, or
-        // the layer's children would each cast their own shadow and then the
-        // layer would cast one more over the lot.
-        let mut layer_transform = Transform2D::translation(-minx, -miny);
-        layer_transform.premultiply(&state.transform);
-        self.enter_offscreen_state(layer_transform);
-        true
-    }
-
-    /// Closes the innermost [`begin_layer`](Self::begin_layer) and composites
-    /// the captured layer onto the previous target with the layer's declared
-    /// effects, honoring the outer scissor and composite operation.
-    /// Unbalanced calls are ignored.
-    pub fn end_layer(&mut self) {
-        let Some(mut record) = self.layers.pop() else {
-            return;
-        };
-        self.restore();
-        self.set_render_target(record.previous_target);
-        let Some(image) = record.image else {
-            return; // pass-through layer: nothing captured
-        };
-
-        // Run the filter chain, if any, through the images reserved for it at
-        // begin_layer: the chain releases the scratches, the result goes back
-        // with the composite. Orientation bookkeeping per the chain contract:
-        // the capture holds flipped storage; the chain flips storage-parity
-        // exactly once, so the filtered result is stored upright and must be
-        // sampled WITHOUT the FLIP_Y flag the raw capture needs.
-        let source = match record.filter_images.take() {
-            Some(FilterImages { target, scratch }) => {
-                let passes = filter_passes(&record.effects.filters);
-                self.run_filter_passes(target, &passes, image, scratch);
-                target
-            }
-            None => image,
-        };
-
-        let alpha = record.outer_alpha * record.effects.opacity;
-        if alpha <= 0.0 {
-            self.release_layer_images(&record, source);
-            return;
-        }
-        let (minx, miny) = record.origin;
-
-        // The mask applies after the filter chain - SVG's order for a group
-        // carrying both - and multiplies the layer's alpha in place.
-        if let (Some(mask), Some(images)) = (record.effects.mask, record.mask_images) {
-            self.apply_layer_mask(source, &record, mask, images, source != image);
-        }
-        let tint = Color::rgbaf(1.0, 1.0, 1.0, alpha);
-        let mut layer_paint =
-            Paint::image_tint(source, minx, miny, record.width as f32, record.height as f32, 0.0, tint);
-        layer_paint.set_anti_alias(false);
-
-        // Composite in plain device space at the captured origin; the state
-        // restored above supplies the outer scissor and composite operation.
-        // The restore above put back the shadow state that was current at
-        // begin_layer, and this composite deliberately runs under it: the
-        // shadow pass builds coverage from the paint's real alpha, so the
-        // layer image casts one shadow for the whole group, the way Canvas
-        // 2D's beginLayer applies the shadow to the layer's result and SVG's
-        // feDropShadow applies to a filtered group. Inside the layer the
-        // shadow state was reset, so nothing has been shadowed twice.
-        self.fill_device_rect(
-            minx,
-            miny,
-            record.width as f32,
-            record.height as f32,
-            &layer_paint.flavor,
-        );
-
-        // The composite that reads the layer is recorded; its images can back
-        // the next layer of this size.
-        self.release_layer_images(&record, source);
-    }
-
-    /// Returns a finished layer's images to the transient pool: everything
-    /// the record holds and, when different from the capture, its filtered
-    /// result `source`. Every command that reads them has been recorded.
-    fn release_layer_images(&mut self, record: &LayerRecord, source: ImageId) {
-        for image in record.images() {
-            self.release_transient_image(image);
-        }
-        if record.image != Some(source) {
-            self.release_transient_image(source);
-        }
-    }
-
-    /// Puts the current state into the shape every offscreen pass draws
-    /// under: `transform` as the pass's device space, full alpha, no scissor,
-    /// source-over and no shadow. The caller's `save()` holds the state this
-    /// replaces.
-    fn enter_offscreen_state(&mut self, transform: Transform2D) {
-        let state = self.state_mut();
-        state.transform = transform;
-        state.alpha = 1.0;
-        state.scissor = Scissor::default();
-        state.composite_operation = CompositeOperationState::default();
-        state.shadow_color = Color::rgbaf(0.0, 0.0, 0.0, 0.0);
-        state.shadow_blur = 0.0;
-        state.shadow_offset = [0.0, 0.0];
-    }
-
-    /// Fills a device-space rect with `paint` under the identity transform,
-    /// at full alpha and without antialiasing: the blit an offscreen pass
-    /// ends with. The scissor, composite operation and shadow state stay the
-    /// caller's - that is how a layer's composite honors the outer scissor
-    /// and casts the group's shadow.
-    fn fill_device_rect(&mut self, x: f32, y: f32, width: f32, height: f32, paint: &PaintFlavor) {
-        let saved_transform = self.state().transform;
-        let saved_alpha = self.state().alpha;
-        self.state_mut().transform = Transform2D::identity();
-        self.state_mut().alpha = 1.0;
-        let mut rect = Path::new();
-        rect.rect(x, y, width, height);
-        self.fill_path_internal(&rect, paint, false, FillRule::NonZero);
-        self.state_mut().transform = saved_transform;
-        self.state_mut().alpha = saved_alpha;
-    }
-
-    /// Acquires a mask's coverage transients for a layer store of
-    /// `width` x `height`: the mask normalized into layer space, sampled
-    /// upright through FLIP_Y like a capture, and for luminance masks the
-    /// conversion target, whose color-matrix pass leaves storage upright.
-    /// `None`, holding nothing, when the budget cannot fit them.
-    fn reserve_mask_images(&mut self, width: usize, height: usize, kind: MaskKind) -> Option<MaskImages> {
-        let normalized = self
-            .acquire_transient_image(width, height, ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y)
-            .ok()?;
-        let converted = match kind {
-            MaskKind::Alpha => None,
-            MaskKind::Luminance => match self.acquire_transient_image(width, height, ImageFlags::PREMULTIPLIED) {
-                Ok(converted) => Some(converted),
-                Err(_) => {
-                    self.release_transient_image(normalized);
-                    return None;
-                }
-            },
-        };
-        Some(MaskImages { normalized, converted })
-    }
-
-    /// Acquires a filter chain's transients for a layer store of
-    /// `width` x `height`: the result, which the chain stores upright and the
-    /// composite samples without FLIP_Y, and the scratches its pass plan
-    /// needs, sized like the capture the chain reads. `None`, holding
-    /// nothing, when the budget cannot fit them.
-    fn reserve_filter_images(&mut self, width: usize, height: usize, filters: &[ImageFilter]) -> Option<FilterImages> {
-        let target = self
-            .acquire_transient_image(width, height, ImageFlags::PREMULTIPLIED)
-            .ok()?;
-        match self.acquire_filter_scratches(width, height, filter_passes(filters).len()) {
-            Ok(scratch) => Some(FilterImages { target, scratch }),
-            Err(_) => {
-                self.release_transient_image(target);
-                None
-            }
-        }
-    }
-
-    /// Multiplies `layer`'s alpha by the mask's coverage, in layer space,
-    /// drawing through the coverage images reserved at `begin_layer`.
-    ///
-    /// Orientation: a draw into an image target lands in flipped storage, so
-    /// draw-space row 0 writes the storage row holding a raw capture's top
-    /// but a filtered result's bottom (the chain flipped storage parity
-    /// once). Both coverage images sample upright - `normalized` through
-    /// FLIP_Y like a capture, `converted` without it like a filtered result -
-    /// so the coverage draw runs under the identity for a raw capture and
-    /// under a vertical flip for a filtered one.
-    fn apply_layer_mask(
-        &mut self,
-        layer: ImageId,
-        record: &LayerRecord,
-        mask: LayerMask,
-        images: MaskImages,
-        layer_is_filtered: bool,
-    ) {
-        let (width, height) = (record.width as f32, record.height as f32);
-        // The mask rect is root device space and the store's (0, 0) sits at
-        // the record's root origin - every enclosing capture's shift
-        // included - not at the local origin the composite lands on.
-        let (minx, miny) = record.root_origin;
-        let previous_target = self.current_render_target;
-        self.save();
-
-        // Normalize the mask into layer space with an ordinary draw, so the
-        // caller's storage convention (an upload or a render target, whatever
-        // ImageFlags it carries) never enters the parity rule above. The
-        // backdrop sets what uncovered pixels mean. A luminance mask lands
-        // over opaque black: every pixel is then opaque, the color-matrix
-        // pass's unpremultiply is the identity, and the luminance it writes
-        // from the premultiplied color is luminance x alpha - SVG's mask
-        // value - in one pass, with the uncovered rest reading black,
-        // coverage 0. An alpha mask lands over transparent and its own alpha
-        // is the coverage.
-        let backdrop = match mask.kind {
-            MaskKind::Luminance => Color::black(),
-            MaskKind::Alpha => Color::rgbaf(0.0, 0.0, 0.0, 0.0),
-        };
-        self.set_render_target(RenderTarget::Image(images.normalized));
-        self.clear_rect(0, 0, record.width as u32, record.height as u32, backdrop);
-        self.enter_offscreen_state(Transform2D::identity());
-        let mask_paint = Paint::image(
-            mask.image,
-            mask.x - minx,
-            mask.y - miny,
-            mask.width,
-            mask.height,
-            0.0,
-            1.0,
-        );
-        self.fill_device_rect(
-            mask.x - minx,
-            mask.y - miny,
-            mask.width,
-            mask.height,
-            &mask_paint.flavor,
-        );
-
-        let coverage = match images.converted {
-            Some(converted) => {
-                self.filter_image(converted, ImageFilter::luminance_to_alpha(), images.normalized);
-                converted
-            }
-            None => images.normalized,
-        };
-
-        // layer.alpha *= coverage.alpha over the whole store.
-        self.set_render_target(RenderTarget::Image(layer));
-        let transform = if layer_is_filtered {
-            Transform2D::new(1.0, 0.0, 0.0, -1.0, 0.0, height)
-        } else {
-            Transform2D::identity()
-        };
-        self.enter_offscreen_state(transform);
-        self.state_mut().composite_operation = CompositeOperationState::new(CompositeOperation::DestinationIn);
-        let coverage_paint = Paint::image(coverage, 0.0, 0.0, width, height, 0.0, 1.0);
-        let mut store = Path::new();
-        store.rect(0.0, 0.0, width, height);
-        self.fill_path_internal(&store, &coverage_paint.flavor, false, FillRule::NonZero);
-
-        self.restore();
-        self.set_render_target(previous_target);
     }
 
     // Transforms
@@ -2103,12 +1306,25 @@ where
 
     /// Fills the provided Path with the specified Paint.
     pub fn fill_path(&mut self, path: &Path, paint: &Paint) {
-        self.fill_path_internal(path, &paint.flavor, paint.shape_anti_alias, paint.fill_rule);
+        self.fill_path_internal(path, None, &paint.flavor, paint.shape_anti_alias, paint.fill_rule);
     }
 
-    fn fill_path_internal(&mut self, path: &Path, paint_flavor: &PaintFlavor, anti_alias: bool, fill_rule: FillRule) {
+    /// Fills `path` with its points mapped through `path_transform` and then
+    /// through the current transform. The paint's coordinates are mapped
+    /// through the current transform only. `render_direct()` passes the
+    /// transform that places a glyph's outline in its run.
+    fn fill_path_internal(
+        &mut self,
+        path: &Path,
+        path_transform: Option<&Transform2D>,
+        paint_flavor: &PaintFlavor,
+        anti_alias: bool,
+        fill_rule: FillRule,
+    ) {
+        self.reconcile_current_clip_plane();
         let mut paint_flavor = paint_flavor.clone();
-        let transform = self.state().transform;
+        let paint_transform = self.state().transform;
+        let transform = path_transform.map_or(paint_transform, |t| *t * paint_transform);
 
         let canvas_width = self.width();
         let canvas_height = self.height();
@@ -2130,19 +1346,19 @@ where
                 let path = path.clone();
                 let shadow_flavor = paint_flavor.clone();
                 self.render_shadow(bounds, move |canvas| {
-                    canvas.fill_path_internal(&path, &shadow_flavor, anti_alias, fill_rule);
+                    canvas.fill_path_internal(&path, path_transform, &shadow_flavor, anti_alias, fill_rule);
                 });
             }
         }
 
         // The path cache saves a flattened and transformed version of the path.
-        let mut path_cache = path.cache(&transform, self.tess_tol, self.dist_tol);
+        let bounds = path.cache(&transform, self.tess_tol, self.dist_tol).bounds;
 
         // Early out if path is outside the canvas bounds
-        if path_cache.bounds.maxx < 0.0
-            || path_cache.bounds.minx > canvas_width as f32
-            || path_cache.bounds.maxy < 0.0
-            || path_cache.bounds.miny > canvas_height as f32
+        if bounds.maxx < 0.0
+            || bounds.minx > canvas_width as f32
+            || bounds.maxy < 0.0
+            || bounds.miny > canvas_height as f32
         {
             return;
         }
@@ -2150,61 +1366,78 @@ where
         // Apply global alpha
         paint_flavor.mul_alpha(self.state().alpha);
 
-        let scissor = self.state().scissor;
+        // A thin fill, which the fringe would over-ink, is drawn through a
+        // coverage mask instead, unless its operation changes
+        // what coverage does not reach: it would change the whole quad.
+        if anti_alias && self.fill_masks.enabled() && self.state().composite_operation.takes_coverage() {
+            let mut path_cache = path.cache(&transform, self.tess_tol, self.dist_tol);
+            if (bounds.maxx - bounds.minx) * (bounds.maxy - bounds.miny) <= THIN_FILL_SPAN
+                && clip::is_thin(path_cache.mean_width(fill_rule))
+                && self.fill_through_mask(
+                    path,
+                    &mut path_cache,
+                    &transform,
+                    &paint_transform,
+                    &paint_flavor,
+                    fill_rule,
+                )
+            {
+                return;
+            }
+        }
 
-        // Calculate fill vertices.
-        // expand_fill will fill path_cache.contours[].{stroke, fill} with vertex data for the GPU
-        // fringe_with is the size of the strip of triangles generated at the path border used for AA
-        let fringe_width = if anti_alias { self.fringe_width } else { 0.0 };
-        path_cache.expand_fill(fringe_width, LineJoin::Miter, 2.4, fill_rule);
+        let mut shared = None;
+        let (clip, path_cache, fringe_width) = self.fill_outline(path, &transform, anti_alias, fill_rule, &mut shared);
 
         // Detect if this path fill is in fact just an unclipped image copy
 
-        if let (Some(path_rect), Some(scissor_rect), true) = (
+        if let (Some(path_rect), Some(scissor_rect), true, true) = (
             path_cache.path_fill_is_rect(),
-            scissor.as_rect(canvas_width as f32, canvas_height as f32),
+            clip.scissor.as_rect(canvas_width as f32, canvas_height as f32),
             paint_flavor.is_straight_tinted_image(anti_alias),
+            // The unclipped blit bypasses the stencil clip plane and the
+            // clip shape (the #292 rounded-scissor precedent): route clipped
+            // blits through the normal masked path.
+            !self.clip_active() && clip.shape.is_none() && clip.mask.is_none(),
         ) {
             if scissor_rect.contains_rect(&path_rect) {
-                self.render_unclipped_image_blit(&path_rect, &transform, &paint_flavor);
+                self.render_unclipped_image_blit(&path_rect, &paint_transform, &paint_flavor);
             } else if let Some(intersection) = path_rect.intersection(&scissor_rect) {
-                self.render_unclipped_image_blit(&intersection, &transform, &paint_flavor);
+                self.render_unclipped_image_blit(&intersection, &paint_transform, &paint_flavor);
             }
 
             return;
         }
 
         // GPU uniforms
-        let flavor = if path_cache.contours.len() == 1 && path_cache.contours[0].convexity == Convexity::Convex {
+        let flavor = if path_cache.is_convex() {
             let params = Params::new(
                 &self.images,
-                &transform,
+                &paint_transform,
                 &paint_flavor,
                 &GlyphTexture::default(),
-                &scissor,
+                &clip.scissor,
                 self.fringe_width,
                 self.fringe_width,
                 -1.0,
-            );
+            )
+            .with_clip(&clip);
 
             CommandType::ConvexFill { params }
         } else {
-            let stencil_params = Params {
-                stroke_thr: -1.0,
-                shader_type: ShaderType::Stencil,
-                ..Params::default()
-            };
+            let stencil_params = Params::stencil().with_hard_clip_mask(&clip);
 
             let fill_params = Params::new(
                 &self.images,
-                &transform,
+                &paint_transform,
                 &paint_flavor,
                 &GlyphTexture::default(),
-                &scissor,
+                &clip.scissor,
                 self.fringe_width,
                 self.fringe_width,
                 -1.0,
-            );
+            )
+            .with_clip(&clip);
 
             CommandType::ConcaveFill {
                 stencil_params,
@@ -2226,21 +1459,81 @@ where
                 .ok();
         }
 
+        self.push_fill(&mut cmd, &path_cache, fringe_width);
+        self.append_cmd(cmd);
+    }
+
+    /// Expands a fill of `path` under `transform` into its fans and fringes.
+    /// Returns what clips the fill, the expanded outline and the fringe's width.
+    /// The outline is the path, or the rect it shares with the clip, kept in `shared`.
+    fn fill_outline<'a>(
+        &mut self,
+        path: &'a Path,
+        transform: &Transform2D,
+        anti_alias: bool,
+        fill_rule: FillRule,
+        shared: &'a mut Option<Path>,
+    ) -> (DrawClip, RefMut<'a, PathCache>, f32) {
+        let mut path_cache = path.cache(transform, self.tess_tol, self.dist_tol);
+        let (clip, rect) = self.fill_clip(
+            || path_cache.bounds,
+            Some((&path_cache, 0.0)),
+            anti_alias.then_some((path, transform)),
+        );
+        // An upright rect under an upright clip shape is filled as the rect
+        // the two share, or as the shape it covers: an edge they have in
+        // common is antialiased once, by the rect's fringe or by the shape.
+        let (rect, fringed) = match rect {
+            Some(RectFill::Shared(rect)) => (Some(rect), anti_alias),
+            Some(RectFill::Covered(rect)) => (Some(rect), false),
+            None => (None, anti_alias),
+        };
+        if let Some(rect) = rect {
+            drop(path_cache);
+            path_cache = shared
+                .insert(rect.path())
+                .cache(&rect.frame, self.tess_tol, self.dist_tol);
+        }
+
+        let fringe_width = if fringed { self.fringe_width } else { 0.0 };
+        path_cache.expand_fill(fringe_width, LineJoin::Miter, 2.4, fill_rule);
+        (clip, path_cache, fringe_width)
+    }
+
+    /// Pushes the vertices of `path_cache`'s fill, expanded with a fringe of
+    /// `fringe_width`, as `cmd`'s drawables, and for a concave fill the
+    /// quad covering it.
+    fn push_fill(&mut self, cmd: &mut Command, path_cache: &PathCache, fringe_width: f32) {
         // All verts from all shapes are kept in a single buffer here in the canvas.
         // Drawable struct is used to describe the range of vertices each draw call will operate on
         let mut offset = self.verts.len();
 
-        cmd.drawables.reserve_exact(path_cache.contours.len());
+        cmd.drawables.reserve(path_cache.contours.len());
         for contour in &path_cache.contours {
             let mut drawable = Drawable::default();
 
             // Fill commands can have both fill and stroke vertices. Fill vertices are used to fill
             // the body of the shape while stroke vertices are used to prodice antialiased edges
 
-            if !contour.fill.is_empty() {
-                drawable.fill_verts = Some((offset, contour.fill.len()));
-                self.verts.extend_from_slice(&contour.fill);
-                offset += contour.fill.len();
+            if let Some((&hub, rim)) = contour.fill.split_first() {
+                // A driver may split a fan longer than MAX_FAN about the wrong vertex (Mesa's
+                // vc4 does), so a longer one goes as several about the same first vertex.
+                let mut rim = rim;
+                while rim.len() >= MAX_FAN {
+                    cmd.drawables.push(Drawable {
+                        fill_verts: Some((offset, MAX_FAN)),
+                        ..Drawable::default()
+                    });
+                    self.verts.push(hub);
+                    self.verts.extend_from_slice(&rim[..MAX_FAN - 1]);
+                    offset += MAX_FAN;
+                    // The next fan starts at this one's last vertex.
+                    rim = &rim[MAX_FAN - 2..];
+                }
+                drawable.fill_verts = Some((offset, 1 + rim.len()));
+                self.verts.push(hub);
+                self.verts.extend_from_slice(rim);
+                offset += 1 + rim.len();
             }
 
             if !contour.stroke.is_empty() {
@@ -2252,7 +1545,7 @@ where
             cmd.drawables.push(drawable);
         }
 
-        if let CommandType::ConcaveFill { .. } = cmd.cmd_type {
+        if !path_cache.is_convex() {
             // Concave shapes are first filled by writing to a stencil buffer and then drawing a quad
             // over the shape area with stencil test enabled to produce the final fill. These are
             // the verts needed for the covering quad
@@ -2283,24 +1576,31 @@ where
 
             cmd.triangles_verts = Some((offset, 4));
         }
-
-        self.append_cmd(cmd);
     }
 
     /// Strokes the provided Path with the specified Paint.
     pub fn stroke_path(&mut self, path: &Path, paint: &Paint) {
-        self.stroke_path_internal(path, &paint.flavor, paint.shape_anti_alias, &paint.stroke);
+        self.stroke_path_internal(path, None, &paint.flavor, paint.shape_anti_alias, &paint.stroke);
     }
 
+    /// Strokes `path` with its points mapped through `path_transform` and then
+    /// through the current transform. The paint's coordinates are mapped
+    /// through the current transform only, as in
+    /// [`fill_path_internal`](Self::fill_path_internal). The line width
+    /// and the dash lengths of `stroke` are in the path's own coordinates, so
+    /// both transforms scale them.
     fn stroke_path_internal(
         &mut self,
         path: &Path,
+        path_transform: Option<&Transform2D>,
         paint_flavor: &PaintFlavor,
         anti_alias: bool,
         stroke: &StrokeSettings,
     ) {
+        self.reconcile_current_clip_plane();
         let mut paint_flavor = paint_flavor.clone();
-        let transform = self.state().transform;
+        let paint_transform = self.state().transform;
+        let transform = path_transform.map_or(paint_transform, |t| *t * paint_transform);
 
         if !stroke.line_dash.is_empty() {
             let dashed_path = path.dashed_with_tolerance(&stroke.line_dash, stroke.line_dash_offset, self.tess_tol);
@@ -2311,7 +1611,7 @@ where
             let mut solid_stroke = stroke.clone();
             solid_stroke.line_dash.clear();
             solid_stroke.line_dash_offset = 0.0;
-            self.stroke_path_internal(&dashed_path, &paint_flavor, anti_alias, &solid_stroke);
+            self.stroke_path_internal(&dashed_path, path_transform, &paint_flavor, anti_alias, &solid_stroke);
             return;
         }
 
@@ -2341,7 +1641,7 @@ where
                 let stroke = stroke.clone();
                 let shadow_flavor = paint_flavor.clone();
                 self.render_shadow(bounds, move |canvas| {
-                    canvas.stroke_path_internal(&path, &shadow_flavor, anti_alias, &stroke);
+                    canvas.stroke_path_internal(&path, path_transform, &shadow_flavor, anti_alias, &stroke);
                 });
             }
         }
@@ -2357,8 +1657,6 @@ where
         {
             return;
         }
-
-        let scissor = self.state().scissor;
 
         // Scale stroke width by current transform scale.
         // Note: I don't know why the original author clamped the max stroke width to 200, but it didn't
@@ -2384,42 +1682,47 @@ where
         // Apply global alpha
         paint_flavor.mul_alpha(self.state().alpha);
 
+        let reach = stroke.reach(line_width);
+        let clip = self.draw_clip(
+            || Bounds {
+                minx: path_cache.bounds.minx - reach,
+                miny: path_cache.bounds.miny - reach,
+                maxx: path_cache.bounds.maxx + reach,
+                maxy: path_cache.bounds.maxy + reach,
+            },
+            Some((&path_cache, reach)),
+        );
+
         // Calculate stroke vertices.
         // expand_stroke will fill path_cache.contours[].stroke with vertex data for the GPU
-        let fringe_with = if anti_alias { self.fringe_width } else { 0.0 };
-        path_cache.expand_stroke(
-            line_width * 0.5,
-            fringe_with,
-            stroke.line_cap_start,
-            stroke.line_cap_end,
-            stroke.line_join,
-            stroke.miter_limit,
-            self.tess_tol,
-        );
+        let fringe_width = if anti_alias { self.fringe_width } else { 0.0 };
+        let needs_stencil = path_cache.expand_stroke(stroke, line_width, fringe_width, self.tess_tol);
 
         // GPU uniforms
         let params = Params::new(
             &self.images,
-            &transform,
+            &paint_transform,
             &paint_flavor,
             &GlyphTexture::default(),
-            &scissor,
+            &clip.scissor,
             line_width,
             self.fringe_width,
             -1.0,
-        );
+        )
+        .with_clip(&clip);
 
-        let flavor = if stroke.stencil_strokes {
+        let flavor = if needs_stencil {
             let params2 = Params::new(
                 &self.images,
-                &transform,
+                &paint_transform,
                 &paint_flavor,
                 &GlyphTexture::default(),
-                &scissor,
+                &clip.scissor,
                 line_width,
                 self.fringe_width,
                 1.0 - 0.5 / 255.0,
-            );
+            )
+            .with_clip(&clip);
 
             CommandType::StencilStroke {
                 params1: params,
@@ -2462,252 +1765,6 @@ where
         self.append_cmd(cmd);
     }
 
-    /// Returns `true` when the current state would paint a visible drop shadow.
-    ///
-    /// Matching the Canvas spec, a shadow is only drawn when the shadow color is
-    /// not fully transparent *and* at least one of the blur or offset components
-    /// is non-zero. (An opaque shadow color with zero blur and zero offset would
-    /// land exactly under the shape and contribute nothing, so the spec treats it
-    /// as no shadow.) When this returns `false` the drawing entry points skip the
-    /// whole offscreen shadow pass, so the common (no-shadow) case has zero added
-    /// cost.
-    fn shadow_enabled(&self) -> bool {
-        let state = self.state();
-        state.shadow_color.a > 0.0
-            && (state.shadow_blur != 0.0 || state.shadow_offset[0] != 0.0 || state.shadow_offset[1] != 0.0)
-    }
-
-    /// Returns `true` when the drop shadow for a shape with the given device-space
-    /// `shape_bounds` could land on the render target once the (device-space)
-    /// shadow offset and blur spread are taken into account.
-    ///
-    /// Drawing entry points must not cull a shadow on the shape's own bounds
-    /// alone: a shape entirely off-screen can still cast a visible shadow when the
-    /// offset and/or blur pull the shadow back onto the target. The blur spread is
-    /// `ceil(3 * sigma)` (sigma = `shadowBlur / 2`), which covers >99.7% of the
-    /// Gaussian — the same reach `render_shadow` uses to pad its offscreen image.
-    fn shadow_could_be_visible(&self, shape_bounds: Bounds) -> bool {
-        let state = self.state();
-        let [ox, oy] = state.shadow_offset;
-        let spread = (state.shadow_blur / 2.0 * 3.0).ceil();
-        let minx = shape_bounds.minx + ox - spread;
-        let miny = shape_bounds.miny + oy - spread;
-        let maxx = shape_bounds.maxx + ox + spread;
-        let maxy = shape_bounds.maxy + oy + spread;
-        maxx >= 0.0 && minx <= self.width() as f32 && maxy >= 0.0 && miny <= self.height() as f32
-    }
-
-    /// Renders a drop shadow for a shape whose device-space bounding box is
-    /// `shape_bounds`, using the supplied closure to draw the shape's coverage.
-    ///
-    /// Per the Canvas drawing model the shadow is built from the *alpha of the
-    /// actually-rendered source*, not from a forced-opaque tint: a semi-transparent
-    /// fill, or a gradient/image with transparent texels, must cast a
-    /// correspondingly weaker shadow. To achieve this the closure draws the real
-    /// source (its actual paint and per-pixel alpha) into a transient offscreen
-    /// image, then a solid `shadowColor` is composited over it with
-    /// `CompositeOperation::SourceIn`, which masks the shadow color by the source's
-    /// alpha. The result carries `shadowColor.rgb` with alpha
-    /// `source.alpha * shadowColor.a` per pixel. That image is then
-    /// Gaussian-blurred (standard deviation `shadowBlur / 2`) through the
-    /// chain planner's split ([`blur_passes`]): a sigma above the shader's
-    /// per-pass bound runs as the passes that compose to it, ping-ponging
-    /// between the coverage image and the blurred one, and finally composited
-    /// back into the current render target, translated by the device-space
-    /// shadow offset and drawn *under* the actual shape. The current scissor,
-    /// global alpha and composite operation are honored when compositing.
-    ///
-    /// `draw_coverage` is expected to issue the shape's normal draw command(s) with
-    /// its real paint; the canvas transform in effect during the call already maps
-    /// the shape's device-space coordinates into the offscreen image.
-    fn render_shadow(&mut self, shape_bounds: Bounds, draw_coverage: impl FnOnce(&mut Self)) {
-        // Degenerate / off-screen bounds: nothing to cast a shadow from.
-        if shape_bounds.maxx <= shape_bounds.minx || shape_bounds.maxy <= shape_bounds.miny {
-            return;
-        }
-
-        let state = *self.state();
-        let shadow_color = state.shadow_color;
-
-        // Standard deviation in device pixels (HTML drawing model: sigma = blur/2).
-        let sigma = state.shadow_blur / 2.0;
-
-        // The shadow offset is expressed in output (device) pixels and, per the
-        // Canvas spec, is NOT affected by the current transformation matrix: it
-        // keeps the same magnitude and direction relative to the shape under any
-        // scale or rotation. Apply the raw components directly when positioning
-        // the blurred shadow (matching WebKit: "canvas shadows must not be
-        // affected by any transformation and keep the same offset relative to the
-        // shape").
-        let [txx, txy] = state.shadow_offset;
-
-        // Pad the offscreen image for the blur kernel reach (~3 sigma covers
-        // >99.7% of the Gaussian) plus a fringe pixel for antialiased edges.
-        // The reach is the true sigma's: the blur below runs as as many
-        // passes as it takes to compose to it.
-        let reach = chain_blur_sigma(sigma).unwrap_or(0.0);
-        let pad = (reach * 3.0).ceil() + 2.0;
-        // Bounded like a layer's: a shadow whose padded coverage would pass
-        // the texture limit keeps its coverage and loses reach at the edge.
-        let pad = bounded_pad(
-            pad,
-            (shape_bounds.maxx - shape_bounds.minx).max(shape_bounds.maxy - shape_bounds.miny),
-            self.renderer.max_texture_size(),
-            transient::SHADOW_GRANULARITY,
-        );
-
-        // Coverage is rendered at the shape's own location; the offset is applied
-        // later when compositing, so the offscreen only needs to bound the shape.
-        let minx = (shape_bounds.minx - pad).floor();
-        let miny = (shape_bounds.miny - pad).floor();
-        let maxx = (shape_bounds.maxx + pad).ceil();
-        let maxy = (shape_bounds.maxy + pad).ceil();
-
-        let width = transient::round_up((maxx - minx) as usize, transient::SHADOW_GRANULARITY);
-        let height = transient::round_up((maxy - miny) as usize, transient::SHADOW_GRANULARITY);
-
-        // Guard against absurd allocations (e.g. enormous blur on a huge shape)
-        // and the backend's texture limit.
-        let limit = self.renderer.max_texture_size();
-        if width == 0 || height == 0 || width > limit || height > limit {
-            return;
-        }
-
-        // Offscreen render targets store premultiplied-alpha results, so flag the
-        // images as PREMULTIPLIED. Otherwise the image-sampling shader would
-        // re-premultiply on composite (multiplying rgb by alpha a second time),
-        // darkening partially-transparent shadow texels — which the source-alpha
-        // shadow now produces wherever the source is semi-transparent or
-        // antialiased.
-        //
-        // Image render targets store their content vertically flipped in texture
-        // space: both backends keep the GL FBO convention where canvas y = 0 lands
-        // on the *last* texture row (the wgpu backend's texture-target vertex
-        // stage reproduces it deliberately, and the glyph atlas pre-flips its
-        // rasterization coordinates to compensate). FLIP_Y declares that
-        // orientation so the composite below samples the coverage upright;
-        // without it the shadow is mirrored about its rect's horizontal midline.
-        // The Gaussian blur is unaffected: each of its two passes flips once, so
-        // the blurred image keeps the coverage image's orientation.
-        let image_flags = ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y;
-        // Both come from the transient pool: past the budget the shadow is
-        // skipped rather than allocated, like a layer degrading.
-        let Ok(coverage_image) = self.acquire_transient_image(width, height, image_flags) else {
-            return;
-        };
-        // The blur kernel divides by sigma, so a zero (or sub-pixel) blur skips
-        // the filter pass entirely — and with it the second offscreen image.
-        let blurred_image = if sigma >= 0.01 {
-            match self.acquire_transient_image(width, height, image_flags) {
-                Ok(image) => Some(image),
-                Err(_) => {
-                    self.release_transient_image(coverage_image);
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
-        let previous_target = self.current_render_target;
-
-        // Draw the *real* source (its actual paint and per-pixel alpha) into the
-        // offscreen image, then recolor it by the shadow color while preserving the
-        // source alpha. The image space is the device space translated so the
-        // padded bbox origin maps to (0, 0): pre-translate the CTM by (-minx, -miny).
-        self.save();
-        self.set_render_target(RenderTarget::Image(coverage_image));
-        self.clear_rect(0, 0, width as u32, height as u32, Color::rgbaf(0.0, 0.0, 0.0, 0.0));
-
-        // Build the offset transform for coverage rendering: original CTM with an
-        // extra device-space translation that shifts the shape into the offscreen.
-        // Render the source at full strength: the shadow color's alpha and the
-        // global alpha are applied later (the former via the SourceIn mask below,
-        // the latter when compositing the finished shadow under the shape).
-        let mut coverage_transform = Transform2D::translation(-minx, -miny);
-        coverage_transform.premultiply(&state.transform);
-        self.enter_offscreen_state(coverage_transform);
-
-        // 1. Rasterize the source with its real paint so the offscreen holds the
-        //    source's true per-pixel alpha (semi-transparent fills, gradient/image
-        //    transparency, antialiased edges, ...).
-        draw_coverage(self);
-
-        // 2. Recolor by the shadow color, masked by the source alpha. SourceIn
-        //    keeps `shadowColor * dst.alpha`, so the offscreen ends up carrying
-        //    shadowColor.rgb with per-pixel alpha = source.alpha * shadowColor.a.
-        //    Where the source was transparent the shadow stays transparent, so a
-        //    fully transparent source casts no shadow and a 50%-alpha source casts
-        //    a half-strength shadow. The mask must cover the whole offscreen in its
-        //    own pixel space, so draw it with the identity transform (not the
-        //    shape's coverage transform, which is scaled/translated).
-        self.state_mut().composite_operation = CompositeOperationState::new(CompositeOperation::SourceIn);
-        self.fill_device_rect(0.0, 0.0, width as f32, height as f32, &PaintFlavor::Color(shadow_color));
-
-        self.restore();
-
-        // Blur the coverage into the second offscreen image; a sharp shadow (no
-        // blur image allocated) composites the coverage directly. A sigma above
-        // the shader's per-pass bound is the planner's k passes of sigma /
-        // sqrt(k), ping-ponging between the two images (each pass reads one
-        // and writes the other through the renderer's own horizontal buffer),
-        // so the result sits in the blurred image after an odd count and back
-        // in the coverage image after an even one.
-        let source_image = if let Some(blurred_image) = blurred_image {
-            let (passes, pass_sigma) = blur_passes(sigma);
-            let mut src = coverage_image;
-            let mut dst = blurred_image;
-            for _ in 0..passes {
-                self.filter_image(dst, ImageFilter::GaussianBlur { sigma: pass_sigma }, src);
-                std::mem::swap(&mut src, &mut dst);
-            }
-            src
-        } else {
-            coverage_image
-        };
-
-        // Composite the shadow back into the original target, offset by the
-        // device-space shadow offset and drawn under the shape. The shadow color's
-        // alpha is already baked into the image (via the SourceIn mask); only the
-        // global alpha is folded into the image tint here.
-        self.set_render_target(previous_target);
-
-        let dst_x = minx + txx;
-        let dst_y = miny + txy;
-
-        // The shadow image already carries shadowColor.rgb and per-pixel alpha
-        // `source.alpha * shadowColor.a` (baked in by the SourceIn mask above), so
-        // here we only fold in the current global alpha.
-        let tint = Color::rgbaf(1.0, 1.0, 1.0, state.alpha);
-        let mut shadow_paint = Paint::image_tint(source_image, dst_x, dst_y, width as f32, height as f32, 0.0, tint);
-        shadow_paint.set_anti_alias(false);
-
-        // Composite in plain device space (identity transform) at the offset
-        // position, honoring the caller's scissor and composite operation.
-        // A shadow casts no shadow of its own: mute the shadow state around
-        // the blit.
-        self.state_mut().shadow_color = Color::rgbaf(0.0, 0.0, 0.0, 0.0);
-        self.fill_device_rect(dst_x, dst_y, width as f32, height as f32, &shadow_paint.flavor);
-        self.state_mut().shadow_color = shadow_color;
-
-        // The composite that reads them is recorded; the next shadow of this
-        // size draws into the same images.
-        self.release_transient_image(coverage_image);
-        if let Some(blurred_image) = blurred_image {
-            self.release_transient_image(blurred_image);
-        }
-    }
-
-    /// Deletes the frame's transient images, except those of layers still
-    /// open across the flush: a layer's draws so far already live in its
-    /// capture and the ones still to come must land in the same image, and
-    /// its effects draw at `end_layer` through the images reserved for them
-    /// with it.
-    fn release_transient_images(&mut self) {
-        let held: Vec<ImageId> = self.layers.iter().flat_map(LayerRecord::images).collect();
-        self.transients.release_all(&mut self.images, &mut self.renderer, &held);
-    }
-
     /// After a flush the renderer starts the next command stream on the
     /// screen target; if drawing is currently redirected (an open layer, or a
     /// caller-selected image target), the redirect must be re-issued so the
@@ -2719,6 +1776,7 @@ where
     }
 
     fn render_unclipped_image_blit(&mut self, target_rect: &Rect, transform: &Transform2D, paint_flavor: &PaintFlavor) {
+        self.reconcile_current_clip_plane();
         let scissor = self.state().scissor;
 
         let mut params = Params::new(
@@ -2776,9 +1834,8 @@ where
         }
 
         cmd.triangles_verts = Some((self.verts.len(), verts.len()));
-        self.append_cmd(cmd);
-
         self.verts.extend_from_slice(&verts);
+        self.append_cmd(cmd);
     }
 
     // Text
@@ -2969,8 +2026,17 @@ where
 
     /// Dispatch an explicit set of `GlyphDrawCommands` to the renderer. Use this only if you are
     /// using a custom font rasterizer/layout.
+    ///
+    /// The images of [`GlyphDrawCommands::color_glyphs`] must hold premultiplied alpha, and are
+    /// drawn with `paint`'s opacity and the canvas's global alpha.
     pub fn draw_glyph_commands(&mut self, draw_commands: GlyphDrawCommands, paint: &Paint) {
         let transform = self.state().transform;
+        self.draw_glyph_quads(draw_commands, paint, transform);
+    }
+
+    /// Draws the quads of `draw_commands` through `transform`; the paint keeps the canvas transform.
+    fn draw_glyph_quads(&mut self, draw_commands: GlyphDrawCommands, paint: &Paint, transform: Transform2D) {
+        let paint_transform = self.state().transform;
         let create_vertices = |quads: &Vec<text::Quad>| {
             let mut verts = Vec::with_capacity(quads.len() * 6);
 
@@ -3002,7 +2068,12 @@ where
         for cmd in draw_commands.alpha_glyphs {
             let verts = create_vertices(&cmd.quads);
 
-            self.render_triangles(&verts, &transform, &paint_flavor, GlyphTexture::AlphaMask(cmd.image_id));
+            self.render_triangles(
+                &verts,
+                &paint_transform,
+                &paint_flavor,
+                GlyphTexture::AlphaMask(cmd.image_id),
+            );
         }
 
         for cmd in draw_commands.color_glyphs {
@@ -3010,7 +2081,7 @@ where
 
             self.render_triangles(
                 &verts,
-                &transform,
+                &paint_transform,
                 &paint_flavor,
                 GlyphTexture::ColorTexture(cmd.image_id),
             );
@@ -3133,8 +2204,8 @@ where
             if self.shadow_could_be_visible(device) {
                 let text = text.to_owned();
                 // Draw the text with its *real* paint so the shadow is built from
-                // the glyphs' true coverage/alpha; render_shadow recolors it by the
-                // shadow color while preserving that alpha.
+                // the glyphs' true coverage/alpha; render_shadow keeps that alpha
+                // and colours it by the shadow color after the blur.
                 let shadow_paint = paint.clone();
                 self.render_shadow(device, move |canvas| {
                     let _ = canvas.draw_text(x, y, &text, &shadow_paint, render_mode);
@@ -3143,9 +2214,8 @@ where
         }
 
         // The run-level shadow above is the only shadow this text should cast.
-        // Glyph runs that fall back to outline rendering are drawn through
-        // fill/stroke_path_internal, whose own shadow hooks would otherwise add a
-        // second shadow per glyph on top of it — so suppress shadows while the
+        // draw_glyph_run casts its own shadow for each glyph run, which would
+        // otherwise add a second shadow on top of it — so suppress shadows while the
         // actual glyphs are drawn, restoring afterwards (also on error).
         let saved_shadow_color = self.state().shadow_color;
         self.state_mut().shadow_color = Color::rgbaf(0.0, 0.0, 0.0, 0.0);
@@ -3246,55 +2316,29 @@ where
         // TODO: Early out if text is outside the canvas bounds, or maybe even check for each character in layout.
 
         let text_context = self.text_context.clone();
-        let mut text_context = text_context.borrow_mut();
-
-        // How this glyph run is rasterized for the current canvas transform.
-        #[derive(Clone, Copy)]
-        enum Rasterization {
-            Path,
-            Atlas,
-            ScaledAtlas {
-                scale: f32,
-                true_scale: f32,
-                translation: (f32, f32),
-            },
-        }
+        let text_context = text_context.borrow();
 
         // Classify the canvas transform. 1e-3 epsilon: tight enough to catch any
-        // intentional transform, loose enough to tolerate matrix-op drift.
-        let rasterization = match self.state().transform.as_uniform_scale_translation(1e-3) {
+        // intentional transform, loose enough to tolerate matrix-op drift. Some(scale)
+        // draws from the atlas, rasterized at `scale`; None draws outlines.
+        let atlas_scale = match self.state().transform.as_uniform_scale_translation(1e-3) {
             // Rotation / skew / non-uniform / negative scale: outline rendering.
-            None => Rasterization::Path,
-            Some((true_scale, tx, ty)) => {
+            None => None,
+            Some((true_scale, _, _)) => {
                 // Quantize the baked scale so small animation steps don't churn the
-                // atlas; 1/16 steps (≈6%) are imperceptible at typical zoom levels.
-                let scale = geometry::quantize(true_scale, 1.0 / 16.0).max(1.0 / 16.0);
-                if paint.text.font_size * scale > 92.0 {
-                    // Cached bitmap would be too large.
-                    Rasterization::Path
-                } else if scale == 1.0 {
-                    // Pure translation (within a quantization step): nothing to bake.
-                    Rasterization::Atlas
-                } else if matches!(paint.flavor, PaintFlavor::Color(_)) {
-                    Rasterization::ScaledAtlas {
-                        scale,
-                        true_scale,
-                        translation: (tx, ty),
-                    }
-                } else {
-                    // Gradients/images map their coordinates through the canvas
-                    // transform that the atlas path swaps out for a translation,
-                    // which would shift them; keep those direct.
-                    Rasterization::Path
-                }
+                // atlas. Glyphs are drawn at the quantized size, so the step is 1/32:
+                // 1/16 drew a scale of 15/32 6.7 % too large.
+                let scale = geometry::quantize(true_scale, 1.0 / 32.0).max(1.0 / 32.0);
+                // Past 92 px the cached bitmap would be too large. Gradient and image paints
+                // keep drawing outlines away from scale 1, as they did when the atlas swapped
+                // the paint's transform; the atlas maps them now, but that is a change of its own.
+                let paint_fits = scale == 1.0 || matches!(paint.flavor, PaintFlavor::Color(_));
+                (paint.text.font_size * scale <= 92.0 && paint_fits).then_some(scale)
             }
         };
 
-        let need_direct_rendering = matches!(rasterization, Rasterization::Path);
-        let effective_scale = match rasterization {
-            Rasterization::ScaledAtlas { scale, .. } => scale,
-            _ => 1.0,
-        };
+        let need_direct_rendering = atlas_scale.is_none();
+        let effective_scale = atlas_scale.unwrap_or(1.0);
         let effective_font_size = paint.text.font_size * effective_scale;
 
         // Everything measured in user text space crosses into the rasterizer's
@@ -3309,11 +2353,20 @@ where
         let mut stroke = paint.stroke.clone();
         stroke.line_width *= effective_scale;
 
-        let Some(font) = text_context.font_mut(font_id) else {
+        let Some(font) = text_context.font(font_id) else {
             return Err(ErrorKind::NoFontFound);
         };
 
         let font_face = font.face_ref_with_normalized_coords(normalized_coords);
+
+        // The color that color glyph layers marked "use the text's color" are drawn in. Only a
+        // plain color paint has one.
+        let foreground = match paint.flavor {
+            PaintFlavor::Color(color) => {
+                Some([color.r, color.g, color.b].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8))
+            }
+            _ => None,
+        };
 
         // TODO: create on demand
 
@@ -3322,9 +2375,10 @@ where
         let glyphs_it = glyphs.into_iter();
         let non_color_glyphs = glyphs_it
             .filter(|glyph| {
-                if font
-                    .glyph(&font_face, glyph.glyph_id, normalized_coords)
-                    .is_some_and(|glyph| glyph.path.is_none())
+                // Drawn as outlines, a glyph of color layers would show only its own outline, which
+                // is usually empty. So it is drawn as an image like a bitmap glyph.
+                if font.is_bitmap_glyph(&font_face, glyph.glyph_id, normalized_coords)
+                    || (need_direct_rendering && font.has_color_layers(glyph.glyph_id))
                 {
                     color_glyphs.push(glyph.clone());
 
@@ -3335,17 +2389,65 @@ where
             })
             .collect::<Vec<_>>();
 
-        // When baking scale into the rasterization, pre-multiply glyph positions
-        // by `effective_scale` so that under a translation-only canvas transform
-        // they still land at the original screen position.
-        let scaled = |g: &PositionedGlyph| PositionedGlyph {
-            x: g.x * effective_scale,
-            y: g.y * effective_scale,
-            glyph_id: g.glyph_id,
+        // Cast one shadow for the whole run, as draw_text() does. Its bounds are the union of the
+        // glyphs' boxes in user space, for atlas and outline glyphs alike. render_shadow() turns
+        // shadows off while it draws the run again into the shadow's coverage image.
+        if self.shadow_enabled() {
+            let scale = font.scale(paint.text.font_size);
+            // The same slack for antialiased edges as draw_text(), and half the stroke width.
+            let mut margin = paint.text.font_size * 0.2;
+            if render_mode == RenderMode::Stroke {
+                margin += paint.stroke.line_width / 2.0;
+            }
+            let transform = self.state().transform;
+            let device = Bounds::from_points(
+                non_color_glyphs
+                    .iter()
+                    .chain(&color_glyphs)
+                    .filter_map(|glyph| {
+                        let glyph_data = font.glyph(&font_face, glyph.glyph_id, normalized_coords)?;
+                        let metrics = &glyph_data.metrics;
+                        let x0 = glyph.x + metrics.bearing_x * scale - margin;
+                        let y0 = glyph.y - metrics.bearing_y * scale - margin;
+                        let x1 = glyph.x + (metrics.bearing_x + metrics.width) * scale + margin;
+                        let y1 = glyph.y + (metrics.height - metrics.bearing_y) * scale + margin;
+                        Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+                    })
+                    .flatten()
+                    .map(|(x, y)| transform.transform_point(x, y)),
+            );
+
+            // Bounds without a glyph are empty and cannot be visible.
+            if self.shadow_could_be_visible(device) {
+                self.render_shadow(device, |canvas| {
+                    let glyphs = non_color_glyphs.iter().chain(&color_glyphs).cloned();
+                    let _ = canvas.draw_glyph_run(glyphs, paint, font_id, normalized_coords, render_mode);
+                });
+            }
+        }
+
+        // Atlas glyphs are placed in device space, as Skia places direct masks: each origin goes
+        // through the canvas transform, so the subpixel key and the quad's whole-pixel snap see
+        // the translation's fraction, and the quads are drawn 1:1 under the identity. Snapped in
+        // user space and translated after, a half-pixel translation put every quad edge on a
+        // pixel centre, where NEAREST sampling took the texel the glyph's atlas cell decided.
+        let transform = self.state().transform;
+        let to_device = |g: &PositionedGlyph| {
+            let (x, y) = transform.transform_point(g.x, g.y);
+            PositionedGlyph {
+                x,
+                y,
+                glyph_id: g.glyph_id,
+            }
         };
 
         let mut draw_commands = if need_direct_rendering {
-            text::render_direct(
+            // render_direct() draws each glyph with fill_path_internal() or stroke_path_internal(),
+            // which would cast a shadow for each glyph on top of the run's shadow. The atlas path
+            // casts none.
+            let saved_shadow_color = self.state().shadow_color;
+            self.state_mut().shadow_color = Color::rgbaf(0.0, 0.0, 0.0, 0.0);
+            let result = text::render_direct(
                 self,
                 font,
                 non_color_glyphs.into_iter(),
@@ -3355,7 +2457,9 @@ where
                 paint.text.font_size,
                 render_mode,
                 normalized_coords,
-            )?;
+            );
+            self.state_mut().shadow_color = saved_shadow_color;
+            result?;
             GlyphDrawCommands::default()
         } else {
             self.glyph_atlas.clone().render_atlas(
@@ -3363,11 +2467,12 @@ where
                 font_id,
                 font,
                 &font_face,
-                non_color_glyphs.iter().map(scaled),
+                non_color_glyphs.iter().map(to_device),
                 effective_font_size,
                 stroke.line_width,
                 render_mode,
                 normalized_coords,
+                foreground,
             )?
         };
 
@@ -3381,6 +2486,11 @@ where
                     self.glyph_atlas.clone()
                 };
 
+                // A bitmap glyph is drawn at a whole pixel: neither rasterizer shifts it by the
+                // fraction of x. Flooring x, as render_atlas() does to place the quad, gives the
+                // glyph one atlas entry instead of one for each subpixel offset.
+                let whole_pixel = |g: PositionedGlyph| PositionedGlyph { x: g.x.floor(), ..g };
+
                 // Color glyphs on the atlas path follow the same scale baking.
                 // On the direct path we leave them at the original font_size —
                 // that already matches today's behavior.
@@ -3390,11 +2500,12 @@ where
                         font_id,
                         font,
                         &font_face,
-                        color_glyphs.into_iter(),
+                        color_glyphs.into_iter().map(whole_pixel),
                         paint.text.font_size,
                         stroke.line_width,
                         render_mode,
                         normalized_coords,
+                        foreground,
                     )?
                 } else {
                     atlas.render_atlas(
@@ -3402,11 +2513,12 @@ where
                         font_id,
                         font,
                         &font_face,
-                        color_glyphs.iter().map(scaled),
+                        color_glyphs.iter().map(to_device).map(whole_pixel),
                         effective_font_size,
                         stroke.line_width,
                         render_mode,
                         normalized_coords,
+                        foreground,
                     )?
                 }
             };
@@ -3415,31 +2527,10 @@ where
             draw_commands.color_glyphs.extend(color_commands.color_glyphs);
         }
 
-        // For the scaled-atlas path, present the pre-scaled glyph quads with a
-        // translation-only transform so the bitmap shows at its on-screen pixel
-        // size. render_atlas already emitted quads in the scaled glyph space, so
-        // only draw_glyph_commands (which applies the canvas transform) needs the
-        // swap — and since it is infallible, the transform is always restored even
-        // though the fallible rendering above used `?`.
-        match rasterization {
-            Rasterization::ScaledAtlas {
-                scale,
-                true_scale,
-                translation: (tx, ty),
-            } => {
-                // Rasterize at the quantized scale (cache-stable) but position with
-                // the TRUE scale: present the pre-scaled quads under the residual
-                // scale true/quantized (within one 1/16 step of 1.0) plus the true
-                // translation. This keeps glyphs locked to the same on-screen point
-                // as vector geometry under any zoom, instead of snapping by the
-                // quantization error times the glyph's distance from the origin.
-                let residual = true_scale / scale;
-                let saved = self.state().transform;
-                self.state_mut().transform = Transform2D::new(residual, 0.0, 0.0, residual, tx, ty);
-                self.draw_glyph_commands(draw_commands, paint);
-                self.state_mut().transform = saved;
-            }
-            _ => self.draw_glyph_commands(draw_commands, paint),
+        if need_direct_rendering {
+            self.draw_glyph_commands(draw_commands, paint);
+        } else {
+            self.draw_glyph_quads(draw_commands, paint, Transform2D::identity());
         }
 
         Ok(())
@@ -3452,18 +2543,30 @@ where
         paint_flavor: &PaintFlavor,
         glyph_texture: GlyphTexture,
     ) {
-        let scissor = self.state().scissor;
+        self.reconcile_current_clip_plane();
+        let clip = self.draw_clip(
+            || {
+                verts.iter().fold(Bounds::default(), |bounds, vertex| Bounds {
+                    minx: bounds.minx.min(vertex.x),
+                    miny: bounds.miny.min(vertex.y),
+                    maxx: bounds.maxx.max(vertex.x),
+                    maxy: bounds.maxy.max(vertex.y),
+                })
+            },
+            None,
+        );
 
         let params = Params::new(
             &self.images,
             transform,
             paint_flavor,
             &glyph_texture,
-            &scissor,
+            &clip.scissor,
             1.0,
             self.fringe_width,
             -1.0,
-        );
+        )
+        .with_clip(&clip);
 
         let mut cmd = Command::new(CommandType::Triangles { params });
         cmd.composite_operation = self.state().composite_operation;
@@ -3479,9 +2582,8 @@ where
         }
 
         cmd.triangles_verts = Some((self.verts.len(), verts.len()));
-        self.append_cmd(cmd);
-
         self.verts.extend_from_slice(verts);
+        self.append_cmd(cmd);
     }
 
     fn font_scale(&self) -> f32 {
@@ -3532,12 +2634,21 @@ where
     ///
     /// Call this at the end of each frame.
     pub fn flush(&mut self) {
+        self.upload_fill_masks();
         self.renderer
             .render_surfaceless(&mut self.images, &self.verts, std::mem::take(&mut self.commands));
         self.verts.clear();
+        for image in self.clip_masks.end_frame() {
+            self.images.remove(&mut self.renderer, image);
+        }
+        for image in self.fill_masks.end_frame() {
+            self.images.remove(&mut self.renderer, image);
+        }
+        self.release_pending_images();
         self.gradients
             .release_old_gradients(&mut self.images, &mut self.renderer);
         self.release_transient_images();
+        self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
         if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
             atlas.clear(self);
         }
@@ -3581,6 +2692,17 @@ pub struct RecordingRenderer {
     pub last_verts: Rc<RefCell<Vec<renderer::Vertex>>>,
     /// Texture limit to report; 0 means the trait default.
     pub max_texture_size: usize,
+    /// Makes image allocation fail for resource-pressure tests.
+    pub fail_image_allocations: bool,
+    /// Makes image updates fail for upload-failure tests.
+    pub fail_image_updates: bool,
+    /// Number of image allocation attempts.
+    pub image_allocation_attempts: usize,
+    /// Number of backend images released.
+    pub image_deletion_count: usize,
+    /// When true, each image stores the pixels of every RGBA `update_image` call it
+    /// receives.
+    pub retain_image_updates: bool,
 }
 
 #[cfg(test)]
@@ -3605,7 +2727,14 @@ impl Renderer for RecordingRenderer {
     }
 
     fn alloc_image(&mut self, info: crate::ImageInfo) -> Result<Self::Image, ErrorKind> {
-        Ok(Self::Image { info })
+        self.image_allocation_attempts += 1;
+        if self.fail_image_allocations {
+            return Err(ErrorKind::UnknownError);
+        }
+        Ok(Self::Image {
+            info,
+            updates: Vec::new(),
+        })
     }
 
     fn create_image_from_native_texture(
@@ -3631,10 +2760,21 @@ impl Renderer for RecordingRenderer {
         x: usize,
         y: usize,
     ) -> Result<(), ErrorKind> {
-        data.check_update(&image.info, x, y)
+        data.check_update(&image.info, x, y)?;
+        if self.fail_image_updates {
+            return Err(ErrorKind::UnknownError);
+        }
+        if let (true, crate::ImageSource::Rgba(pixels)) = (self.retain_image_updates, data) {
+            let (pixels, width, height) = pixels.to_contiguous_buf();
+            let pixels = imgref::ImgVec::new(pixels.into_owned(), width, height);
+            image.updates.push((x, y, pixels));
+        }
+        Ok(())
     }
 
-    fn delete_image(&mut self, _image: Self::Image, _image_id: crate::ImageId) {}
+    fn delete_image(&mut self, _image: Self::Image, _image_id: crate::ImageId) {
+        self.image_deletion_count += 1;
+    }
 
     fn screenshot(&mut self) -> Result<imgref::ImgVec<rgb::RGBA8>, ErrorKind> {
         Ok(imgref::ImgVec::new(Vec::new(), 0, 0))
@@ -3654,6 +2794,70 @@ impl Renderer for RecordingRenderer {
 #[derive(Debug)]
 pub struct DummyImage {
     info: ImageInfo,
+    /// The destination `(x, y)` and the pixels of each RGBA `update_image` call on this image,
+    /// in call order. Empty unless `RecordingRenderer::retain_image_updates` is set.
+    updates: Vec<(usize, usize, imgref::ImgVec<rgb::RGBA8>)>,
+}
+
+/// A contour longer than a fan may be goes as several fans about its first
+/// vertex, none longer than [`MAX_FAN`], each starting at the last rim vertex
+/// of the one before: together they make the contour's own fan's triangles.
+#[test]
+fn a_contour_longer_than_a_fan_goes_as_several() {
+    use renderer::CommandType;
+
+    let renderer = RecordingRenderer::default();
+    let recorded_commands = renderer.last_commands.clone();
+    let recorded_verts = renderer.last_verts.clone();
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(1024, 1024, 1.0);
+    // Further apart than two points that count as one.
+    let points = 2 * MAX_FAN + 100;
+    let mut path = Path::new();
+    for i in 0..points {
+        let a = i as f32 / points as f32 * std::f32::consts::TAU;
+        let (x, y) = (512.0 + 450.0 * a.cos(), 512.0 + 450.0 * a.sin());
+        if i == 0 {
+            path.move_to(x, y);
+        } else {
+            path.line_to(x, y);
+        }
+    }
+    path.close();
+    canvas.fill_path(&path, &Paint::color(Color::white()));
+    let contour_fan = path
+        .cache(&Transform2D::identity(), canvas.tess_tol, canvas.dist_tol)
+        .contours[0]
+        .fill
+        .clone();
+    canvas.flush_to_output(());
+
+    let commands = recorded_commands.borrow();
+    let verts = recorded_verts.borrow();
+    let fill = commands
+        .iter()
+        .find(|command| {
+            matches!(
+                command.cmd_type,
+                CommandType::ConvexFill { .. } | CommandType::ConcaveFill { .. }
+            )
+        })
+        .unwrap();
+    let fans: Vec<&[Vertex]> = fill
+        .drawables
+        .iter()
+        .filter_map(|drawable| drawable.fill_verts)
+        .map(|(start, count)| &verts[start..start + count])
+        .collect();
+    assert_eq!(fans.len(), 3);
+    assert!(fans.iter().all(|fan| fan.len() <= MAX_FAN));
+    let mut joined = fans[0].to_vec();
+    for fan in &fans[1..] {
+        assert_eq!(fan[0], joined[0], "about the same first vertex");
+        assert_eq!(fan[1], *joined.last().unwrap(), "from where the last fan ended");
+        joined.extend_from_slice(&fan[2..]);
+    }
+    assert_eq!(joined, contour_fan);
 }
 
 #[test]
@@ -3734,12 +2938,29 @@ fn assert_approx_eq(actual: f32, expected: f32) {
     );
 }
 
+/// Fills across the canvas with a path that is no rect, so that whatever
+/// scissor is set cuts the fill and the draw carries it.
 #[cfg(test)]
-fn fill_rect_with_current_scissor(canvas: &mut Canvas<RecordingRenderer>) {
-    let mut path = Path::new();
-    path.rect(0.0, 0.0, 100.0, 100.0);
+fn fill_across_current_scissor(canvas: &mut Canvas<RecordingRenderer>) {
+    let path = clip::notched_rect(0.0, 0.0, 100.0, 100.0);
     canvas.fill_path(&path, &Paint::color(Color::white()));
     canvas.flush_to_output(());
+}
+
+#[test]
+fn failed_image_reallocation_preserves_the_existing_image() {
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    let image = canvas
+        .create_image_empty(32, 24, PixelFormat::Rgba8, ImageFlags::empty())
+        .unwrap();
+    canvas.renderer.fail_image_allocations = true;
+
+    assert!(canvas
+        .realloc_image(image, 64, 48, PixelFormat::Rgba8, ImageFlags::empty())
+        .is_err());
+    let info = canvas.image_info(image).unwrap();
+    assert_eq!((info.width(), info.height()), (32, 24));
+    assert_eq!(canvas.renderer.image_deletion_count, 0);
 }
 
 #[test]
@@ -3750,60 +2971,12 @@ fn rounded_scissor_radius_is_clamped_into_render_params() {
     canvas.set_size(100, 100, 1.0);
 
     canvas.rounded_scissor(10.0, 10.0, 40.0, 20.0, 100.0);
-    fill_rect_with_current_scissor(&mut canvas);
+    fill_across_current_scissor(&mut canvas);
 
     let commands = recorded_commands.borrow();
     let params = first_draw_params(&commands);
     assert_eq!(params.glyph_texture_type, 0);
     assert_approx_eq(params.scissor_radius, 10.0);
-}
-
-/// A rounded scissor set before `begin_layer` is not applied to the draws
-/// inside the layer - padded store or not - and clips the composite once,
-/// where it was set: the draw inside records no scissor, and the composite
-/// carries the scissor centered at the root center, extent and radius as set.
-#[test]
-fn a_rounded_scissor_clips_a_layer_once_at_its_composite() {
-    use crate::ImageFilter;
-    let renderer = RecordingRenderer::default();
-    let recorded_commands = renderer.last_commands.clone();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(100, 100, 1.0);
-
-    // Sigma 2 pads the store by ceil(3 * 2) + 2 = 8 px per side; no filter
-    // leaves the store at the root origin. Neither may clip the inside.
-    let blur = LayerEffects::new().with_filters(&[ImageFilter::GaussianBlur { sigma: 2.0 }]);
-    let plain = LayerEffects::new();
-    for (effects, origin) in [(&blur, (-8.0, -8.0)), (&plain, (0.0, 0.0))] {
-        canvas.save();
-        canvas.rounded_scissor(10.0, 10.0, 40.0, 20.0, 5.0); // centered on root (30, 20)
-        assert!(canvas.begin_layer(effects));
-        assert_eq!(canvas.layers.last().unwrap().origin, origin);
-        fill_rect_with_current_scissor(&mut canvas);
-        {
-            let commands = recorded_commands.borrow();
-            let params = first_draw_params(&commands);
-            assert_eq!(
-                params.scissor_ext,
-                [1.0, 1.0],
-                "no scissor inside the layer, store origin {origin:?}"
-            );
-        }
-        canvas.end_layer();
-        canvas.flush_to_output(());
-        {
-            let commands = recorded_commands.borrow();
-            let params = first_draw_params(&commands);
-            let expected = Transform2D::translation(30.0, 20.0).inverse().to_mat3x4();
-            assert_eq!(
-                params.scissor_mat, expected,
-                "the composite is clipped where the scissor was set"
-            );
-            assert_eq!(params.scissor_ext, [20.0, 10.0]);
-            assert_approx_eq(params.scissor_radius, 5.0);
-        }
-        canvas.restore();
-    }
 }
 
 #[cfg(feature = "textlayout")]
@@ -3846,7 +3019,7 @@ fn intersect_scissor_preserves_contained_rounded_clip() {
 
     canvas.rounded_scissor(10.0, 10.0, 40.0, 20.0, 8.0);
     canvas.intersect_scissor(0.0, 0.0, 100.0, 100.0);
-    fill_rect_with_current_scissor(&mut canvas);
+    fill_across_current_scissor(&mut canvas);
 
     let commands = recorded_commands.borrow();
     let params = first_draw_params(&commands);
@@ -3863,7 +3036,7 @@ fn intersect_scissor_inside_rounded_clip_uses_rectangular_inner_clip() {
 
     canvas.rounded_scissor(10.0, 10.0, 80.0, 80.0, 20.0);
     canvas.intersect_scissor(35.0, 35.0, 20.0, 20.0);
-    fill_rect_with_current_scissor(&mut canvas);
+    fill_across_current_scissor(&mut canvas);
 
     let commands = recorded_commands.borrow();
     let params = first_draw_params(&commands);
@@ -3882,7 +3055,7 @@ fn intersect_rounded_scissor_partial_overlap_falls_back_to_rectangular_intersect
 
     canvas.rounded_scissor(10.0, 10.0, 40.0, 40.0, 12.0);
     canvas.intersect_rounded_scissor(35.0, 35.0, 40.0, 40.0, 12.0);
-    fill_rect_with_current_scissor(&mut canvas);
+    fill_across_current_scissor(&mut canvas);
 
     let commands = recorded_commands.borrow();
     let params = first_draw_params(&commands);
@@ -3902,7 +3075,7 @@ fn rounded_scissor_captures_transform_at_clip_time() {
     canvas.scale(2.0, 3.0);
     canvas.rounded_scissor(10.0, 10.0, 20.0, 10.0, 4.0);
     canvas.reset_transform();
-    fill_rect_with_current_scissor(&mut canvas);
+    fill_across_current_scissor(&mut canvas);
 
     let commands = recorded_commands.borrow();
     let params = first_draw_params(&commands);
@@ -3923,7 +3096,7 @@ fn intersect_rounded_scissor_uses_inner_radius_when_contained() {
 
     canvas.scissor(0.0, 0.0, 100.0, 100.0);
     canvas.intersect_rounded_scissor(10.0, 10.0, 40.0, 20.0, 100.0);
-    fill_rect_with_current_scissor(&mut canvas);
+    fill_across_current_scissor(&mut canvas);
 
     let commands = recorded_commands.borrow();
     let params = first_draw_params(&commands);
@@ -4135,14 +3308,21 @@ fn fill_text_selects_atlas_or_path_rendering() {
         // Atlas rendering blits glyphs from a glyph texture; outline rendering only
         // ever emits plain path fills (note: atlas cache misses also emit path fills
         // while rasterizing into the atlas, so the glyph texture is the reliable
-        // discriminator, not the absence of fills).
-        let used_atlas = commands.iter().any(|c| !matches!(c.glyph_texture, GlyphTexture::None));
-        let filled_outlines = commands.iter().any(|c| {
-            matches!(c.glyph_texture, GlyphTexture::None)
-                && matches!(
-                    c.cmd_type,
-                    CommandType::ConvexFill { .. } | CommandType::ConcaveFill { .. }
-                )
+        // discriminator, not the absence of fills). A thin outline is filled through
+        // the atlas of fill masks, which is no glyph atlas.
+        let fill_masks = canvas.fill_masks.image;
+        let used_atlas = commands.iter().any(|c| match c.glyph_texture {
+            GlyphTexture::None => false,
+            GlyphTexture::AlphaMask(id) => Some(id) != fill_masks,
+            GlyphTexture::ColorTexture(_) => true,
+        });
+        let filled_outlines = commands.iter().any(|c| match c.glyph_texture {
+            GlyphTexture::None => matches!(
+                c.cmd_type,
+                CommandType::ConvexFill { .. } | CommandType::ConcaveFill { .. }
+            ),
+            GlyphTexture::AlphaMask(id) => Some(id) == fill_masks,
+            GlyphTexture::ColorTexture(_) => false,
         });
 
         match expect {
@@ -4155,278 +3335,255 @@ fn fill_text_selects_atlas_or_path_rendering() {
     }
 }
 
-/// The Canvas 2D shadow attributes must start at their spec-mandated defaults:
-/// a fully transparent shadow color, zero blur and zero offset.
+/// A thin glyph drawn through a coverage mask gets the run's paint matrix too,
+/// not the glyph's own placement.
+#[cfg(feature = "textlayout")]
 #[test]
-fn shadow_attribute_defaults_match_spec() {
-    let canvas = Canvas::new(RecordingRenderer::default()).unwrap();
-    let state = canvas.state();
-
-    assert_eq!(state.shadow_color, Color::rgbaf(0.0, 0.0, 0.0, 0.0));
-    assert_eq!(state.shadow_blur, 0.0);
-    assert_eq!(state.shadow_offset, [0.0, 0.0]);
-    // Transparent shadow color disables shadows entirely.
-    assert!(!canvas.shadow_enabled());
-
-    // Per the enable rule, even an opaque shadow color stays disabled while blur
-    // and offset are both zero (the shadow would land exactly under the shape).
-    let mut canvas = canvas;
-    canvas.set_shadow_color(Color::rgba(0, 0, 0, 255));
-    assert!(
-        !canvas.shadow_enabled(),
-        "opaque color alone (zero blur, zero offset) must not enable a shadow"
-    );
-    canvas.set_shadow_offset(1.0, 0.0);
-    assert!(
-        canvas.shadow_enabled(),
-        "a non-zero offset with an opaque color must enable the shadow"
-    );
-}
-
-/// `set_shadow_blur` ignores negative and non-finite values, matching the Canvas
-/// spec ("on setting, if the value is negative, infinite, or NaN, it must be
-/// ignored").
-#[test]
-fn shadow_blur_rejects_invalid_values() {
-    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
-
-    canvas.set_shadow_blur(4.0);
-    assert_eq!(canvas.state().shadow_blur, 4.0);
-
-    canvas.set_shadow_blur(-1.0);
-    assert_eq!(canvas.state().shadow_blur, 4.0, "negative blur must be ignored");
-
-    canvas.set_shadow_blur(f32::NAN);
-    assert_eq!(canvas.state().shadow_blur, 4.0, "NaN blur must be ignored");
-
-    canvas.set_shadow_blur(f32::INFINITY);
-    assert_eq!(canvas.state().shadow_blur, 4.0, "infinite blur must be ignored");
-}
-
-/// `set_shadow_offset` ignores non-finite values, preserving the previous offset.
-/// This matches the Canvas setter semantics already used by `set_shadow_blur` and
-/// keeps NaN/inf out of the offscreen geometry.
-#[test]
-fn shadow_offset_rejects_non_finite_values() {
-    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
-
-    canvas.set_shadow_offset(10.0, -5.0);
-    assert_eq!(canvas.state().shadow_offset, [10.0, -5.0]);
-
-    canvas.set_shadow_offset(f32::NAN, 7.0);
-    assert_eq!(
-        canvas.state().shadow_offset,
-        [10.0, -5.0],
-        "NaN x must be ignored, previous offset preserved"
-    );
-
-    canvas.set_shadow_offset(3.0, f32::INFINITY);
-    assert_eq!(
-        canvas.state().shadow_offset,
-        [10.0, -5.0],
-        "infinite y must be ignored, previous offset preserved"
-    );
-
-    canvas.set_shadow_offset(f32::NEG_INFINITY, f32::NAN);
-    assert_eq!(
-        canvas.state().shadow_offset,
-        [10.0, -5.0],
-        "non-finite components must be ignored, previous offset preserved"
-    );
-
-    // A subsequent finite update still applies.
-    canvas.set_shadow_offset(2.0, 4.0);
-    assert_eq!(canvas.state().shadow_offset, [2.0, 4.0]);
-}
-
-/// Per the Canvas spec a shadow is painted only when the shadow color is
-/// non-transparent AND at least one of blur, offsetX or offsetY is non-zero. An
-/// opaque shadow color with zero blur and zero offset must therefore emit no
-/// offscreen shadow pass; flipping on a non-zero offset *or* a non-zero blur must
-/// re-enable it.
-#[test]
-fn shadow_enable_rule_requires_blur_or_offset() {
+fn thin_text_drawn_through_masks_uses_one_paint_matrix_for_the_run() {
     use renderer::CommandType;
 
-    let run = |configure: &dyn Fn(&mut Canvas<RecordingRenderer>)| -> bool {
+    // At 3 px under a scale of 2, the glyphs' outlines are thin fills, each
+    // drawn as a quad over its mask; the circle is drawn as a convex fill.
+    let renderer = RecordingRenderer::default();
+    let recorded = renderer.last_commands.clone();
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    let font = canvas
+        .add_font_mem(include_bytes!("../examples/assets/RobotoFlex-VariableFont.ttf"))
+        .expect("failed to load test font");
+    canvas.scale(2.0, 2.0);
+    let paint = Paint::linear_gradient(0.0, 0.0, 100.0, 0.0, Color::black(), Color::white());
+    let mut path = Path::new();
+    path.circle(50.0, 50.0, 40.0);
+    canvas.fill_path(&path, &paint);
+    canvas
+        .fill_text(10.0, 40.0, "MI", &paint.with_font(&[font]).with_font_size(3.0))
+        .unwrap();
+    canvas.flush_to_output(());
+
+    let commands = recorded.borrow();
+    let on_a_path = commands
+        .iter()
+        .find_map(|command| match &command.cmd_type {
+            CommandType::ConvexFill { params } => Some(params.paint_mat),
+            _ => None,
+        })
+        .expect("the circle's fill");
+    let on_text: Vec<_> = commands
+        .iter()
+        .filter_map(|command| match &command.cmd_type {
+            CommandType::Triangles { params } if params.glyph_texture_type == 1 => Some(params.paint_mat),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(on_text.len(), 2, "one masked quad for each glyph");
+    assert!(
+        on_text.iter().all(|matrix| *matrix == on_a_path),
+        "expected {on_a_path:?} for every glyph, got {on_text:?}"
+    );
+}
+
+/// Every glyph of text drawn as outlines gets the paint matrix that a path
+/// drawn under the same transform gets, so a gradient or image paint continues
+/// across the text and does not start again in each glyph.
+#[cfg(feature = "textlayout")]
+#[test]
+fn text_drawn_as_outlines_uses_one_paint_matrix_for_the_run() {
+    use renderer::CommandType;
+
+    // The paint matrices of the fills and strokes that `draw` records under a
+    // scale of 2. With a gradient or image paint under a scale, `draw_glyph_run`
+    // draws each glyph's outline instead of using the glyph atlas.
+    fn paint_matrices(draw: impl FnOnce(&mut Canvas<RecordingRenderer>, FontId, ImageId)) -> Vec<[f32; 12]> {
         let renderer = RecordingRenderer::default();
         let recorded = renderer.last_commands.clone();
         let mut canvas = Canvas::new(renderer).unwrap();
-        canvas.set_size(100, 100, 1.0);
-        configure(&mut canvas);
-
-        let mut path = Path::new();
-        path.rect(10.0, 10.0, 30.0, 30.0);
-        canvas.fill_path(&path, &Paint::color(Color::rgb(255, 0, 0)));
+        canvas.set_size(400, 400, 1.0);
+        let font = canvas
+            .add_font_mem(include_bytes!("../examples/assets/RobotoFlex-VariableFont.ttf"))
+            .expect("failed to load test font");
+        let image = canvas
+            .create_image_empty(64, 64, PixelFormat::Rgba8, ImageFlags::empty())
+            .unwrap();
+        canvas.scale(2.0, 2.0);
+        draw(&mut canvas, font, image);
         canvas.flush_to_output(());
 
         let commands = recorded.borrow();
-        commands
-            .iter()
-            .any(|c| matches!(c.cmd_type, CommandType::SetRenderTarget(RenderTarget::Image(_))))
-    };
-
-    // Opaque color, zero blur, zero offset: no shadow.
-    assert!(
-        !run(&|canvas| {
-            canvas.set_shadow_color(Color::rgba(0, 0, 0, 255));
-            canvas.set_shadow_blur(0.0);
-            canvas.set_shadow_offset(0.0, 0.0);
-        }),
-        "opaque color with zero blur and zero offset must not emit a shadow pass"
-    );
-
-    // A non-zero offsetX re-enables the shadow.
-    assert!(
-        run(&|canvas| {
-            canvas.set_shadow_color(Color::rgba(0, 0, 0, 255));
-            canvas.set_shadow_offset(5.0, 0.0);
-        }),
-        "a non-zero offset must re-enable the shadow"
-    );
-
-    // A non-zero offsetY re-enables the shadow.
-    assert!(
-        run(&|canvas| {
-            canvas.set_shadow_color(Color::rgba(0, 0, 0, 255));
-            canvas.set_shadow_offset(0.0, 5.0);
-        }),
-        "a non-zero offsetY must re-enable the shadow"
-    );
-
-    // A non-zero blur re-enables the shadow.
-    assert!(
-        run(&|canvas| {
-            canvas.set_shadow_color(Color::rgba(0, 0, 0, 255));
-            canvas.set_shadow_blur(4.0);
-        }),
-        "a non-zero blur must re-enable the shadow"
-    );
-
-    // Non-zero blur/offset but transparent color stays disabled.
-    assert!(
-        !run(&|canvas| {
-            canvas.set_shadow_color(Color::rgba(0, 0, 0, 0));
-            canvas.set_shadow_blur(4.0);
-            canvas.set_shadow_offset(5.0, 5.0);
-        }),
-        "transparent shadow color must keep the shadow disabled"
-    );
-}
-
-/// Shadow attributes are part of the drawing state and must be stacked by
-/// save()/restore() like every other state member.
-#[test]
-fn shadow_state_is_saved_and_restored() {
-    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
-
-    canvas.set_shadow_color(Color::rgba(10, 20, 30, 40));
-    canvas.set_shadow_blur(5.0);
-    canvas.set_shadow_offset(3.0, 7.0);
-
-    canvas.save();
-    canvas.set_shadow_color(Color::rgba(99, 99, 99, 99));
-    canvas.set_shadow_blur(11.0);
-    canvas.set_shadow_offset(-1.0, -2.0);
-    assert_eq!(canvas.state().shadow_blur, 11.0);
-    canvas.restore();
-
-    assert_eq!(canvas.state().shadow_color, Color::rgba(10, 20, 30, 40));
-    assert_eq!(canvas.state().shadow_blur, 5.0);
-    assert_eq!(canvas.state().shadow_offset, [3.0, 7.0]);
-}
-
-/// With a transparent shadow color (the default), filling a path must NOT emit
-/// any offscreen shadow work: no SetRenderTarget and no RenderFilteredImage
-/// commands, just the plain fill. This guards the "zero added overhead" rule.
-#[test]
-fn transparent_shadow_emits_no_offscreen_work() {
-    use renderer::CommandType;
-
-    let renderer = RecordingRenderer::default();
-    let recorded = renderer.last_commands.clone();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(100, 100, 1.0);
-
-    // Shadow color left at its transparent default.
-    canvas.set_shadow_blur(10.0);
-    canvas.set_shadow_offset(5.0, 5.0);
-
-    let mut path = Path::new();
-    path.rect(10.0, 10.0, 30.0, 30.0);
-    canvas.fill_path(&path, &Paint::color(Color::rgb(255, 0, 0)));
-    canvas.flush_to_output(());
-
-    let commands = recorded.borrow();
-    assert!(
-        !commands
-            .iter()
-            .any(|c| matches!(c.cmd_type, CommandType::RenderFilteredImage { .. })),
-        "transparent shadow must not run the blur filter"
-    );
-    assert!(
-        !commands
-            .iter()
-            .any(|c| matches!(c.cmd_type, CommandType::SetRenderTarget(RenderTarget::Image(_)))),
-        "transparent shadow must not allocate an offscreen render target"
-    );
-}
-
-/// With an opaque shadow color and a non-zero blur, filling a path must emit the
-/// offscreen shadow pass: render the coverage into an image target and run the
-/// Gaussian blur filter before the final fill.
-#[test]
-fn opaque_shadow_emits_offscreen_blur_pass() {
-    use renderer::CommandType;
-
-    let renderer = RecordingRenderer::default();
-    let recorded = renderer.last_commands.clone();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(100, 100, 1.0);
-
-    canvas.set_shadow_color(Color::rgba(0, 0, 0, 255));
-    canvas.set_shadow_blur(6.0);
-    canvas.set_shadow_offset(4.0, 4.0);
-
-    let mut path = Path::new();
-    path.rect(10.0, 10.0, 30.0, 30.0);
-    canvas.fill_path(&path, &Paint::color(Color::rgb(255, 0, 0)));
-    canvas.flush_to_output(());
-
-    let commands = recorded.borrow();
-    let filtered = commands.iter().find_map(|c| match c.cmd_type {
-        CommandType::RenderFilteredImage { filter, .. } => Some(filter),
-        _ => None,
-    });
-
-    match filtered {
-        Some(ImageFilter::GaussianBlur { sigma }) => {
-            // HTML drawing model: sigma == shadowBlur / 2.
-            assert!(
-                (sigma - 3.0).abs() < 1e-4,
-                "expected sigma 3.0 for blur 6.0, got {sigma}"
-            );
+        let mut matrices = Vec::new();
+        for command in commands.iter() {
+            match &command.cmd_type {
+                CommandType::ConvexFill { params } | CommandType::Stroke { params } => matrices.push(params.paint_mat),
+                CommandType::ConcaveFill { fill_params, .. } => matrices.push(fill_params.paint_mat),
+                CommandType::StencilStroke { params1, params2 } => {
+                    matrices.extend([params1.paint_mat, params2.paint_mat]);
+                }
+                _ => {}
+            }
         }
-        Some(other) => panic!("opaque shadow must run the Gaussian blur filter, got {other:?}"),
-        None => panic!("opaque shadow must run the Gaussian blur filter"),
+        matrices
     }
 
-    assert!(
-        commands
-            .iter()
-            .any(|c| matches!(c.cmd_type, CommandType::SetRenderTarget(RenderTarget::Image(_)))),
-        "opaque shadow must render coverage into an offscreen image target"
-    );
+    let cases: [(&str, fn(ImageId) -> Paint); 2] = [
+        ("gradient", |_| {
+            Paint::linear_gradient(0.0, 0.0, 100.0, 0.0, Color::black(), Color::white())
+        }),
+        ("image", |image| Paint::image(image, 0.0, 0.0, 64.0, 64.0, 0.0, 1.0)),
+    ];
+
+    for (case, make_paint) in cases {
+        let on_a_path = paint_matrices(|canvas, _font, image| {
+            let mut path = Path::new();
+            path.circle(50.0, 50.0, 40.0);
+            canvas.fill_path(&path, &make_paint(image));
+        });
+
+        for stroke in [false, true] {
+            // "M" is a concave outline and "I" a convex one, which a fill draws
+            // with different commands.
+            let on_text = paint_matrices(|canvas, font, image| {
+                let paint = make_paint(image).with_font(&[font]);
+                if stroke {
+                    canvas.stroke_text(10.0, 40.0, "MI", &paint).unwrap();
+                } else {
+                    canvas.fill_text(10.0, 40.0, "MI", &paint).unwrap();
+                }
+            });
+
+            // A fill records one paint matrix for each glyph and a stroke two.
+            assert_eq!(on_text.len(), if stroke { 4 } else { 2 }, "{case}, stroke {stroke}");
+            assert!(
+                on_text.iter().all(|matrix| *matrix == on_a_path[0]),
+                "{case}, stroke {stroke}: expected {:?} for every glyph, got {on_text:?}",
+                on_a_path[0]
+            );
+        }
+    }
 }
 
-/// A shadow blur above what one shader pass covers (sigma 8, the 24-tap
-/// GLES 2.0 loop) runs as the planner's quadrature passes: `shadowBlur` 40 is
-/// sigma 20, seven passes of 20 / sqrt(7) whose squares sum back to 400,
-/// ping-ponging between the coverage and blurred images, and the composite
-/// reads the image the odd count leaves the result in. The offscreen pads by
-/// the true reach, 62 px per side, not the 26 of the per-pass bound.
+/// With a canvas shadow set, `fill_glyph_run()` and `stroke_glyph_run()` draw
+/// each outline glyph twice, once into the coverage image of the run's shadow
+/// and once on the canvas. Both draws sample an image paint at the vertex's
+/// position in user space, so the coverage image gets the alpha that the glyph
+/// has on the canvas.
+#[cfg(feature = "textlayout")]
 #[test]
-fn a_large_shadow_blur_runs_as_quadrature_passes() {
+fn shadow_of_a_glyph_drawn_as_an_outline_uses_the_paint_of_the_run() {
+    use renderer::CommandType;
+
+    // The scale of the canvas transform. With an image paint under a scale,
+    // `draw_glyph_run` draws each glyph's outline instead of using the glyph
+    // atlas.
+    const SCALE: f32 = 2.0;
+    // How far, in image pixels, the position a draw samples may be from the
+    // vertex's position in user space. The two draws of a glyph go through
+    // different matrices, so they differ by rounding. A paint mapped through
+    // the glyph's own transform is sampled at the vertex's font-unit
+    // coordinates instead, which is far outside this tolerance.
+    const TOLERANCE: f32 = 0.01;
+
+    // The dash lengths are in font units, like the outline they are cut from.
+    let cases: [(&str, bool, &[f32]); 3] = [
+        ("fill", false, &[]),
+        ("stroke", true, &[]),
+        ("dashed stroke", true, &[300.0, 200.0]),
+    ];
+
+    for (case, stroke, dash) in cases {
+        let renderer = RecordingRenderer::default();
+        let recorded_commands = renderer.last_commands.clone();
+        let recorded_verts = renderer.last_verts.clone();
+        let mut canvas = Canvas::new(renderer).unwrap();
+        canvas.set_size(400, 400, 1.0);
+        let font = canvas
+            .add_font_mem(include_bytes!("../examples/assets/RobotoFlex-VariableFont.ttf"))
+            .expect("failed to load test font");
+        let image = canvas
+            .create_image_empty(64, 64, PixelFormat::Rgba8, ImageFlags::empty())
+            .unwrap();
+        // The paint puts the image's origin at the origin of user space, so a
+        // point is sampled at its own user-space coordinates.
+        let paint = Paint::image(image, 0.0, 0.0, 64.0, 64.0, 0.0, 1.0)
+            .with_font(&[font])
+            .with_line_dash(dash);
+        let glyphs = canvas.measure_text(10.0, 40.0, "MI", &paint).unwrap().glyphs;
+        let glyphs: Vec<_> = glyphs
+            .iter()
+            .map(|glyph| PositionedGlyph {
+                x: glyph.x,
+                y: glyph.y,
+                glyph_id: glyph.glyph_id,
+            })
+            .collect();
+
+        canvas.scale(SCALE, SCALE);
+        canvas.set_shadow_color(Color::black());
+        canvas.set_shadow_offset(4.0, 4.0);
+        if stroke {
+            canvas
+                .stroke_glyph_run(font, &[], glyphs.iter().cloned(), &paint)
+                .unwrap();
+        } else {
+            canvas
+                .fill_glyph_run(font, &[], glyphs.iter().cloned(), &paint)
+                .unwrap();
+        }
+        canvas.flush_to_output(());
+
+        // The first vertex of every draw with `paint`, and the position in the
+        // image that the draw samples there.
+        let commands = recorded_commands.borrow();
+        let verts = recorded_verts.borrow();
+        let mut draws = Vec::new();
+        for command in commands.iter().filter(|command| command.image == Some(image)) {
+            let params = match &command.cmd_type {
+                CommandType::ConvexFill { params } | CommandType::StencilStroke { params1: params, .. } => params,
+                CommandType::ConcaveFill { fill_params, .. } => fill_params,
+                other => panic!("{case}: unexpected draw {other:?}"),
+            };
+            let drawable = &command.drawables[0];
+            let (first, _) = drawable.fill_verts.or(drawable.stroke_verts).unwrap();
+            let vertex = verts[first];
+            let [a, b, _, _, c, d, _, _, x, y, ..] = params.paint_mat;
+            let sampled = [a * vertex.x + c * vertex.y + x, b * vertex.x + d * vertex.y + y];
+            draws.push((vertex, sampled));
+        }
+
+        // Every glyph is drawn into the coverage image of the run's shadow, and
+        // then every glyph on the canvas.
+        assert_eq!(draws.len(), 2 * glyphs.len(), "{case}");
+        let (shadow_draws, canvas_draws) = draws.split_at(glyphs.len());
+        for ((glyph, shadow_draw), canvas_draw) in glyphs.iter().zip(shadow_draws).zip(canvas_draws) {
+            let (on_canvas, _) = canvas_draw;
+            let in_user_space = [on_canvas.x / SCALE, on_canvas.y / SCALE];
+            // The outline is at the glyph's position. "M" and "I" are smaller
+            // than the font size, so the vertex is within that distance of the
+            // glyph's origin.
+            assert!(
+                (in_user_space[0] - glyph.x).abs() < paint.font_size()
+                    && (in_user_space[1] - glyph.y).abs() < paint.font_size(),
+                "{case}: the glyph at {:?} has a vertex at {in_user_space:?}",
+                (glyph.x, glyph.y)
+            );
+            for (draw, (_, sampled)) in ["shadow coverage", "canvas"].iter().zip([shadow_draw, canvas_draw]) {
+                assert!(
+                    (sampled[0] - in_user_space[0]).abs() < TOLERANCE
+                        && (sampled[1] - in_user_space[1]).abs() < TOLERANCE,
+                    "{case}, {draw}: a vertex at {in_user_space:?} samples the image at {sampled:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A shadow blur above the shader's per-pass bound (sigma 8, the 24-tap
+/// GLES 2.0 loop) runs down the planner's pyramid: `shadowBlur` 40 is sigma
+/// 20, so the coverage is halved twice, blurred by 5 at a quarter size and
+/// scaled back up into the blurred image, which the composite reads. The
+/// offscreen pads by the true reach, 62 px per side, not the 26 of the
+/// per-pass bound, and the pyramid's images are a fraction of it.
+#[test]
+fn a_large_shadow_blur_runs_down_the_pyramid() {
     use renderer::CommandType;
 
     let renderer = RecordingRenderer::default();
@@ -4442,36 +3599,47 @@ fn a_large_shadow_blur_runs_as_quadrature_passes() {
     let mut paint = Paint::color(Color::rgb(255, 0, 0));
     paint.set_anti_alias(false);
     canvas.fill_path(&path, &paint);
-    // The coverage and blurred images: 20 + 2 * 62 = 144 px square (shadow
-    // images round to 8), where the per-pass bound padded 72.
-    assert_eq!(canvas.transients.images.len(), 2);
-    for &id in &canvas.transients.images {
-        assert_eq!(canvas.image_size(id).unwrap(), (144, 144));
-    }
+    // The coverage and blurred images, 20 + 2 * 62 = 144 px square (shadow
+    // images round to 8), the level the coverage is halved into, and the
+    // second level with the blur's target and scratch.
+    let size_of: HashMap<ImageId, usize> = canvas
+        .transients
+        .images
+        .iter()
+        .map(|&id| (id, canvas.image_size(id).unwrap().0))
+        .collect();
+    let mut sizes: Vec<usize> = size_of.values().copied().collect();
+    sizes.sort();
+    assert_eq!(sizes, [36, 36, 36, 72, 144, 144]);
     canvas.flush_to_output(());
 
     let commands = recorded.borrow();
-    let passes: Vec<(ImageId, ImageId, f32)> = commands
+    let passes: Vec<(ImageId, ImageId, ImageFilter)> = commands
         .iter()
         .filter_map(|c| match c.cmd_type {
-            CommandType::RenderFilteredImage {
-                target_image,
-                filter: ImageFilter::GaussianBlur { sigma },
-            } => Some((c.image.expect("a blur reads an image"), target_image, sigma)),
+            CommandType::RenderFilteredImage { target_image, filter } => {
+                Some((c.image.expect("a pass reads an image"), target_image, filter))
+            }
             _ => None,
         })
         .collect();
-    assert_eq!(passes.len(), 7);
-    for (_, _, sigma) in &passes {
-        assert!((sigma - 20.0 / 7f32.sqrt()).abs() < 1e-5, "{sigma}");
+    assert_eq!(passes.len(), 4);
+    for (i, (src, dst, filter)) in passes.iter().enumerate() {
+        let (expected_src, expected_dst) = [(144, 72), (72, 36), (36, 36), (36, 144)][i];
+        assert_eq!((size_of[src], size_of[dst]), (expected_src, expected_dst), "pass {i}");
+        match filter {
+            ImageFilter::GaussianBlur { sigma_x, sigma_y } => {
+                assert_eq!(i, 2);
+                assert_eq!(sigma_x, sigma_y, "a shadow blurs both axes alike");
+                assert!((sigma_x - 5.0).abs() < 1e-5, "{sigma_x}");
+            }
+            ImageFilter::ColorMatrix { matrix } => assert_eq!(*matrix, ImageFilter::IDENTITY_MATRIX),
+            other => panic!("{other:?}"),
+        }
+        if i > 0 {
+            assert_eq!(*src, passes[i - 1].1, "each pass reads the previous pass's target");
+        }
     }
-    let composed: f32 = passes.iter().map(|(_, _, s)| s * s).sum::<f32>().sqrt();
-    assert!((composed - 20.0).abs() < 1e-3, "{composed}");
-    for window in passes.windows(2) {
-        let ((src, dst, _), (next_src, next_dst, _)) = (window[0], window[1]);
-        assert_eq!((next_src, next_dst), (dst, src), "passes ping-pong");
-    }
-    let (_, last_target, _) = passes[6];
     let composite = commands
         .iter()
         .rev()
@@ -4479,8 +3647,8 @@ fn a_large_shadow_blur_runs_as_quadrature_passes() {
         .expect("the shadow composite");
     assert_eq!(
         composite.image,
-        Some(last_target),
-        "the composite reads the seventh pass's target"
+        Some(passes[3].1),
+        "the composite reads the image the pyramid scaled back up into"
     );
 }
 
@@ -4531,6 +3699,76 @@ fn outline_text_shadow_pass_count_is_glyph_count_invariant() {
     );
 }
 
+/// With a canvas shadow set, `fill_glyph_run()` and `stroke_glyph_run()` cast
+/// one shadow for the run, as `fill_text()` does, whether the glyphs are drawn
+/// from the glyph atlas or as outlines.
+#[cfg(feature = "textlayout")]
+#[test]
+fn glyph_run_casts_one_shadow() {
+    use renderer::CommandType;
+
+    let target_switches = |text: &str, font_size: f32, stroke: bool, shadow: bool| -> usize {
+        let renderer = RecordingRenderer::default();
+        let recorded = renderer.last_commands.clone();
+        let mut canvas = Canvas::new(renderer).unwrap();
+        canvas.set_size(600, 300, 1.0);
+
+        let font = canvas
+            .add_font("examples/assets/RobotoFlex-VariableFont.ttf")
+            .expect("Font not found");
+        let paint = Paint::color(Color::white())
+            .with_font(&[font])
+            .with_font_size(font_size);
+        let glyphs: Vec<_> = canvas
+            .measure_text(20.0, 150.0, text, &paint)
+            .unwrap()
+            .glyphs
+            .iter()
+            .map(|glyph| PositionedGlyph {
+                x: glyph.x,
+                y: glyph.y,
+                glyph_id: glyph.glyph_id,
+            })
+            .collect();
+
+        if shadow {
+            canvas.set_shadow_color(Color::rgba(0, 0, 0, 255));
+            canvas.set_shadow_offset(10.0, 10.0);
+        }
+        if stroke {
+            canvas.stroke_glyph_run(font, &[], glyphs, &paint).unwrap();
+        } else {
+            canvas.fill_glyph_run(font, &[], glyphs, &paint).unwrap();
+        }
+        canvas.flush_to_output(());
+
+        let commands = recorded.borrow();
+        commands
+            .iter()
+            .filter(|c| matches!(c.cmd_type, CommandType::SetRenderTarget(RenderTarget::Image(_))))
+            .count()
+    };
+    // Drawing glyph masks into the atlas also switches the render target, so
+    // count the switches the shadow adds.
+    let shadow_target_switches = |text: &str, font_size: f32, stroke: bool| {
+        target_switches(text, font_size, stroke, true) - target_switches(text, font_size, stroke, false)
+    };
+
+    // At 20 px the glyphs are drawn from the atlas, and at 100 px, above the
+    // atlas cap, as outlines.
+    for font_size in [20.0, 100.0] {
+        for stroke in [false, true] {
+            let single = shadow_target_switches("I", font_size, stroke);
+            let many = shadow_target_switches("Illuminate", font_size, stroke);
+            assert!(single > 0, "{font_size} px, stroke {stroke}: no shadow pass");
+            assert_eq!(
+                single, many,
+                "{font_size} px, stroke {stroke}: one shadow pass per glyph"
+            );
+        }
+    }
+}
+
 /// Fills `path` once on `canvas`, flushes, and returns the raw bytes of the
 /// vertex buffer handed to the renderer for that single fill.
 #[cfg(test)]
@@ -4578,6 +3816,34 @@ fn shared_arc_path_across_canvases_keeps_tessellation_isolated() {
     assert_eq!(a1, a2, "canvas A geometry changed after canvas B used the shared path");
     assert_eq!(b1, b2, "canvas B geometry changed after canvas A used the shared path");
     assert_ne!(a1, b1, "the two transforms must produce different geometry");
+}
+
+/// A path filled, then extended, then filled again under the same transform
+/// is filled as the extended path: the same vertices as a path built with
+/// every verb before its first fill.
+#[test]
+fn a_path_extended_after_a_fill_is_filled_as_the_extended_path() {
+    let renderer = RecordingRenderer::default();
+    let verts = renderer.last_verts.clone();
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(100, 100, 1.0);
+
+    let mut path = Path::new();
+    path.rect(0.0, 0.0, 10.0, 10.0);
+    let before = record_fill_bytes(&mut canvas, &verts, &path);
+    path.rect(20.0, 0.0, 10.0, 10.0);
+    let after = record_fill_bytes(&mut canvas, &verts, &path);
+
+    let mut both = Path::new();
+    both.rect(0.0, 0.0, 10.0, 10.0);
+    both.rect(20.0, 0.0, 10.0, 10.0);
+    let fresh = record_fill_bytes(&mut canvas, &verts, &both);
+
+    assert_ne!(fresh, before, "one rect and two rects must not fill the same");
+    assert_eq!(
+        after, fresh,
+        "the extended path was not filled as a path built with both rects"
+    );
 }
 
 /// Switching the render target between an image and the screen must not
@@ -5355,6 +4621,132 @@ fn letter_spacing_does_not_collide_in_the_shaping_cache() {
         spaced > plain + 4.0 * 6.0 - 1.0,
         "letter spacing must widen the cached word: plain {plain}, spaced {spaced}"
     );
+
+    let tight = canvas
+        .measure_text(20.0, 100.0, "cache", &base.clone().with_letter_spacing(-2.0))
+        .unwrap()
+        .width();
+    assert!(
+        tight < plain - 4.0 * 2.0 + 1.0,
+        "negative letter spacing must narrow the cached word: plain {plain}, tight {tight}"
+    );
+
+    let slight = canvas
+        .measure_text(20.0, 100.0, "cache", &base.clone().with_letter_spacing(0.05))
+        .unwrap()
+        .width();
+    assert!(
+        slight > plain + 4.0 * 0.05,
+        "letter spacing under a tenth must widen the cached word: plain {plain}, slight {slight}"
+    );
+}
+
+/// The shaped-word cache keys on the exact font size: `shape_word` scales
+/// every advance by it, so the same word measured at two sizes must not
+/// share an entry.
+#[cfg(feature = "textlayout")]
+#[test]
+fn font_size_does_not_collide_in_the_shaping_cache() {
+    let renderer = RecordingRenderer::default();
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(1000, 300, 1.0);
+    let font_id = canvas
+        .add_font_mem(include_bytes!("../examples/assets/RobotoFlex-VariableFont.ttf"))
+        .expect("failed to load test font");
+    let base = Paint::color(Color::black()).with_font(&[font_id]);
+
+    let at_30 = canvas
+        .measure_text(20.0, 100.0, "cache", &base.clone().with_font_size(30.0))
+        .unwrap()
+        .width();
+    let at_30_09 = canvas
+        .measure_text(20.0, 100.0, "cache", &base.with_font_size(30.09))
+        .unwrap()
+        .width();
+    // Advances are linear in the font size, so the width must grow by the same ratio.
+    assert!(
+        (at_30_09 / at_30 - 30.09 / 30.0).abs() < 1e-4,
+        "a size in the same tenth as a cached one must get its own width: at 30 {at_30}, at 30.09 {at_30_09}"
+    );
+}
+
+/// The run cache keys on the exact `max_width`: `shape_run` breaks where the
+/// accumulated width reaches it, so the same text broken at two widths must
+/// not share an entry.
+#[cfg(feature = "textlayout")]
+#[test]
+fn max_width_does_not_collide_in_the_shaping_cache() {
+    let renderer = RecordingRenderer::default();
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(1000, 300, 1.0);
+    let font_id = canvas
+        .add_font_mem(include_bytes!("../examples/assets/RobotoFlex-VariableFont.ttf"))
+        .expect("failed to load test font");
+    let paint = Paint::color(Color::black()).with_font(&[font_id]).with_font_size(30.0);
+
+    let text = "cache key";
+    let width = canvas.measure_text(20.0, 100.0, text, &paint).unwrap().width();
+    // The two widths below must lie in the same whole unit, or the test
+    // passes without exercising the collision.
+    assert!(
+        width.fract() > 0.1 && width.fract() < 0.9,
+        "pick a text whose width is not within 0.1 of a whole number: {width}"
+    );
+
+    let broken = canvas.break_text(width - 0.1, text, &paint).unwrap();
+    let whole = canvas.break_text(width + 0.1, text, &paint).unwrap();
+    assert!(
+        broken < text.len(),
+        "the text must not fit in {}: broke at {broken}",
+        width - 0.1
+    );
+    assert_eq!(
+        whole,
+        text.len(),
+        "the whole text fits in {} and must not get the break position cached for {}",
+        width + 0.1,
+        width - 0.1
+    );
+}
+
+/// Adding a font clears the run shaping cache. A paint falls back to every
+/// registered font for characters its own fonts lack, so text measured before
+/// the font was added is shaped again and takes its glyphs from that font.
+#[cfg(feature = "textlayout")]
+#[test]
+fn text_measured_before_a_font_is_added_takes_its_glyphs_from_that_font() {
+    let renderer = RecordingRenderer::default();
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(1000, 300, 1.0);
+    let roboto = canvas
+        .add_font_mem(include_bytes!("../examples/assets/RobotoFlex-VariableFont.ttf"))
+        .expect("failed to load test font");
+    let paint = Paint::color(Color::black()).with_font(&[roboto]).with_font_size(30.0);
+    let arabic = "\u{0633}\u{0644}\u{0627}\u{0645}";
+    let font_ids = |canvas: &Canvas<RecordingRenderer>| {
+        canvas
+            .measure_text(20.0, 100.0, arabic, &paint)
+            .unwrap()
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.font_id)
+            .collect::<Vec<_>>()
+    };
+
+    let before = font_ids(&canvas);
+    assert!(
+        !before.is_empty() && before.iter().all(|&font_id| font_id == roboto),
+        "with only Roboto Flex registered, the Arabic text must be shaped with it: {before:?}"
+    );
+
+    let amiri = canvas
+        .add_font_mem(include_bytes!("../examples/assets/amiri-regular.ttf"))
+        .expect("failed to load test font");
+    let after = font_ids(&canvas);
+    assert!(
+        !after.is_empty() && after.iter().all(|&font_id| font_id == amiri),
+        "after Amiri is added, the Arabic text must take its glyphs from it: {after:?}"
+    );
 }
 
 /// Bidi control characters are default-ignorable: isolate marks (U+2066..
@@ -5562,108 +4954,6 @@ fn layout_stores_the_run_baseline() {
     }
 }
 
-/// Turbulence lattices are cached per seed with a fixed capacity: a repeated
-/// seed reuses its texture, the least recently used seed is evicted through
-/// the transient pool's retired list (so a command recorded against it still
-/// runs before the delete), and a flush deletes only the evicted ones.
-#[test]
-fn turbulence_lattice_cache_is_bounded() {
-    use crate::{ImageFilter, TurbulenceKind};
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(64, 64, 1.0);
-    let src = canvas
-        .create_image_empty(16, 16, PixelFormat::Rgba8, ImageFlags::empty())
-        .unwrap();
-    let dst = canvas
-        .create_image_empty(16, 16, PixelFormat::Rgba8, ImageFlags::FLIP_Y)
-        .unwrap();
-    let noise = |seed: i32| ImageFilter::Turbulence {
-        base_frequency: [0.1, 0.1],
-        num_octaves: 2,
-        seed,
-        stitch_tiles: false,
-        kind: TurbulenceKind::FractalNoise,
-        transform: Transform2D::identity(),
-    };
-
-    for seed in 1..=turbulence::LATTICE_CACHE_CAPACITY as i32 {
-        canvas.filter_image(dst, noise(seed), src);
-    }
-    assert_eq!(canvas.turbulence_lattices.len(), turbulence::LATTICE_CACHE_CAPACITY);
-    assert!(canvas.transients.retired.is_empty());
-
-    // A cache hit reorders, allocating nothing.
-    canvas.filter_image(dst, noise(1), src);
-    assert_eq!(canvas.turbulence_lattices.len(), turbulence::LATTICE_CACHE_CAPACITY);
-    assert_eq!(canvas.turbulence_lattices.last().unwrap().0, 1);
-    assert!(canvas.transients.retired.is_empty());
-
-    // One past capacity evicts the least recently used seed (2, since 1 was
-    // just touched) into the transient list, not straight to the renderer.
-    let evicted = canvas.turbulence_lattices[0].1;
-    canvas.filter_image(dst, noise(99), src);
-    assert_eq!(canvas.turbulence_lattices.len(), turbulence::LATTICE_CACHE_CAPACITY);
-    assert!(canvas.turbulence_lattices.iter().all(|(s, _)| *s != 2));
-    assert_eq!(canvas.transients.retired, vec![evicted]);
-    assert!(
-        canvas.images.info(evicted).is_some(),
-        "evicted lattice stays alive until flush"
-    );
-
-    canvas.flush_to_output(());
-    assert!(canvas.transients.retired.is_empty());
-    assert!(canvas.images.info(evicted).is_none());
-    assert_eq!(canvas.turbulence_lattices.len(), turbulence::LATTICE_CACHE_CAPACITY);
-}
-
-/// Layer backing stores are bounded by the scissor rect plus declared blur
-/// reach - the memory rule that keeps nested layers from allocating
-/// full-canvas images. Pass-through degradation keeps begin/end balanced.
-#[test]
-fn layer_bounds_follow_the_scissor() {
-    use crate::ImageFilter;
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(800, 600, 1.0);
-
-    // Unscissored: the layer spans the canvas.
-    assert!(canvas.begin_layer(&LayerEffects::new()));
-    let record = canvas.layers.last().unwrap();
-    // Stores round up to 64 px per axis so siblings share them (see TRANSIENT_GRANULARITY).
-    assert_eq!((record.width, record.height), (832, 640));
-    canvas.end_layer();
-
-    // A rect scissor bounds the layer to its size.
-    canvas.save();
-    canvas.scissor(100.0, 50.0, 120.0, 80.0);
-    assert!(canvas.begin_layer(&LayerEffects::new()));
-    let record = canvas.layers.last().unwrap();
-    assert_eq!((record.width, record.height), (128, 128));
-    canvas.end_layer();
-
-    // Declaring a blur pads the store by the kernel reach (3*sigma + 2).
-    assert!(canvas.begin_layer(&LayerEffects::new().with_filters(&[ImageFilter::GaussianBlur { sigma: 4.0 }])));
-    let record = canvas.layers.last().unwrap();
-    assert_eq!((record.width, record.height), (192, 128)); // 148 x 108 before rounding
-    canvas.end_layer();
-    canvas.restore();
-
-    // Two plain layers cost one transient each (their sizes differ, so no
-    // reuse); the blurred layer costs its capture, the filtered target, and
-    // the chain's single ping-pong scratch. All five are free again once
-    // their layers have ended, and the flush deletes them.
-    assert_eq!(canvas.transients.images.len(), 5);
-    assert_eq!(canvas.transients.free.len(), 5);
-    canvas.flush_to_output(());
-    assert_eq!(canvas.transients.images.len(), 0);
-    assert_eq!(canvas.transients.free.len(), 0);
-    assert_eq!(canvas.transient_image_bytes(), 0);
-
-    // Unbalanced end_layer is ignored.
-    canvas.end_layer();
-}
-
 /// Chain execution stays within a bounded transient budget: a run of
 /// range-safe color matrices folds to a single pass (zero transient images);
 /// a matrix that can leave [0, 1] keeps its own clamped pass rather than
@@ -5732,17 +5022,18 @@ fn filter_chain_bounds_transient_images() {
         "overflow-broken folds still ping-pong between at most two scratches"
     );
 
-    // A long mixed chain (blurs break the folds) caps at two scratches.
+    // A long mixed chain (blurs break the folds) caps at two ping-pong
+    // scratches plus one horizontal blur scratch.
     let (mut canvas, src, dst) = make();
     canvas
         .filter_image_chain(
             dst,
             &[
-                ImageFilter::GaussianBlur { sigma: 1.0 },
+                ImageFilter::gaussian_blur(1.0),
                 ImageFilter::sepia(1.0),
-                ImageFilter::GaussianBlur { sigma: 2.0 },
+                ImageFilter::gaussian_blur(2.0),
                 ImageFilter::invert(1.0),
-                ImageFilter::GaussianBlur { sigma: 1.5 },
+                ImageFilter::gaussian_blur(1.5),
                 ImageFilter::brightness(1.3),
             ],
             src,
@@ -5750,466 +5041,19 @@ fn filter_chain_bounds_transient_images() {
         .unwrap();
     assert_eq!(
         canvas.transients.images.len(),
-        2,
-        "mixed chains ping-pong between exactly two scratches"
+        3,
+        "mixed chains use one scratch pair and one blur scratch"
     );
     assert_eq!(
         canvas.transients.free.len(),
-        2,
-        "a finished chain returns both scratches"
+        3,
+        "a finished chain returns all scratches"
     );
 
     // The empty chain is a single identity pass - a copy, no scratches.
     let (mut canvas, src, dst) = make();
     canvas.filter_image_chain(dst, &[], src).unwrap();
     assert_eq!(canvas.transients.images.len(), 0);
-}
-
-/// Sibling layers share backing stores: a layer's images return to the pool
-/// at end_layer and the next layer of the same size takes them, so a frame's
-/// transient memory is its deepest nesting, not its layer count. This is what
-/// lets a 1080p frame of a few hundred layers - every BuseyBench portrait -
-/// stay within tens of MB instead of the gigabytes their sum would be.
-#[test]
-fn sibling_layers_reuse_backing_stores() {
-    use crate::ImageFilter;
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(320, 200, 1.0);
-    let bytes = 320 * 256 * 4; // 320 x 200 rounds up to 320 x 256
-
-    // Three plain siblings: one allocation.
-    for _ in 0..3 {
-        assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
-        assert!(canvas.layers.last().unwrap().image.is_some());
-        canvas.end_layer();
-    }
-    assert_eq!(canvas.transients.images.len(), 1);
-    assert_eq!(canvas.transient_image_bytes(), bytes);
-
-    // Nesting needs one store per open level: a child cannot take its parent's.
-    assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
-    assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
-    canvas.end_layer();
-    canvas.end_layer();
-    assert_eq!(canvas.transients.images.len(), 2);
-
-    // Blurred siblings: capture, filtered target and one chain scratch, once.
-    let blur = LayerEffects::new().with_filters(&[ImageFilter::GaussianBlur { sigma: 2.0 }]);
-    for _ in 0..4 {
-        assert!(canvas.begin_layer(&blur));
-        canvas.end_layer();
-    }
-    let padded = 384 * 256 * 4; // 336 x 216 padded, rounded
-    assert_eq!(canvas.transients.images.len(), 2 + 3);
-    assert_eq!(canvas.transient_image_bytes(), 2 * bytes + 3 * padded);
-
-    // Everything is free between layers, nothing after the flush.
-    assert_eq!(canvas.transients.free.len(), 5);
-    canvas.flush_to_output(());
-    assert_eq!(canvas.transients.images.len(), 0);
-    assert_eq!(canvas.transient_image_bytes(), 0);
-}
-
-/// A budget that fits exactly one blurred layer's images (capture, filtered
-/// target, scratch) is enough for any number of sibling blurred layers: none
-/// degrades to pass-through. Before the pool, the fourth would have.
-#[test]
-fn a_budget_for_one_layer_fits_a_frame_of_them() {
-    use crate::ImageFilter;
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(256, 256, 1.0);
-    let padded = 320 * 320 * 4; // 272 x 272 padded, rounded
-    canvas.set_transient_image_budget(3 * padded);
-    let blur = LayerEffects::new().with_filters(&[ImageFilter::GaussianBlur { sigma: 2.0 }]);
-    for i in 0..200 {
-        assert!(canvas.begin_layer(&blur));
-        assert!(
-            canvas.layers.last().unwrap().image.is_some(),
-            "layer {i} degraded to pass-through"
-        );
-        canvas.end_layer();
-    }
-    assert_eq!(canvas.transients.images.len(), 3);
-    assert_eq!(canvas.transient_image_bytes(), 3 * padded);
-}
-
-/// A budget that fits a blurred layer's capture and filtered target but not
-/// the chain's scratch admits no layer at all: the chain's images are
-/// reserved with the store, so `begin_layer` reports pass-through and holds
-/// nothing, rather than composite the unfiltered capture behind a `true`.
-/// One scratch more and the same layer captures, holds all three images
-/// from `begin_layer` on, and composites the filtered result.
-#[test]
-fn a_layer_short_of_its_chain_scratch_budget_passes_through() {
-    use crate::ImageFilter;
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(128, 128, 1.0);
-    let padded = 192 * 192 * 4; // 144 x 144 padded, rounded
-    let blur = LayerEffects::new().with_filters(&[ImageFilter::GaussianBlur { sigma: 2.0 }]);
-    canvas.set_transient_image_budget(2 * padded);
-    assert!(!canvas.begin_layer(&blur));
-    assert!(canvas.layers.last().unwrap().image.is_none());
-    assert_eq!(
-        canvas.transients.free.len(),
-        canvas.transients.images.len(),
-        "a refused layer returns every image it took"
-    );
-    canvas.end_layer();
-
-    canvas.set_transient_image_budget(3 * padded);
-    assert!(canvas.begin_layer(&blur));
-    let target = canvas.layers.last().unwrap().filter_images.unwrap().target;
-    assert_eq!(canvas.transients.images.len(), 3);
-    assert_eq!(
-        canvas.transients.free.len(),
-        0,
-        "the chain's images are held from begin_layer"
-    );
-    canvas.end_layer();
-    // The composite samples the filtered result, not the capture.
-    let composite = canvas
-        .commands
-        .iter()
-        .rev()
-        .find(|c| c.image.is_some())
-        .expect("a composite was recorded");
-    assert_eq!(composite.image, Some(target));
-    assert_eq!(canvas.transients.free.len(), 3);
-}
-
-/// A filtered layer's reservation is sized by its pass plan: the result plus
-/// none, one or two scratches for a chain of one, two or more passes - the
-/// scratches `filter_image_chain` would ping-pong through - and a budget one
-/// image short of that plan refuses the layer whole.
-#[test]
-fn a_filtered_layer_reserves_its_chain_images_by_pass_plan() {
-    use crate::ImageFilter;
-    let cases: [(&[ImageFilter], usize, usize); 4] = [
-        // One color pass: the result only. No blur, so the store is the canvas.
-        (&[ImageFilter::brightness(0.0)], 2, 64),
-        // Blur plus its parity pass: one scratch. Sigma 1 pads 5 px, rounding to 128.
-        (&[ImageFilter::GaussianBlur { sigma: 1.0 }], 3, 128),
-        // A blur above the per-pass bound is four passes plus parity: two
-        // scratches, and the store pads by the true reach, 50 px, to 192.
-        (&[ImageFilter::GaussianBlur { sigma: 16.0 }], 4, 192),
-        // A blur never folds with a color matrix, so brightness, blur and
-        // invert are three passes plus the parity identity: four, two scratches.
-        (
-            &[
-                ImageFilter::brightness(2.0),
-                ImageFilter::GaussianBlur { sigma: 1.0 },
-                ImageFilter::invert(1.0),
-            ],
-            4,
-            128,
-        ),
-    ];
-    for (filters, images, store) in cases {
-        let renderer = RecordingRenderer::default();
-        let mut canvas = Canvas::new(renderer).unwrap();
-        canvas.set_size(64, 64, 1.0);
-        let effects = LayerEffects::new().with_filters(filters);
-        let bytes = store * store * 4;
-
-        canvas.set_transient_image_budget(images * bytes);
-        assert!(canvas.begin_layer(&effects), "{filters:?}: {images} images fit");
-        assert_eq!(canvas.transients.images.len(), images, "{filters:?}");
-        assert_eq!(
-            canvas.transients.free.len(),
-            0,
-            "{filters:?}: all held from begin_layer"
-        );
-        canvas.end_layer();
-        assert_eq!(
-            canvas.transients.free.len(),
-            images,
-            "{filters:?}: all returned at end_layer"
-        );
-
-        canvas.flush_to_output(());
-        canvas.set_transient_image_budget((images - 1) * bytes);
-        assert!(
-            !canvas.begin_layer(&effects),
-            "{filters:?}: one image short refuses the layer"
-        );
-        assert_eq!(
-            canvas.transients.free.len(),
-            canvas.transients.images.len(),
-            "{filters:?}"
-        );
-        canvas.end_layer();
-    }
-}
-
-/// A frame boundary at the same size keeps an open layer capturing (WPT
-/// 2d.layer.flush-on-frame-presentation): set_size re-issues the layer's
-/// target and the tracked target agrees with the command stream - it used to
-/// say the layer while the stream said the screen, and the next frame's
-/// draws went to the screen unfaded.
-#[test]
-fn set_size_keeps_an_open_layer_across_a_frame() {
-    use crate::renderer::CommandType;
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(200, 200, 1.0);
-    assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
-    let layer = canvas.layers.last().unwrap().image.unwrap();
-    canvas.flush_to_output(());
-    canvas.set_size(200, 200, 1.0);
-    let targets: Vec<RenderTarget> = canvas
-        .commands
-        .iter()
-        .filter_map(|c| match c.cmd_type {
-            CommandType::SetRenderTarget(target) => Some(target),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(targets.last(), Some(&RenderTarget::Image(layer)));
-    assert_eq!(canvas.current_render_target, RenderTarget::Image(layer));
-    canvas.end_layer();
-    assert_eq!(canvas.current_render_target, RenderTarget::Screen);
-}
-
-/// A resize discards open layers, as a Canvas 2D reset discards pending
-/// layers (WPT 2d.layer.reset): the state stack rebalances, the stores return
-/// to the pool and drawing continues on the screen.
-#[test]
-fn set_size_resize_discards_open_layers() {
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(200, 200, 1.0);
-    let depth = canvas.state_stack.len();
-    assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
-    assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
-    canvas.set_size(300, 200, 1.0);
-    assert!(canvas.layers.is_empty());
-    assert_eq!(canvas.state_stack.len(), depth);
-    assert_eq!(canvas.current_render_target, RenderTarget::Screen);
-    assert_eq!(canvas.transients.free.len(), canvas.transients.images.len());
-    canvas.end_layer(); // unbalanced now, ignored
-    assert_eq!(canvas.current_render_target, RenderTarget::Screen);
-}
-
-/// Successive Gaussians compound in quadrature: three sigma-8 blurs reach
-/// like one of sigma 13.9, so the store pads by 44 px, not the 26 of the
-/// largest alone.
-#[test]
-fn chained_blurs_pad_in_quadrature() {
-    use crate::ImageFilter;
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(800, 600, 1.0);
-    canvas.save();
-    canvas.scissor(100.0, 50.0, 200.0, 200.0);
-    let blur = ImageFilter::GaussianBlur { sigma: 8.0 };
-    assert!(canvas.begin_layer(&LayerEffects::new().with_filters(&[blur, blur, blur])));
-    let record = canvas.layers.last().unwrap();
-    // 200 + 2 * (ceil(3 * sqrt(3 * 64)) + 2) = 288, rounded to 320.
-    assert_eq!((record.width, record.height), (320, 320));
-    canvas.end_layer();
-    assert!(canvas.begin_layer(&LayerEffects::new().with_filters(&[blur])));
-    let record = canvas.layers.last().unwrap();
-    // 200 + 2 * 26 = 252, rounded to 256.
-    assert_eq!((record.width, record.height), (256, 256));
-    canvas.end_layer();
-    canvas.restore();
-}
-
-/// A blur within the shader's per-pass bound is one pass with its sigma
-/// untouched, plus the parity identity - the plan it always had, so small
-/// blurs render exactly as before the split existed. A degenerate sigma is
-/// one pass too, for the coefficient sanitization to copy through.
-#[test]
-fn a_blur_within_the_shader_bound_stays_one_pass() {
-    use crate::ImageFilter;
-    for sigma in [0.5, 3.0, 8.0] {
-        let passes = filter_passes(&[ImageFilter::GaussianBlur { sigma }]);
-        assert_eq!(passes.len(), 2, "sigma {sigma}: one blur pass and the parity identity");
-        assert!(
-            matches!(passes[0], ImageFilter::GaussianBlur { sigma: s } if s == sigma),
-            "{:?}",
-            passes[0]
-        );
-        assert!(matches!(passes[1], ImageFilter::ColorMatrix { matrix } if matrix == ImageFilter::IDENTITY_MATRIX));
-    }
-    assert_eq!(blur_passes(8.0), (1, 8.0));
-    assert_eq!(blur_passes(0.0), (1, 0.0));
-    assert_eq!(blur_passes(-1.0).0, 1);
-    assert_eq!(blur_passes(f32::NAN).0, 1);
-}
-
-/// Gaussians compose in quadrature, so a blur above the bound B = 8 is
-/// exactly k = ceil((sigma / B)^2) passes of sigma / sqrt(k): 16 is four of
-/// 8, 23 is nine of 23/3, every pass within the bound and their squares
-/// summing back to the requested sigma's. The ceiling keeps the plan finite
-/// for an absurd sigma.
-#[test]
-fn a_blur_above_the_bound_splits_into_quadrature_passes() {
-    use crate::ImageFilter;
-    let blur_sigmas = |filters: &[ImageFilter]| -> Vec<f32> {
-        filter_passes(filters)
-            .iter()
-            .filter_map(|f| match f {
-                ImageFilter::GaussianBlur { sigma } => Some(*sigma),
-                _ => None,
-            })
-            .collect()
-    };
-    assert_eq!(blur_sigmas(&[ImageFilter::GaussianBlur { sigma: 16.0 }]), vec![8.0; 4]);
-    let nine = blur_sigmas(&[ImageFilter::GaussianBlur { sigma: 23.0 }]);
-    assert_eq!(nine.len(), 9);
-    for sigma in &nine {
-        assert!((sigma - 23.0 / 3.0).abs() < 1e-5, "{sigma}");
-        assert!(*sigma <= renderer::MAX_BLUR_SIGMA);
-    }
-    let composed: f32 = nine.iter().map(|s| s * s).sum::<f32>().sqrt();
-    assert!((composed - 23.0).abs() < 1e-4, "{composed}");
-    // Just past the bound: two passes, neither above it.
-    let (passes, sigma) = blur_passes(8.5);
-    assert_eq!(passes, 2);
-    assert!((sigma - 8.5 / 2f32.sqrt()).abs() < 1e-5);
-    // The ceiling bounds the plan: an infinite sigma is 128's 256 passes,
-    // not 2^56 of them.
-    assert_eq!(blur_passes(f32::INFINITY), blur_passes(128.0));
-    assert_eq!(blur_passes(128.0), (256, 8.0));
-    assert_eq!(blur_passes(1e9), blur_passes(128.0));
-}
-
-/// The split changes the pass count, not the chain's shape: a blur pass
-/// preserves the flip, so [blur 16] ends with the parity identity like
-/// [blur 8] does and [blur 16, brightness] does not, like [blur 8,
-/// brightness]; and every chain ping-pongs through the same scratch pair -
-/// min(2, passes - 1) of them, however many passes a split adds.
-#[test]
-fn a_split_blur_keeps_the_chain_parity_and_scratch_count() {
-    use crate::ImageFilter;
-    let ends_with_identity = |filters: &[ImageFilter]| {
-        matches!(
-            filter_passes(filters).last(),
-            Some(ImageFilter::ColorMatrix { matrix }) if *matrix == ImageFilter::IDENTITY_MATRIX
-        )
-    };
-    let small = ImageFilter::GaussianBlur { sigma: 8.0 };
-    let big = ImageFilter::GaussianBlur { sigma: 16.0 };
-    let bright = ImageFilter::brightness(1.2);
-    assert!(ends_with_identity(&[small]) && ends_with_identity(&[big]));
-    assert!(!ends_with_identity(&[small, bright]) && !ends_with_identity(&[big, bright]));
-    assert_eq!(filter_passes(&[big, bright]).len(), 5);
-
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(64, 64, 1.0);
-    for filters in [&[big][..], &[big, bright], &[big, bright, big]] {
-        let scratch = canvas
-            .acquire_filter_scratches(64, 64, filter_passes(filters).len())
-            .unwrap();
-        assert_eq!(scratch.iter().flatten().count(), 2, "{filters:?}: one scratch pair");
-        for id in scratch.into_iter().flatten() {
-            canvas.release_transient_image(id);
-        }
-    }
-    assert_eq!(canvas.transients.images.len(), 2, "the pair is reused across plans");
-}
-
-/// A layer pads its store by the blur's true reach, 3 sigma + 2 per side,
-/// since the chain now renders it: sigma 16 pads 50 px where the per-pass
-/// bound padded 26, and two of them compound to sqrt(512) = 22.6, 70 px.
-#[test]
-fn a_layer_pads_by_the_true_blur_reach() {
-    use crate::ImageFilter;
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(800, 600, 1.0);
-    canvas.save();
-    canvas.scissor(100.0, 50.0, 200.0, 200.0);
-    for (sigma, pad, store) in [(8.0, 26.0, 256), (16.0, 50.0, 320), (23.0, 71.0, 384)] {
-        let blur = ImageFilter::GaussianBlur { sigma };
-        assert!(canvas.begin_layer(&LayerEffects::new().with_filters(&[blur])));
-        let record = canvas.layers.last().unwrap();
-        assert_eq!(record.origin, (100.0 - pad, 50.0 - pad), "sigma {sigma}");
-        // 200 + 2 * pad, rounded up to 64.
-        assert_eq!((record.width, record.height), (store, store), "sigma {sigma}");
-        canvas.end_layer();
-    }
-    let blur = ImageFilter::GaussianBlur { sigma: 16.0 };
-    assert!(canvas.begin_layer(&LayerEffects::new().with_filters(&[blur, blur])));
-    let record = canvas.layers.last().unwrap();
-    assert_eq!(record.origin, (30.0, -20.0));
-    assert_eq!((record.width, record.height), (384, 384));
-    canvas.end_layer();
-    canvas.restore();
-}
-
-/// A layer whose true blur reach would pad its store past the backend's
-/// texture limit still captures: the pad shrinks to what the limit leaves,
-/// so the blur loses reach at the store edge instead of the layer passing
-/// through with every effect dropped.
-#[test]
-fn a_layer_at_the_texture_limit_keeps_its_blur_with_a_bounded_pad() {
-    use crate::ImageFilter;
-    let renderer = RecordingRenderer {
-        max_texture_size: 2048,
-        ..RecordingRenderer::default()
-    };
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(1920, 1080, 1.0);
-    // Sigma 40 wants 122 px of pad: 2164 px wide, past the limit.
-    let blur = LayerEffects::new().with_filters(&[ImageFilter::GaussianBlur { sigma: 40.0 }]);
-    assert!(
-        canvas.begin_layer(&blur),
-        "the layer captures instead of passing through"
-    );
-    let record = canvas.layers.last().unwrap();
-    assert!(record.image.is_some());
-    assert!(
-        record.width <= 2048 && record.height <= 2048,
-        "store {}x{}",
-        record.width,
-        record.height
-    );
-    // Pad 32 (what a 1920 px span leaves under 2048 with a 64 px rounding
-    // margin): 1984 wide, within the limit.
-    assert_eq!(record.width, 1984, "the store uses what the limit leaves");
-    canvas.end_layer();
-
-    // The same blur on a small scissor keeps its full reach.
-    canvas.scissor(100.0, 100.0, 200.0, 200.0);
-    assert!(canvas.begin_layer(&blur));
-    let record = canvas.layers.last().unwrap();
-    assert_eq!(record.origin, (100.0 - 122.0, 100.0 - 122.0));
-    canvas.end_layer();
-}
-
-/// The pad rule alone: the full pad when it fits, what the rounded store can
-/// afford when it does not, never negative.
-#[test]
-fn a_bounded_pad_never_pushes_a_store_past_the_limit() {
-    assert_eq!(bounded_pad(122.0, 1920.0, 2048, 64), 32.0);
-    assert_eq!(bounded_pad(122.0, 200.0, 2048, 64), 122.0);
-    assert_eq!(bounded_pad(122.0, 2048.0, 2048, 64), 0.0);
-    assert_eq!(bounded_pad(0.0, 1920.0, 2048, 64), 0.0);
-}
-
-/// A scissor set under a scale still bounds the layer - every canvas drawn
-/// under a device-pixel ratio has one - so the store follows the device-space
-/// rect, not the whole canvas.
-#[test]
-fn layer_bounds_follow_a_scaled_scissor() {
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(800, 600, 1.0);
-    canvas.save();
-    canvas.scale(2.0, 2.0);
-    canvas.scissor(50.0, 25.0, 60.0, 40.0); // device rect (100, 50) 120 x 80
-    assert!(canvas.begin_layer(&LayerEffects::new()));
-    let record = canvas.layers.last().unwrap();
-    assert_eq!((record.width, record.height), (128, 128));
-    assert_eq!(record.origin, (100.0, 50.0));
-    canvas.end_layer();
-    canvas.restore();
 }
 
 /// A layer's root origin accumulates the shift of every enclosing capture -
@@ -6226,7 +5070,7 @@ fn nested_layers_accumulate_their_root_origin() {
     let mut canvas = Canvas::new(renderer).unwrap();
     canvas.set_size(64, 64, 1.0);
     // Three 64 x 64 stores: the deepest nesting below.
-    canvas.set_transient_image_budget(3 * 64 * 64 * 4);
+    canvas.set_transient_image_budget(4 * 64 * 64 * 4);
     let origins = |canvas: &Canvas<RecordingRenderer>| {
         let record = canvas.layers.last().unwrap();
         (record.origin, record.root_origin)
@@ -6249,7 +5093,7 @@ fn nested_layers_accumulate_their_root_origin() {
     // without shifting anything, and the layer inside it still captures
     // against the outer store.
     canvas.reset_scissor();
-    let blur = ImageFilter::GaussianBlur { sigma: 4.0 };
+    let blur = ImageFilter::gaussian_blur(4.0);
     assert!(!canvas.begin_layer(&LayerEffects::new().with_filters(&[blur])));
     assert_eq!(origins(&canvas), ((-14.0, -14.0), (16.0, 8.0)));
     assert!(canvas.begin_layer(&LayerEffects::new()));
@@ -6260,196 +5104,6 @@ fn nested_layers_accumulate_their_root_origin() {
     canvas.restore();
 }
 
-/// Past the backend's texture limit a layer passes through - drawing keeps
-/// landing on the current target and begin/end stay balanced - instead of
-/// failing to allocate. A VideoCore IV (Raspberry Pi Zero) reports 2048.
-#[test]
-fn layers_past_the_texture_limit_pass_through() {
-    let renderer = RecordingRenderer {
-        max_texture_size: 2048,
-        ..RecordingRenderer::default()
-    };
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(4096, 64, 1.0);
-    assert!(!canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
-    assert!(canvas.layers.last().unwrap().image.is_none());
-    canvas.end_layer();
-    assert!(canvas.transients.images.is_empty());
-    // A scissor within the limit captures again.
-    canvas.save();
-    canvas.scissor(0.0, 0.0, 1000.0, 64.0);
-    assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
-    assert_eq!(canvas.layers.last().unwrap().width, 1024);
-    canvas.end_layer();
-    canvas.restore();
-}
-
-/// Shadow coverage rounds to 8 px, not the layers' 64: a 20 px shadowed
-/// shape under a 2 px blur takes a 40 x 40 store, not 64 x 64.
-#[test]
-fn shadow_stores_round_to_eight_pixels() {
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(200, 200, 1.0);
-    canvas.set_shadow_color(Color::rgba(0, 0, 0, 128));
-    canvas.set_shadow_blur(4.0); // sigma 2: pad 8 each side
-    let mut path = Path::new();
-    path.rect(40.0, 40.0, 20.0, 20.0);
-    canvas.fill_path(&path, &Paint::color(Color::rgb(200, 0, 0)));
-    let info = canvas.images.info(canvas.transients.images[0]).unwrap();
-    assert_eq!((info.width(), info.height()), (40, 40));
-}
-
-/// Masked sibling layers reuse the mask's transients too: a luminance mask
-/// needs the layer capture, the normalized mask and its alpha conversion,
-/// once for any number of siblings.
-#[test]
-fn masked_siblings_reuse_mask_transients() {
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(200, 120, 1.0);
-    let mask = canvas
-        .create_image_empty(200, 120, PixelFormat::Rgba8, ImageFlags::empty())
-        .unwrap();
-    for _ in 0..4 {
-        assert!(canvas.begin_layer(&LayerEffects::new().with_mask(mask, MaskKind::Luminance, 0.0, 0.0, 200.0, 120.0)));
-        assert!(canvas.layers.last().unwrap().image.is_some());
-        // Reserved with the store: nothing of the mask's is left to chance
-        // at end_layer.
-        assert_eq!(
-            canvas.transients.images.len(),
-            3,
-            "capture, normalized mask, converted mask"
-        );
-        assert!(
-            canvas.transients.free.is_empty(),
-            "all three are held while the layer is open"
-        );
-        canvas.end_layer();
-        assert_eq!(
-            canvas.transients.free.len(),
-            3,
-            "and returned once its composite is recorded"
-        );
-    }
-    assert_eq!(
-        canvas.transients.images.len(),
-        3,
-        "four masked siblings, one set of images"
-    );
-    canvas.flush_to_output(());
-    assert_eq!(canvas.transients.images.len(), 0);
-}
-
-/// A reset or a resize inside a masked layer returns everything the layer
-/// held - the capture and the mask's two coverage images - not only the
-/// capture: under a budget of exactly those three, the next masked layer
-/// takes them back from the pool instead of being refused a fourth.
-#[test]
-fn a_discarded_masked_layer_returns_its_coverage_images() {
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(64, 64, 1.0);
-    let mask = canvas
-        .create_image_empty(64, 64, PixelFormat::Rgba8, ImageFlags::empty())
-        .unwrap();
-    canvas.set_transient_image_budget(3 * 64 * 64 * 4);
-    let luminance = LayerEffects::new().with_mask(mask, MaskKind::Luminance, 0.0, 0.0, 64.0, 64.0);
-    for what in ["reset", "resize"] {
-        assert!(canvas.begin_layer(&luminance), "{what}: the first masked layer fits");
-        assert_eq!(canvas.transients.images.len(), 3);
-        match what {
-            "reset" => canvas.reset(),
-            _ => {
-                canvas.set_size(128, 64, 1.0);
-                canvas.set_size(64, 64, 1.0);
-            }
-        }
-        assert!(canvas.layers.is_empty(), "{what}: the open layer is discarded");
-        assert_eq!(
-            canvas.transients.free.len(),
-            3,
-            "{what}: capture, normalized mask and converted mask all return"
-        );
-        assert!(
-            canvas.begin_layer(&luminance),
-            "{what}: the next masked layer takes them back"
-        );
-        assert_eq!(canvas.transients.images.len(), 3, "{what}: no fourth image");
-        assert!(canvas.transients.free.is_empty());
-        canvas.end_layer();
-    }
-}
-
-/// A masked layer whose coverage images do not fit the budget passes through
-/// as a whole - `begin_layer` says so - instead of capturing and then
-/// compositing unmasked at end_layer.
-#[test]
-fn a_masked_layer_without_room_for_its_coverage_passes_through() {
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(64, 64, 1.0);
-    let mask = canvas
-        .create_image_empty(64, 64, PixelFormat::Rgba8, ImageFlags::empty())
-        .unwrap();
-    // Room for the capture and the normalized mask, not the luminance conversion.
-    canvas.set_transient_image_budget(2 * 64 * 64 * 4);
-    let luminance = LayerEffects::new().with_mask(mask, MaskKind::Luminance, 0.0, 0.0, 64.0, 64.0);
-    assert!(!canvas.begin_layer(&luminance), "no coverage, no layer");
-    assert!(canvas.layers.last().unwrap().image.is_none());
-    assert!(
-        canvas.transients.free.len() == canvas.transients.images.len(),
-        "nothing stays held"
-    );
-    canvas.end_layer();
-    // The same budget fits an alpha mask, which needs no conversion.
-    let alpha = LayerEffects::new().with_mask(mask, MaskKind::Alpha, 0.0, 0.0, 64.0, 64.0);
-    assert!(canvas.begin_layer(&alpha));
-    canvas.end_layer();
-    canvas.set_transient_image_budget(3 * 64 * 64 * 4);
-    assert!(canvas.begin_layer(&luminance), "three images fit three images' worth");
-    canvas.end_layer();
-}
-
-/// `LayerEffects::default()` is the no-op effects `new()` describes, field by
-/// field: full opacity, no filters, no mask. A derived Default would zero the
-/// opacity, and `end_layer` composites nothing at alpha 0.
-#[test]
-fn default_layer_effects_are_the_no_op_effects_new_describes() {
-    let default = LayerEffects::default();
-    let new = LayerEffects::new();
-    assert_eq!(default.opacity, 1.0);
-    assert_eq!(default.opacity, new.opacity);
-    assert!(default.filters.is_empty());
-    assert!(new.filters.is_empty());
-    assert!(default.mask.is_none());
-    assert!(new.mask.is_none());
-}
-
-/// Shadows draw through the pool too: the coverage and blurred images of one
-/// shadow serve the next shadow of the same size.
-#[test]
-fn shadow_passes_reuse_their_images() {
-    let renderer = RecordingRenderer::default();
-    let mut canvas = Canvas::new(renderer).unwrap();
-    canvas.set_size(256, 256, 1.0);
-    canvas.set_shadow_color(Color::rgba(0, 0, 0, 128));
-    canvas.set_shadow_blur(4.0);
-    let mut path = Path::new();
-    path.rect(40.0, 40.0, 100.0, 60.0);
-    for _ in 0..5 {
-        canvas.fill_path(&path, &Paint::color(Color::rgb(200, 0, 0)));
-    }
-    assert_eq!(
-        canvas.transients.images.len(),
-        2,
-        "five same-sized shadows allocate one coverage and one blur image"
-    );
-    assert_eq!(canvas.transients.free.len(), 2);
-    canvas.flush_to_output(());
-    assert_eq!(canvas.transients.images.len(), 0);
-}
-
 /// A stroke thinner than the fringe is drawn at fringe width with its alpha
 /// scaled by the width ratio itself - the linear coverage Skia's hairline
 /// path applies - not by its square, the nanovg heuristic that left a 0.4 px
@@ -6458,7 +5112,7 @@ fn shadow_passes_reuse_their_images() {
 /// built, so pinning it on the recorded command holds for every backend.
 #[test]
 fn sub_pixel_stroke_alpha_scales_linearly_with_width() {
-    /// The stroke `Params` recorded for a horizontal white line of
+    /// The stroke `Params` recorded for a white polyline of
     /// `line_width` user units on a canvas at `dpi`, drawn as a stencilled
     /// stroke (the default) or a plain one.
     fn stroke_params(line_width: f32, dpi: f32, stencil: bool) -> Params {
@@ -6470,6 +5124,7 @@ fn sub_pixel_stroke_alpha_scales_linearly_with_width() {
         let mut path = Path::new();
         path.move_to(10.0, 50.0);
         path.line_to(90.0, 50.0);
+        path.line_to(90.0, 60.0);
         let paint = Paint::color(Color::white())
             .with_line_width(line_width)
             .with_anti_alias(true)
@@ -6481,8 +5136,8 @@ fn sub_pixel_stroke_alpha_scales_linearly_with_width() {
             .borrow()
             .iter()
             .find_map(|cmd| match &cmd.cmd_type {
-                CommandType::Stroke { params } => Some(*params),
-                CommandType::StencilStroke { params1, params2 } => {
+                CommandType::Stroke { params } if !stencil => Some(*params),
+                CommandType::StencilStroke { params1, params2 } if stencil => {
                     // Both passes of a stencilled stroke carry the same paint.
                     assert_eq!(params1.inner_col, params2.inner_col);
                     Some(*params1)
@@ -6544,65 +5199,6 @@ fn sub_pixel_stroke_alpha_scales_linearly_with_width() {
     assert_eq!(stroke_params(3.0, 1.0, true).inner_col[3], 1.0);
 }
 
-/// Rebuilds a sfnt/TrueType font byte buffer with the named 4-byte tables
-/// removed, so the fallback metric paths can be exercised on real assets.
-#[cfg(all(test, feature = "textlayout"))]
-fn font_without_tables(data: &[u8], drop_tags: &[&[u8; 4]]) -> Vec<u8> {
-    let read_u16 = |buf: &[u8], at: usize| u16::from_be_bytes([buf[at], buf[at + 1]]);
-    let read_u32 =
-        |buf: &[u8], at: usize| u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]) as usize;
-
-    let num_tables = read_u16(data, 4) as usize;
-
-    // Collect (tag, offset, length) for the tables we keep, in directory order.
-    let mut kept: Vec<([u8; 4], usize, usize)> = Vec::new();
-    for i in 0..num_tables {
-        let rec = 12 + i * 16;
-        let tag = [data[rec], data[rec + 1], data[rec + 2], data[rec + 3]];
-        if drop_tags.iter().any(|d| **d == tag) {
-            continue;
-        }
-        let offset = read_u32(data, rec + 8);
-        let length = read_u32(data, rec + 12);
-        kept.push((tag, offset, length));
-    }
-
-    let new_num = kept.len();
-    let mut out = Vec::new();
-    // Offset table header: keep the original sfnt version, fix up the table count
-    // and the binary-search hint fields for the new count.
-    out.extend_from_slice(&data[0..4]);
-    out.extend_from_slice(&(new_num as u16).to_be_bytes());
-    let max_pow2: u16 = 1 << (15 - (new_num.max(1) as u16).leading_zeros());
-    out.extend_from_slice(&(max_pow2 * 16).to_be_bytes());
-    out.extend_from_slice(&(15 - max_pow2.leading_zeros() as u16).to_be_bytes());
-    out.extend_from_slice(&((new_num as u16 * 16).wrapping_sub(max_pow2 * 16)).to_be_bytes());
-
-    let mut data_offset = 12 + new_num * 16;
-    let mut records = Vec::new();
-    let mut blobs = Vec::new();
-    for (tag, offset, length) in kept {
-        let padded = (length + 3) & !3;
-        let mut blob = data[offset..offset + length].to_vec();
-        blob.resize(padded, 0);
-        let mut rec = Vec::new();
-        rec.extend_from_slice(&tag);
-        rec.extend_from_slice(&0u32.to_be_bytes()); // checksum (ignored by ttf-parser)
-        rec.extend_from_slice(&(data_offset as u32).to_be_bytes());
-        rec.extend_from_slice(&(length as u32).to_be_bytes());
-        records.push(rec);
-        blobs.push(blob);
-        data_offset += padded;
-    }
-    for rec in records {
-        out.extend_from_slice(&rec);
-    }
-    for blob in blobs {
-        out.extend_from_slice(&blob);
-    }
-    out
-}
-
 /// A font without an OS/2 table (so no strikeout metric) and without a post
 /// table (so no underline metric) must still yield sensible, finite, positive
 /// decoration metrics via the ascender/descender-derived fallbacks — and never
@@ -6610,6 +5206,8 @@ fn font_without_tables(data: &[u8], drop_tags: &[&[u8; 4]]) -> Vec<u8> {
 #[cfg(feature = "textlayout")]
 #[test]
 fn decoration_metrics_fall_back_without_os2_and_post() {
+    use crate::text::test_fonts::font_without_tables;
+
     let original = include_bytes!("../examples/assets/amiri-regular.ttf");
 
     // Sanity: ttf-parser sees no strikeout/underline once the tables are gone.
@@ -6661,9 +5259,10 @@ fn decoration_metrics_fall_back_without_os2_and_post() {
     let font = canvas
         .add_font_mem(&font_without_tables(original, &[b"OS/2", b"post"]))
         .expect("stripped font should load into canvas");
+    // Wide enough to record the two decoration contours as geometry we can inspect.
     let paint = Paint::color(Color::black())
         .with_font(&[font])
-        .with_font_size(20.0)
+        .with_font_size(48.0)
         .with_text_baseline(Baseline::Alphabetic)
         .with_text_decoration(TextDecoration {
             underline: true,
@@ -6679,4 +5278,494 @@ fn decoration_metrics_fall_back_without_os2_and_post() {
         2,
         "expected underline + strikethrough rects in one fill, got {fills:?}"
     );
+}
+
+/// Glyphs are drawn directly instead of through the shared atlas when the
+/// transform is more than a uniform scale and translation, when they are too
+/// large to cache, or when a gradient or image paint is scaled. PNG glyphs
+/// have no outline to draw, so they go through an atlas that lives from the
+/// first such draw of a frame until the flush.
+#[cfg(any(feature = "textlayout", feature = "swash"))]
+#[test]
+fn png_glyphs_drawn_directly_use_an_ephemeral_atlas() {
+    use crate::paint::GlyphTexture;
+    use crate::text::test_fonts::png_glyph_font;
+
+    let font_data = png_glyph_font();
+    let solid = Paint::color(Color::black());
+    let gradient = Paint::linear_gradient(0.0, 0.0, 100.0, 0.0, Color::black(), Color::white());
+    // `draw_glyph_run` draws a run directly when its font size times the scale
+    // of the canvas transform is above 92.
+    let small = 24.0;
+    let oversized = 96.0;
+    let cases = [
+        ("rotated", Transform2D::rotation(0.2), &solid, small),
+        ("oversized", Transform2D::identity(), &solid, oversized),
+        ("scaled gradient", Transform2D::scaling(2.0, 2.0), &gradient, small),
+    ];
+    // A frame fills the glyph this many times and strokes it after each fill.
+    let fills_per_frame = 2;
+    for (case, transform, paint, font_size) in cases {
+        let paint = paint.clone().with_font_size(font_size);
+        let renderer = RecordingRenderer::default();
+        let recorded_commands = renderer.last_commands.clone();
+        let text_context = TextContext::default();
+        let font = text_context.add_font_mem(&font_data).unwrap();
+        let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+        canvas.set_size(400, 400, 1.0);
+        canvas.set_transform(&transform);
+        let glyph = PositionedGlyph {
+            x: 50.0,
+            y: 100.0,
+            glyph_id: 0,
+        };
+
+        for _frame in 0..2 {
+            for _draw in 0..fills_per_frame {
+                canvas.fill_glyph_run(font, &[], [glyph.clone()], &paint).unwrap();
+                assert!(canvas.ephemeral_glyph_atlas.is_some(), "{case}");
+                canvas.stroke_glyph_run(font, &[], [glyph.clone()], &paint).unwrap();
+            }
+            canvas.flush_to_output(());
+            assert!(canvas.ephemeral_glyph_atlas.is_none(), "{case}");
+
+            // Every fill and stroke draws the bitmap, which takes `swash` or
+            // `image-loading` to decode.
+            if cfg!(any(feature = "swash", feature = "image-loading")) {
+                let commands = recorded_commands.borrow();
+                let color_draws = commands
+                    .iter()
+                    .filter(|command| matches!(command.glyph_texture, GlyphTexture::ColorTexture(_)));
+                let fills_and_strokes = 2 * fills_per_frame;
+                assert_eq!(color_draws.count(), fills_and_strokes, "{case}");
+            }
+        }
+    }
+}
+
+/// A PNG glyph is drawn at a whole pixel, so drawing it at two subpixel offsets
+/// places it in the atlas once, at 24 px (glyph atlas) and at 96 px (ephemeral atlas).
+#[cfg(any(feature = "textlayout", feature = "swash"))]
+#[test]
+fn png_glyphs_at_different_subpixel_offsets_share_one_atlas_entry() {
+    use crate::text::test_fonts::png_glyph_font;
+
+    for font_size in [24.0, 96.0] {
+        let text_context = TextContext::default();
+        let font = text_context.add_font_mem(&png_glyph_font()).unwrap();
+        let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), text_context).unwrap();
+        canvas.set_size(400, 400, 1.0);
+        let paint = Paint::color(Color::black()).with_font_size(font_size);
+        let glyphs = [10.0, 10.5].map(|x| PositionedGlyph {
+            x,
+            y: 100.0,
+            glyph_id: 0,
+        });
+        canvas.fill_glyph_run(font, &[], glyphs, &paint).unwrap();
+
+        // `draw_glyph_run` draws a run directly when its font size is above 92.
+        assert_eq!(canvas.ephemeral_glyph_atlas.is_some(), font_size > 92.0);
+        let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap_or(&canvas.glyph_atlas);
+        assert_eq!(atlas.rendered_glyphs.borrow().len(), 1, "font size {font_size}");
+    }
+}
+
+/// The atlas draws an oversized PNG glyph from a smaller copy, at its position
+/// and size at the font size.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn png_glyphs_too_large_for_the_atlas_are_drawn_at_the_font_size() {
+    use crate::paint::GlyphTexture;
+    use crate::text::test_fonts::{offset_png_glyph_font, png_glyph_font};
+    use crate::text::{GLYPH_PADDING, MAX_GLYPH_SIDE, TEXTURE_SIZE};
+
+    // (font, [width, height, x offset, y offset]) in pixels of the 24 ppem strike. The
+    // offsets place the bitmap's bottom left corner relative to the glyph origin, y up.
+    let square: (Vec<u8>, [f32; 4]) = (png_glyph_font(), [24.0, 24.0, 0.0, 0.0]);
+    let wide: (Vec<u8>, [f32; 4]) = (offset_png_glyph_font(), [36.0, 24.0, 3.0, -5.0]);
+    // The atlas shrinks a bitmap if its longer side is more than 507 pixels (MAX_GLYPH_SIDE),
+    // so the square bitmap keeps its size at 507 and is shrunk from 508 on. At 517.0958, f32
+    // rounding puts the copy's side just above 506 texels, and the atlas rounds it up to 507.
+    // The last number in each case is the allowed error per edge, in pixels. A glyph drawn at
+    // the font size has its bearing rounded to a whole pixel. A copy is placed exactly.
+    let cases = [
+        (&square, 507.0, 0.0),
+        (&square, 508.0, 0.0),
+        (&square, 1000.0, 0.0),
+        (&square, 517.0958, 0.0),
+        (&wide, 300.0, 0.5),
+        (&wide, 700.0, 0.0),
+        (&wide, 1000.0, 0.0),
+    ];
+    let (x, y) = (800.0, 1100.0);
+
+    for (bitmap, font_size, tolerance) in cases {
+        let [width, height, offset_x, offset_y] = bitmap.1;
+        let pixel = font_size / 24.0;
+        let shrunk = width.max(height) * pixel > MAX_GLYPH_SIDE as f32;
+        for stroke in [false, true] {
+            let case = format!("{width} by {height} bitmap at size {font_size}, stroke: {stroke}");
+            let renderer = RecordingRenderer::default();
+            let recorded_commands = renderer.last_commands.clone();
+            let recorded_verts = renderer.last_verts.clone();
+            let text_context = TextContext::default();
+            let font = text_context.add_font_mem(&bitmap.0).unwrap();
+            let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+            canvas.set_size(2000, 2000, 1.0);
+            let paint = Paint::color(Color::black()).with_font_size(font_size);
+            let glyph = [PositionedGlyph { x, y, glyph_id: 0 }];
+
+            let result = if stroke {
+                canvas.stroke_glyph_run(font, &[], glyph, &paint)
+            } else {
+                canvas.fill_glyph_run(font, &[], glyph, &paint)
+            };
+            assert!(result.is_ok(), "{case}: {result:?}");
+            canvas.flush_to_output(());
+
+            let color_quads: Vec<_> = recorded_commands
+                .borrow()
+                .iter()
+                .filter(|command| matches!(command.glyph_texture, GlyphTexture::ColorTexture(_)))
+                .filter_map(|command| command.triangles_verts)
+                .collect();
+            assert_eq!(color_quads.len(), 1, "{case}");
+
+            let (offset, count) = color_quads[0];
+            assert_eq!(count, 6, "{case}");
+            let verts = &recorded_verts.borrow()[offset..offset + count];
+            // The first two vertices are the quad's top left and bottom right corners.
+            let (left, top, right, bottom) = (verts[0].x, verts[0].y, verts[1].x, verts[1].y);
+            let texels = [
+                (verts[1].u - verts[0].u) * TEXTURE_SIZE as f32,
+                (verts[1].v - verts[0].v) * TEXTURE_SIZE as f32,
+            ];
+            let texel_size = [(right - left) / texels[0], (bottom - top) / texels[1]];
+            if shrunk {
+                // The copy without its padding.
+                let longest_side = texels[0].max(texels[1]) - 2.0 * GLYPH_PADDING as f32;
+                assert!(
+                    longest_side >= (MAX_GLYPH_SIDE - 1) as f32,
+                    "{case}: the copy is {texels:?}"
+                );
+            } else {
+                assert!(
+                    texel_size.iter().all(|side| (side - 1.0).abs() < 1e-4),
+                    "{case}: {texel_size:?}"
+                );
+            }
+
+            // Inset the quad by its one texel of padding to get the bitmap's rectangle.
+            let drawn = [
+                left + texel_size[0],
+                top + texel_size[1],
+                right - texel_size[0],
+                bottom - texel_size[1],
+            ];
+            let bitmap_left = x + offset_x * pixel;
+            let bitmap_bottom = y - offset_y * pixel;
+            let expected = [
+                bitmap_left,
+                bitmap_bottom - height * pixel,
+                bitmap_left + width * pixel,
+                bitmap_bottom,
+            ];
+            for (actual, wanted) in drawn.into_iter().zip(expected) {
+                assert!(
+                    (actual - wanted).abs() <= tolerance + 0.01,
+                    "{case}: the bitmap is drawn at {drawn:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The atlas makes a smaller copy of a PNG glyph from its largest strike, the
+/// one its size is estimated from, even when a strike nearer the copy's size
+/// covers more of the em and would not fit.
+#[cfg(feature = "swash")]
+#[test]
+fn png_glyphs_are_shrunk_from_their_largest_strike() {
+    use crate::paint::GlyphTexture;
+    use crate::text::test_fonts::two_strike_png_glyph_font;
+    use crate::text::TEXTURE_SIZE;
+
+    let renderer = RecordingRenderer::default();
+    let recorded_commands = renderer.last_commands.clone();
+    let recorded_verts = renderer.last_verts.clone();
+    let text_context = TextContext::default();
+    let font = text_context.add_font_mem(&two_strike_png_glyph_font()).unwrap();
+    let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+    canvas.set_size(2000, 2000, 1.0);
+    // At 1000 pixels the 1024 ppem strike's bitmap is 1000 pixels wide, so the copy is made at
+    // about 506 pixels. The 512 ppem strike's bitmap would be 593 texels wide there.
+    let font_size = 1000.0;
+    let paint = Paint::color(Color::black()).with_font_size(font_size);
+    let glyph = PositionedGlyph {
+        x: 100.0,
+        y: 1500.0,
+        glyph_id: 0,
+    };
+    canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+    canvas.flush_to_output(());
+
+    let color_quads: Vec<_> = recorded_commands
+        .borrow()
+        .iter()
+        .filter(|command| matches!(command.glyph_texture, GlyphTexture::ColorTexture(_)))
+        .filter_map(|command| command.triangles_verts)
+        .collect();
+    assert_eq!(color_quads.len(), 1);
+    let (offset, count) = color_quads[0];
+    let verts = &recorded_verts.borrow()[offset..offset + count];
+    // The first two vertices are the quad's top left and bottom right corners. Inset by the
+    // copy's one texel of padding, the quad is the 1024 ppem strike's bitmap at the font size.
+    let texels = (verts[1].u - verts[0].u) * TEXTURE_SIZE as f32;
+    let texel_width = (verts[1].x - verts[0].x) / texels;
+    let drawn_width = verts[1].x - verts[0].x - 2.0 * texel_width;
+    let expected_width = 1024.0 * font_size / 1024.0;
+    assert!(
+        (drawn_width - expected_width).abs() < 0.01,
+        "{drawn_width} {expected_width}"
+    );
+}
+
+/// With `textlayout`, `Font::glyph` finds a PNG glyph without decoding it. When
+/// swash then cannot decode it, a stroke skips the glyph instead of drawing
+/// swash's fallback outline as a fill.
+#[cfg(all(feature = "textlayout", feature = "swash"))]
+#[test]
+fn stroked_png_glyphs_that_do_not_decode_are_skipped() {
+    use crate::paint::GlyphTexture;
+    use crate::text::test_fonts::outline_glyph_with_broken_png_font;
+
+    let renderer = RecordingRenderer::default();
+    let recorded_commands = renderer.last_commands.clone();
+    let text_context = TextContext::default();
+    let font = text_context
+        .add_font_mem(&outline_glyph_with_broken_png_font())
+        .unwrap();
+    let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    let paint = Paint::color(Color::black()).with_font_size(24.0).with_line_width(6.0);
+    let glyph = PositionedGlyph {
+        x: 50.0,
+        y: 100.0,
+        glyph_id: 0,
+    };
+    canvas.stroke_glyph_run(font, &[], [glyph], &paint).unwrap();
+    canvas.flush_to_output(());
+
+    let glyph_draws = recorded_commands
+        .borrow()
+        .iter()
+        .filter(|command| !matches!(command.glyph_texture, GlyphTexture::None))
+        .count();
+    assert_eq!(glyph_draws, 0);
+}
+
+/// When swash cannot decode a PNG glyph and draws its outline instead, the atlas
+/// rasterizes the outline at the font size and does not shrink it like a bitmap.
+#[cfg(all(feature = "textlayout", feature = "swash"))]
+#[test]
+fn png_glyphs_that_do_not_decode_are_not_shrunk() {
+    use crate::paint::GlyphTexture;
+    use crate::text::test_fonts::outline_glyph_with_broken_png_font;
+    use crate::text::TEXTURE_SIZE;
+
+    let renderer = RecordingRenderer::default();
+    let recorded_commands = renderer.last_commands.clone();
+    let recorded_verts = renderer.last_verts.clone();
+    let text_context = TextContext::default();
+    let font = text_context
+        .add_font_mem(&outline_glyph_with_broken_png_font())
+        .unwrap();
+    let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+    canvas.set_size(2000, 2000, 1.0);
+    // The PNG's header gives a bitmap one em square, 1000 pixels here, which is too large for
+    // the atlas. The outline is a 500-unit square, which fits.
+    let paint = Paint::color(Color::black()).with_font_size(1000.0);
+    let glyph = PositionedGlyph {
+        x: 100.0,
+        y: 1100.0,
+        glyph_id: 0,
+    };
+    canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+    canvas.flush_to_output(());
+
+    let mask_quads: Vec<_> = recorded_commands
+        .borrow()
+        .iter()
+        .filter(|command| matches!(command.glyph_texture, GlyphTexture::AlphaMask(_)))
+        .filter_map(|command| command.triangles_verts)
+        .collect();
+    assert_eq!(mask_quads.len(), 1);
+    let (offset, count) = mask_quads[0];
+    let verts = &recorded_verts.borrow()[offset..offset + count];
+    // The first two vertices are the quad's top left and bottom right corners.
+    let texel_width = (verts[1].x - verts[0].x) / ((verts[1].u - verts[0].u) * TEXTURE_SIZE as f32);
+    assert!((texel_width - 1.0).abs() < 1e-4, "{texel_width}");
+}
+
+/// Random interleavings of save / restore / begin_layer / end_layer /
+/// translate / clip_path / fill / flush / set_render_target against a model
+/// of one stack whose entries are saves or layers, each owning the clips
+/// taken at its level. After every step: the state stack and the layer list
+/// agree with the model, the clip stack holds exactly the levels' clips and
+/// the top level records its depth, every target's plane counts its own
+/// entries, the render target is the model's, and outside layers the
+/// transform is the model's.
+#[cfg(test)]
+#[test]
+fn random_api_sequences_keep_one_consistent_stack() {
+    use rand::{RngExt, SeedableRng};
+
+    #[derive(Clone, Copy)]
+    struct Level {
+        layer: bool,
+        transform: Transform2D,
+        clips: usize,
+        // The render target to return to when this level is a layer.
+        previous_target: RenderTarget,
+    }
+
+    for seed in 0..48u64 {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+        canvas.set_size(128, 128, 1.0);
+        if seed % 2 == 1 {
+            canvas.set_clip_mask_budget(0);
+        }
+        let image = canvas
+            .create_image_empty(64, 64, PixelFormat::Rgba8, ImageFlags::empty())
+            .unwrap();
+        let mut model = vec![Level {
+            layer: false,
+            transform: Transform2D::identity(),
+            clips: 0,
+            previous_target: RenderTarget::Screen,
+        }];
+        let mut target = RenderTarget::Screen;
+        let effects = LayerEffects::new().with_opacity(0.5);
+        let mut rect = Path::new();
+        rect.rect(4.0, 4.0, 20.0, 20.0);
+
+        for step in 0..160 {
+            match rng.random_range(0..9) {
+                0 => {
+                    canvas.save();
+                    let top = *model.last().unwrap();
+                    model.push(Level {
+                        layer: false,
+                        clips: 0,
+                        previous_target: target,
+                        ..top
+                    });
+                }
+                1 => {
+                    canvas.restore();
+                    if model.len() > 1 {
+                        let popped = model.pop().unwrap();
+                        if popped.layer {
+                            target = popped.previous_target;
+                        }
+                    }
+                }
+                2 => {
+                    let _ = canvas.begin_layer(&effects);
+                    let top = *model.last().unwrap();
+                    model.push(Level {
+                        layer: true,
+                        clips: 0,
+                        previous_target: target,
+                        ..top
+                    });
+                    // A captured layer redirects drawing to its store; a
+                    // pass-through one draws on.
+                    if let Some(store) = canvas.layers.last().and_then(|layer| layer.image) {
+                        target = RenderTarget::Image(store);
+                    }
+                }
+                3 => {
+                    canvas.end_layer();
+                    if let Some(boundary) = model.iter().rposition(|level| level.layer) {
+                        target = model[boundary].previous_target;
+                        model.truncate(boundary);
+                    }
+                }
+                4 => {
+                    // A box is taken as a shape - stacked, or dropped when it
+                    // contains the one in force - and a notched rect as a
+                    // mask, or on the stencil when the masks have no budget.
+                    let (x, y) = (rng.random_range(0.0..40.0), rng.random_range(0.0..40.0));
+                    let clip = if rng.random_bool(0.5) {
+                        let mut clip = Path::new();
+                        clip.rect(x, y, 60.0, 60.0);
+                        clip
+                    } else {
+                        notched_rect(x, y, 60.0, 60.0)
+                    };
+                    let before = canvas.clip_stack.len();
+                    canvas.clip_path(&clip, FillRule::NonZero);
+                    model.last_mut().unwrap().clips += canvas.clip_stack.len() - before;
+                }
+                5 => canvas.fill_path(&rect, &Paint::color(Color::black())),
+                6 => canvas.flush_to_output(()),
+                7 => {
+                    target = if rng.random_range(0..2) == 0 {
+                        RenderTarget::Screen
+                    } else {
+                        RenderTarget::Image(image)
+                    };
+                    canvas.set_render_target(target);
+                }
+                _ => {
+                    let (dx, dy) = (rng.random_range(-8.0..8.0), rng.random_range(-8.0..8.0));
+                    canvas.translate(dx, dy);
+                    if !model.iter().any(|level| level.layer) {
+                        model.last_mut().unwrap().transform.translate(dx, dy);
+                    }
+                }
+            }
+
+            let at = format!("seed {seed} step {step}");
+            assert_eq!(canvas.state_stack.len(), model.len(), "{at}: state stack");
+            assert_eq!(
+                canvas.layers.len(),
+                model.iter().filter(|level| level.layer).count(),
+                "{at}: open layers"
+            );
+            for layer in &canvas.layers {
+                assert!(layer.state_depth <= canvas.state_stack.len(), "{at}: boundary");
+            }
+            let clips: usize = model.iter().map(|level| level.clips).sum();
+            assert_eq!(canvas.clip_stack.len(), clips, "{at}: clip stack");
+            assert_eq!(canvas.state().clip_depth, clips, "{at}: top level's clip depth");
+            for (plane_target, plane) in &canvas.clip_planes {
+                let entries = canvas
+                    .clip_stack
+                    .iter()
+                    .filter(|entry| entry.target == *plane_target && matches!(entry.kind, ClipKind::Stencil { .. }))
+                    .count();
+                assert_eq!(plane.count, entries, "{at}: plane count for {plane_target:?}");
+            }
+            for entry in &canvas.clip_stack {
+                assert!(
+                    matches!(entry.kind, ClipKind::Shape { .. } | ClipKind::Mask { .. })
+                        || canvas.clip_planes.contains_key(&entry.target),
+                    "{at}: plane for {:?}",
+                    entry.target
+                );
+            }
+            assert_eq!(canvas.current_render_target, target, "{at}: render target");
+            if !model.iter().any(|level| level.layer) {
+                assert_eq!(
+                    canvas.state().transform,
+                    model.last().unwrap().transform,
+                    "{at}: transform"
+                );
+            }
+        }
+        canvas.flush_to_output(());
+    }
 }

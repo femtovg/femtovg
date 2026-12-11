@@ -39,7 +39,7 @@ fn run<W: WindowSurface + 'static>(
     let mut perf = PerfGraph::new();
 
     let svg_data = include_bytes!("assets/Ghostscript_Tiger.svg");
-    let tree = usvg::Tree::from_data(svg_data, &usvg::Options::default()).unwrap();
+    let tree = usvg::Tree::from_data(svg_data, &usvg::Options::default(), &usvg::Resolvers::default()).unwrap();
 
     let paths = render_svg(tree);
 

@@ -134,8 +134,8 @@ fn run<W: WindowSurface + 'static>(
                     let max_advance = Some(size.width as f32);
 
                     // Perform layout (including bidi resolution and shaping) with start alignment
+                    layout.set_alignment(Alignment::Start, AlignmentOptions::default());
                     layout.break_all_lines(max_advance);
-                    layout.align(Alignment::Start, AlignmentOptions::default());
 
                     // Iterate over laid out lines
                     for line in layout.lines() {
@@ -202,7 +202,7 @@ fn render_glyph_run<T: Renderer>(
         .builder(font_ref)
         .size(font_size)
         .hint(true)
-        .normalized_coords(normalized_coords)
+        .normalized_coords(normalized_coords.iter().map(|coord| coord.to_bits()))
         .build();
 
     // Iterates over the glyphs in the GlyphRun

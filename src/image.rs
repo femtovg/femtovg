@@ -34,7 +34,8 @@ bitflags! {
     /// Represents a set of flags that modify the behavior of an image.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct ImageFlags: u32 {
-        /// Generates mipmaps during the creation of the image.
+        /// Generates mipmaps when the image is created and after each update;
+        /// a minified draw then samples them half a level toward the larger one.
         const GENERATE_MIPMAPS = 1;
         /// Repeats the image in the X direction when rendered.
         const REPEAT_X = 1 << 1;
@@ -59,11 +60,11 @@ pub enum ImageSource<'a> {
     Rgba(ImgRef<'a, RGBA8>),
     /// Image source with 8-bit grayscale image format
     Gray(ImgRef<'a, Gray<u8>>),
-    /// Image source referencing a HTML image element (only available on `wasm32` target)
-    #[cfg(target_arch = "wasm32")]
+    /// Image source referencing a HTML image element (only available on `wasm32-unknown-unknown`)
+    #[cfg(wasm_unknown)]
     HtmlImageElement(&'a web_sys::HtmlImageElement),
-    /// Image source referencing a HTML canvas element (only available on `wasm32` target)
-    #[cfg(target_arch = "wasm32")]
+    /// Image source referencing a HTML canvas element (only available on `wasm32-unknown-unknown`)
+    #[cfg(wasm_unknown)]
     HtmlCanvasElement(&'a web_sys::HtmlCanvasElement),
 }
 
@@ -74,7 +75,7 @@ impl ImageSource<'_> {
             Self::Rgb(_) => PixelFormat::Rgb8,
             Self::Rgba(_) => PixelFormat::Rgba8,
             Self::Gray(_) => PixelFormat::Gray8,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(wasm_unknown)]
             Self::HtmlImageElement(_) | Self::HtmlCanvasElement(_) => PixelFormat::Rgba8,
         }
     }
@@ -85,9 +86,9 @@ impl ImageSource<'_> {
             Self::Rgb(imgref) => Size::new(imgref.width(), imgref.height()),
             Self::Rgba(imgref) => Size::new(imgref.width(), imgref.height()),
             Self::Gray(imgref) => Size::new(imgref.width(), imgref.height()),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(wasm_unknown)]
             Self::HtmlImageElement(element) => Size::new(element.width() as usize, element.height() as usize),
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(wasm_unknown)]
             Self::HtmlCanvasElement(element) => Size::new(element.width() as usize, element.height() as usize),
         }
     }
@@ -140,14 +141,14 @@ impl<'a> From<ImgRef<'a, Gray<u8>>> for ImageSource<'a> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(wasm_unknown)]
 impl<'a> From<&'a web_sys::HtmlImageElement> for ImageSource<'a> {
     fn from(src: &'a web_sys::HtmlImageElement) -> Self {
         Self::HtmlImageElement(src)
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(wasm_unknown)]
 impl<'a> From<&'a web_sys::HtmlCanvasElement> for ImageSource<'a> {
     fn from(src: &'a web_sys::HtmlCanvasElement) -> Self {
         Self::HtmlCanvasElement(src)
@@ -259,6 +260,28 @@ impl<T> ImageStore<T> {
         Ok(ImageId(self.0.insert((info, image))))
     }
 
+    /// [`Self::alloc`] followed by [`Self::update`] with `data` at the top left. If either fails,
+    /// no image is left in the store.
+    pub fn alloc_from<R: Renderer<Image = T>>(
+        &mut self,
+        renderer: &mut R,
+        info: ImageInfo,
+        data: ImageSource,
+    ) -> Result<ImageId, ErrorKind> {
+        data.check_update(&info, 0, 0)?;
+        if data.dimensions() == info.size() {
+            if let Some(image) = renderer.alloc_image_with(info, data)? {
+                return Ok(ImageId(self.0.insert((info, image))));
+            }
+        }
+        let id = self.alloc(renderer, info)?;
+        if let Err(err) = self.update(renderer, id, data, 0, 0) {
+            self.remove(renderer, id);
+            return Err(err);
+        }
+        Ok(id)
+    }
+
     pub fn register_native_texture<R: Renderer<Image = T>>(
         &mut self,
         renderer: &mut R,
@@ -288,8 +311,9 @@ impl<T> ImageStore<T> {
     ) -> Result<(), ErrorKind> {
         if let Some(old) = self.0.get_mut(id.0) {
             let new = renderer.alloc_image(info)?;
+            let previous = std::mem::replace(&mut old.1, new);
             old.0 = info;
-            old.1 = new;
+            renderer.delete_image(previous, id);
             Ok(())
         } else {
             Err(ErrorKind::ImageIdNotFound)
@@ -337,22 +361,121 @@ impl<T> ImageStore<T> {
     }
 }
 
+/// How [`ImageFilter::Blend`] combines a pixel of the image with the
+/// backdrop under it: the blend modes of the W3C Compositing and Blending
+/// specification, which SVG `feBlend`, CSS `mix-blend-mode` and Canvas 2D
+/// `globalCompositeOperation` share. The first twelve apply per color
+/// channel; the next four work on hue, saturation and luminosity as a whole.
+/// [`PlusLighter`](Self::PlusLighter) is the Compositing 2 operator CSS
+/// `mix-blend-mode` and Canvas 2D also accept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendMode {
+    /// The source color: `feBlend`'s default.
+    Normal,
+    /// `Cb * Cs`.
+    Multiply,
+    /// `Cb + Cs - Cb * Cs`.
+    Screen,
+    /// Multiplies or screens depending on the backdrop: hard light with the
+    /// two swapped.
+    Overlay,
+    /// The darker of the two.
+    Darken,
+    /// The lighter of the two.
+    Lighten,
+    /// Brightens the backdrop to reflect the source.
+    ColorDodge,
+    /// Darkens the backdrop to reflect the source.
+    ColorBurn,
+    /// Multiplies or screens depending on the source.
+    HardLight,
+    /// Darkens or lightens depending on the source, gently.
+    SoftLight,
+    /// `|Cb - Cs|`.
+    Difference,
+    /// `Cb + Cs - 2 * Cb * Cs`.
+    Exclusion,
+    /// The source's hue with the backdrop's saturation and luminosity.
+    Hue,
+    /// The source's saturation with the backdrop's hue and luminosity.
+    Saturation,
+    /// The source's hue and saturation with the backdrop's luminosity.
+    Color,
+    /// The source's luminosity with the backdrop's hue and saturation.
+    Luminosity,
+    /// `min(1, Cs + Cb)` on premultiplied color and alpha: Compositing 2's
+    /// `plus-lighter`, the same addition as [`CompositeOperation::Lighter`](crate::CompositeOperation::Lighter).
+    /// A layer with it composites with that operation and reads no backdrop.
+    PlusLighter,
+}
+
+impl BlendMode {
+    /// The mode's index in the shaders' blend function, in declaration order.
+    pub(crate) fn shader_index(self) -> f32 {
+        self as u8 as f32
+    }
+
+    /// Whether a layer with this mode needs the blend pass, which reads the
+    /// backdrop under it. `Normal` is plain source-over and `PlusLighter`
+    /// the `Lighter` composite operation, so neither does.
+    pub(crate) fn reads_backdrop(self) -> bool {
+        !matches!(self, Self::Normal | Self::PlusLighter)
+    }
+}
+
 /// Specifies the type of filter to apply to images with `crate::Canvas::filter_image`.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum ImageFilter {
-    /// Applies a Gaussian blur filter with the specified standard deviation.
+    /// Applies a Gaussian blur with a standard deviation per axis: the SVG
+    /// `feGaussianBlur` with its two-valued `stdDeviation`, so a motion
+    /// streak or a vertical glow blurs along one axis only.
+    /// [`gaussian_blur`](Self::gaussian_blur) is the isotropic blur of CSS
+    /// and Canvas `blur()`.
     ///
     /// One shader pass covers a standard deviation of at most 8 device
-    /// pixels: `Canvas::filter_image` clamps a larger one to 8, while
-    /// `Canvas::filter_image_chain`, a layer filter and a shadow blur split
-    /// it into passes that compose to the requested value (Gaussians add in
-    /// quadrature), up to a sigma of 128.
+    /// pixels on an axis: `Canvas::filter_image` clamps a larger one to 8,
+    /// while `Canvas::filter_image_chain`, a layer filter and a shadow blur
+    /// render it at a size halved along that axis until it fits one pass
+    /// and scale the result back up, up to a sigma of 512. Taps beyond the
+    /// image read transparent.
     GaussianBlur {
-        /// The standard deviation of the Gaussian blur filter, in device
-        /// pixels. Zero, negative or non-finite values leave the image
-        /// unchanged.
-        sigma: f32,
+        /// The standard deviation along x, in device pixels. Zero, negative
+        /// or non-finite values leave that axis unblurred.
+        sigma_x: f32,
+        /// The standard deviation along y, in device pixels, likewise.
+        sigma_y: f32,
+    },
+    /// Grows (dilate) or shrinks (erode) the opaque regions of an image by
+    /// a radius per axis, the SVG `feMorphology` primitive - a design tool's
+    /// shadow spread: each output pixel is the per-channel maximum (dilate)
+    /// or minimum (erode) of the premultiplied pixels within the radius
+    /// along x and along y, a rectangle of `2 rx + 1` by `2 ry + 1` pixels.
+    /// The radii are in device pixels and round to whole pixels, as Skia
+    /// rounds them (Gecko takes the ceiling); a radius that rounds to zero
+    /// leaves that axis alone, and both zero copies the image. Pixels beyond
+    /// the image read transparent, so an erosion eats into the border. One
+    /// shader pass covers a radius of at most 24 on an axis:
+    /// `Canvas::filter_image` clamps a larger one to 24, while a chain and a
+    /// layer filter run it as passes whose radii sum to it, which is exact.
+    Morphology {
+        /// The radius along x, in device pixels.
+        radius_x: f32,
+        /// The radius along y, in device pixels.
+        radius_y: f32,
+        /// Whether the opaque regions grow or shrink.
+        operator: MorphologyOperator,
+    },
+    /// Shifts the image by a device-pixel offset, the SVG `feOffset`
+    /// primitive: the output at (x, y) is the input at (x - dx, y - dy),
+    /// sampled bilinearly, and what shifts in from beyond the image is
+    /// transparent. A non-finite offset is zero, and a zero offset is the
+    /// copy it describes.
+    Offset {
+        /// The shift along x, in device pixels; positive moves content right.
+        dx: f32,
+        /// The shift along y, in device pixels; positive moves content down.
+        dy: f32,
     },
     /// Applies a 4x5 color matrix, the operation behind SVG `feColorMatrix` and
     /// the CSS/Canvas `filter` color functions (`grayscale`, `sepia`, ...).
@@ -424,6 +547,51 @@ pub enum ImageFilter {
     /// unpremultiplied sRGB color to linearRGB, for filtering an ordinary
     /// image the way a linearRGB SVG filter would.
     SrgbToLinearRgb,
+    /// Blends the image over a backdrop image: SVG `feBlend` with the image
+    /// as `in` and `backdrop` as `in2`. Both are premultiplied and the result
+    /// is the specification's `cs * (1 - ab) + cb * (1 - as) + as * ab *
+    /// B(Cb, Cs)`, so where the backdrop is transparent the image passes
+    /// through unchanged and where the image is transparent the backdrop
+    /// shows. The backdrop is placed at the rect `x, y, width, height` and is
+    /// transparent outside it: the rect is in the pixels of the image being
+    /// filtered for [`Canvas::filter_image_chain`](crate::Canvas::filter_image_chain),
+    /// and in root device space for a layer's filters, as a layer mask's rect
+    /// is. A blend is one shader pass over both images plus the draw that
+    /// places the backdrop; it needs its own scratch image, reserved with the
+    /// chain's.
+    Blend {
+        /// How the two combine.
+        mode: BlendMode,
+        /// The image under the filtered one (`in2`).
+        backdrop: ImageId,
+        /// Left edge of the backdrop's placement.
+        x: f32,
+        /// Top edge of the backdrop's placement.
+        y: f32,
+        /// Width of the backdrop's placement.
+        width: f32,
+        /// Height of the backdrop's placement.
+        height: f32,
+    },
+    /// Clips the image to a rectangle, transparent outside it: the filter
+    /// primitive subregion of SVG - by default the filter region - that each
+    /// primitive's result is clipped to, and Skia's crop filter. The
+    /// rectangle is rounded out to whole pixels; it is in the pixels of the
+    /// image being filtered for
+    /// [`Canvas::filter_image_chain`](crate::Canvas::filter_image_chain), and
+    /// in root device space for a layer's filters, as a blend's backdrop
+    /// rect is. After another filter of the chain it costs nothing: that
+    /// filter's result is drawn inside the rectangle only.
+    Crop {
+        /// Left edge of the rectangle.
+        x: f32,
+        /// Top edge of the rectangle.
+        y: f32,
+        /// Width of the rectangle.
+        width: f32,
+        /// Height of the rectangle.
+        height: f32,
+    },
 }
 
 /// The noise function of [`ImageFilter::Turbulence`]: SVG `feTurbulence`'s
@@ -438,7 +606,26 @@ pub enum TurbulenceKind {
     Turbulence,
 }
 
+/// What an [`ImageFilter::Morphology`] does to the opaque regions of an
+/// image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MorphologyOperator {
+    /// Shrinks them: each pixel takes the minimum within the radius.
+    Erode,
+    /// Grows them: each pixel takes the maximum within the radius.
+    Dilate,
+}
+
 impl ImageFilter {
+    /// A Gaussian blur of `sigma` on both axes: CSS and Canvas `blur()`,
+    /// SVG `feGaussianBlur` with a single `stdDeviation` value.
+    pub fn gaussian_blur(sigma: f32) -> Self {
+        Self::GaussianBlur {
+            sigma_x: sigma,
+            sigma_y: sigma,
+        }
+    }
+
     /// The identity color matrix (leaves an image unchanged).
     pub const IDENTITY_MATRIX: [f32; 20] = [
         1.0, 0.0, 0.0, 0.0, 0.0, //
@@ -721,20 +908,48 @@ impl ImageFilter {
         Some(Self::ColorMatrix { matrix: m })
     }
 
-    /// Whether one pass of this filter flips the image's stored orientation:
-    /// a color-matrix pass renders through the render-target convention once
-    /// (flipped), while the two-pass Gaussian blur flips twice and preserves
-    /// it. Exhaustive on purpose - a new variant must declare its parity here.
-    pub(crate) fn flips_output(&self) -> bool {
+    /// How one pass of this filter leaves its result stored, given how its
+    /// source is (`true`: the way a render target is, rows bottom up). A
+    /// single draw stores the other way up from the texel rows it read; the
+    /// two-draw Gaussian blur and morphology turn the image over twice; the
+    /// turbulence generator reads nothing, so its noise lands the way any
+    /// draw into a target does whatever its source. Exhaustive on purpose -
+    /// a new variant must declare itself here.
+    pub(crate) fn stores_flipped(&self, source_flipped: bool) -> bool {
         match self {
-            Self::ColorMatrix { .. } | Self::Turbulence { .. } | Self::LinearRgbToSrgb | Self::SrgbToLinearRgb => true,
-            Self::GaussianBlur { .. } => false,
+            Self::Turbulence { .. } => true,
+            Self::ColorMatrix { .. }
+            | Self::LinearRgbToSrgb
+            | Self::SrgbToLinearRgb
+            | Self::Blend { .. }
+            | Self::Offset { .. }
+            | Self::Crop { .. } => !source_flipped,
+            Self::GaussianBlur { .. } | Self::Morphology { .. } => source_flipped,
+        }
+    }
+
+    /// Whether this filter runs as two draws along the axes through a
+    /// horizontal scratch image: the Gaussian blur and the morphology.
+    pub(crate) fn two_pass(&self) -> bool {
+        matches!(self, Self::GaussianBlur { .. } | Self::Morphology { .. })
+    }
+
+    /// This filter as it must run over a source stored the way a render
+    /// target is (`source_flipped`, rows bottom up) to mean what it means
+    /// over an upright one: a pass samples texel rows as they are stored, so
+    /// an offset's `dy` points the other way in such storage; every other
+    /// filter is the same either way.
+    pub(crate) fn oriented(self, source_flipped: bool) -> Self {
+        match self {
+            Self::Offset { dx, dy } if source_flipped => Self::Offset { dx, dy: -dy },
+            other => other,
         }
     }
 
     /// The shader and its 20 parameter slots for a filter that runs as one
     /// full-image pass over a `width` x `height` target; `None` for the
-    /// two-pass Gaussian blur, which the renderers drive themselves.
+    /// two-pass Gaussian blur and morphology, which the renderers drive
+    /// themselves.
     ///
     /// The slots ride the scissor and paint matrix uniforms, which are dead
     /// during a filter pass (no scissor, no paint gradient): the first 12
@@ -750,14 +965,29 @@ impl ImageFilter {
             (ShaderType::FilterImageTransfer, slots)
         };
         match *self {
-            Self::GaussianBlur { .. } => None,
+            Self::GaussianBlur { .. } | Self::Morphology { .. } => None,
             Self::ColorMatrix { matrix } => Some((ShaderType::FilterImageColorMatrix, matrix)),
+            Self::Offset { dx, dy } => {
+                let mut slots = [0.0f32; 20];
+                slots[0] = dx;
+                slots[1] = dy;
+                Some((ShaderType::FilterImageOffset, slots))
+            }
             Self::Turbulence { .. } => Some((
                 ShaderType::FilterImageTurbulence,
                 crate::turbulence::shader_slots(self, width, height),
             )),
             Self::LinearRgbToSrgb => Some(transfer(1.0)),
             Self::SrgbToLinearRgb => Some(transfer(0.0)),
+            // A crop with no pass before it to ride is a copy, cropped.
+            Self::Crop { .. } => Self::identity().single_pass(width, height),
+            Self::Blend { mode, .. } => {
+                // Slot 1, whether the backdrop is sampled upside down, is the
+                // pass's to set: it depends on where in a chain the blend runs.
+                let mut slots = [0.0f32; 20];
+                slots[0] = mode.shader_index();
+                Some((ShaderType::FilterImageBlend, slots))
+            }
         }
     }
 }
@@ -971,8 +1201,139 @@ mod filter_fold_tests {
     /// Blurs cannot fold - the chain executor must run them as passes.
     #[test]
     fn blur_does_not_fold() {
-        let blur = ImageFilter::GaussianBlur { sigma: 2.0 };
+        let blur = ImageFilter::gaussian_blur(2.0);
         assert!(blur.fold_with(ImageFilter::sepia(1.0)).is_none());
         assert!(ImageFilter::sepia(1.0).fold_with(blur).is_none());
+    }
+}
+
+#[cfg(test)]
+mod alloc_from_tests {
+    use imgref::ImgVec;
+    use rgb::RGBA8;
+
+    use super::{ImageFlags, ImageId, ImageInfo, ImageSource, ImageStore, PixelFormat};
+    use crate::renderer::{Command, Renderer, Vertex};
+    use crate::ErrorKind;
+
+    /// Records what `alloc_from` asks of it. `alloc_image_with` makes the image when `with` is set;
+    /// updates fail when `fail_updates` is set.
+    #[derive(Default)]
+    struct Recorder {
+        with: bool,
+        fail_updates: bool,
+        alloc_with_calls: usize,
+        updates: Vec<(usize, usize)>,
+        deleted: usize,
+    }
+
+    impl Renderer for Recorder {
+        type Image = ();
+        type NativeTexture = ();
+        type ExternalTexture = ();
+        type RenderOutput = ();
+        type CommandBuffer = ();
+
+        fn set_size(&mut self, _width: u32, _height: u32, _dpi: f32) {}
+
+        fn render(
+            &mut self,
+            _output: impl Into<Self::RenderOutput>,
+            _images: &mut ImageStore<()>,
+            _verts: &[Vertex],
+            _commands: Vec<Command>,
+        ) {
+        }
+
+        fn alloc_image(&mut self, _info: ImageInfo) -> Result<(), ErrorKind> {
+            Ok(())
+        }
+
+        fn alloc_image_with(&mut self, _info: ImageInfo, _data: ImageSource) -> Result<Option<()>, ErrorKind> {
+            self.alloc_with_calls += 1;
+            Ok(self.with.then_some(()))
+        }
+
+        fn create_image_from_native_texture(&mut self, _texture: (), _info: ImageInfo) -> Result<(), ErrorKind> {
+            Err(ErrorKind::UnsupportedImageFormat)
+        }
+
+        fn create_image_from_external_texture(&mut self, _texture: (), _info: ImageInfo) -> Result<(), ErrorKind> {
+            Err(ErrorKind::UnsupportedImageFormat)
+        }
+
+        fn update_image(&mut self, _image: &mut (), _data: ImageSource, x: usize, y: usize) -> Result<(), ErrorKind> {
+            self.updates.push((x, y));
+            if self.fail_updates {
+                return Err(ErrorKind::UnsupportedImageFormat);
+            }
+            Ok(())
+        }
+
+        fn delete_image(&mut self, _image: (), _id: ImageId) {
+            self.deleted += 1;
+        }
+
+        fn screenshot(&mut self) -> Result<ImgVec<RGBA8>, ErrorKind> {
+            Ok(ImgVec::new(Vec::new(), 0, 0))
+        }
+    }
+
+    fn alloc(
+        renderer: &mut Recorder,
+        store: &mut ImageStore<()>,
+        size: usize,
+        src: usize,
+    ) -> Result<ImageId, ErrorKind> {
+        let pixels = vec![RGBA8::new(1, 2, 3, 4); src * src];
+        let info = ImageInfo::new(ImageFlags::empty(), size, size, PixelFormat::Rgba8);
+        store.alloc_from(renderer, info, imgref::Img::new(pixels.as_slice(), src, src).into())
+    }
+
+    #[test]
+    fn a_failed_update_deletes_the_new_image() {
+        let mut renderer = Recorder {
+            fail_updates: true,
+            ..Default::default()
+        };
+        let mut store = ImageStore::new();
+        let result = alloc(&mut renderer, &mut store, 2, 2);
+        assert!(matches!(result, Err(ErrorKind::UnsupportedImageFormat)));
+        assert_eq!(renderer.deleted, 1);
+        assert_eq!(store.0.len(), 0);
+    }
+
+    #[test]
+    fn a_source_that_does_not_fit_allocates_nothing() {
+        let mut renderer = Recorder::default();
+        let mut store = ImageStore::new();
+        let result = alloc(&mut renderer, &mut store, 2, 3);
+        assert!(matches!(result, Err(ErrorKind::ImageUpdateOutOfBounds)));
+        assert_eq!(store.0.len(), 0);
+    }
+
+    #[test]
+    fn a_whole_image_source_is_handed_to_alloc_image_with() {
+        let mut renderer = Recorder {
+            with: true,
+            ..Default::default()
+        };
+        let mut store = ImageStore::new();
+        alloc(&mut renderer, &mut store, 2, 2).expect("alloc_from");
+        assert_eq!(renderer.alloc_with_calls, 1);
+        assert_eq!(renderer.updates, []);
+    }
+
+    #[test]
+    fn a_smaller_source_is_not_handed_to_alloc_image_with() {
+        let mut renderer = Recorder {
+            with: true,
+            ..Default::default()
+        };
+        let mut store = ImageStore::new();
+        alloc(&mut renderer, &mut store, 4, 2).expect("alloc_from");
+        assert_eq!(renderer.alloc_with_calls, 0);
+        assert_eq!(renderer.updates, [(0, 0)]);
+        assert_eq!(store.0.len(), 1);
     }
 }

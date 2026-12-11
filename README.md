@@ -1,7 +1,7 @@
 [![Crates.io](https://img.shields.io/crates/v/femtovg?color=4d76ae)](https://crates.io/crates/femtovg)
 [![API](https://docs.rs/femtovg/badge.svg)](https://docs.rs/femtovg)
 [![dependency status](https://deps.rs/repo/github/femtovg/femtovg/status.svg)](https://deps.rs/repo/github/femtovg/femtovg)
-[![rust: 1.70](https://img.shields.io/badge/MSRV-1.70-success.svg)](#msrv)
+[![rust: 1.92](https://img.shields.io/badge/MSRV-1.92-success.svg)](#msrv)
 [![Discord](https://img.shields.io/discord/691716054560407592)](https://discord.gg/V69VdVu)
 
 <h2 align="center">femtovg</h2>
@@ -42,8 +42,9 @@ Run with `cargo run --example text`
 * [x] Stroke width and miterlimit
 * [x] Stroke caps: butt, round and square
 * [x] Stroke joins: miter, round and bevel
+* [x] Stroke dashing with dash offset
 * [x] Fill rules - EvenOdd/NonZero
-* [x] Rectangle scissoring
+* [x] Rectangle scissoring (with rounded corners) and arbitrary-path clipping (Canvas 2D clip / SVG clip-path, nonzero and evenodd)
 * [x] Composition modes (SourceOver, SourceIn, SourceOut, Atop, etc..)
 * [x] Image filters - gaussian blur, color matrices (the CSS filter functions), Perlin turbulence (SVG `feTurbulence`) and the sRGB transfer curve, chained in a single call
 * [x] Layers - group capture with declared opacity and layer filters (Canvas 2D beginLayer/endLayer, SVG group effects)
@@ -59,8 +60,6 @@ Run with `cargo run --example text`
 * [x] Color fonts
 
 ## Not supported
-* [ ] Stroke dashing
-* [ ] Path scissoring
 * [ ] Custom shaders
 * [ ] 3D transforms
 
