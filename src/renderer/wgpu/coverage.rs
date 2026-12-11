@@ -25,12 +25,16 @@ const INSTANCE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLay
 
 /// The format the sums are kept in: an edge adds up to a whole texel, and a
 /// winding of a few fits half floats with room for 1/1024 of a texel.
-const SUMS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+pub(super) const SUMS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
 #[derive(Debug)]
 pub(super) struct CoveragePass {
     edge_pipeline: wgpu::RenderPipeline,
     cell_pipeline: wgpu::RenderPipeline,
+    /// Zeroes the rects of new masks in an image of sums, ahead of their edges.
+    clear_pipeline: wgpu::RenderPipeline,
+    /// The bind group of the edges drawn straight into an image of sums: its size.
+    sum_sizes: HashMap<[u32; 2], wgpu::BindGroup>,
     edge_layout: wgpu::BindGroupLayout,
     cell_layout: wgpu::BindGroupLayout,
     instances: wgpu::Buffer,
@@ -89,6 +93,9 @@ struct Batch {
     texture: wgpu::Texture,
     /// The edge pass the image's sums are in.
     sheet: u32,
+    /// The image holds the sums themselves: its edges are drawn into it, after its
+    /// cells' rects are zeroed, and nothing is folded.
+    sums: bool,
     edges: std::ops::Range<u32>,
     cells: std::ops::Range<u32>,
 }
@@ -180,9 +187,22 @@ impl CoveragePass {
             "fs_cell",
             wgpu::TextureFormat::R8Unorm.into(),
         );
+        let clear_pipeline = pipeline(
+            "femtovg coverage clears",
+            &edge_layout,
+            "vs_cell",
+            "fs_zero",
+            wgpu::ColorTargetState {
+                format: SUMS_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::RED,
+            },
+        );
         Self {
             edge_pipeline,
             cell_pipeline,
+            clear_pipeline,
+            sum_sizes: HashMap::new(),
             edge_layout,
             cell_layout,
             instances: device.create_buffer(&wgpu::BufferDescriptor {
@@ -225,6 +245,31 @@ impl CoveragePass {
         self.batches.push(Batch {
             texture: texture.clone(),
             sheet,
+            sums: false,
+            edges: first..cells,
+            cells: cells..self.staged.len() as u32,
+        });
+    }
+
+    /// Adds the masks of an image that keeps their sums (`SUMS_FORMAT`): its edges go
+    /// into it as they are, where they lie, and a draw folds what it reads.
+    pub(super) fn stage_sums(&mut self, texture: &wgpu::Texture, masks: &CoverageMasks) {
+        let first = self.staged.len() as u32;
+        for cell in &masks.cells {
+            let (start, count) = cell.edges;
+            let edges = &masks.edges[start as usize..(start + count) as usize];
+            self.staged
+                .extend(edges.iter().map(|&edge| Instance { edge, rect: cell.rect }));
+        }
+        let cells = self.staged.len() as u32;
+        self.staged.extend(masks.cells.iter().map(|cell| Instance {
+            edge: [0.0; 4],
+            rect: cell.rect,
+        }));
+        self.batches.push(Batch {
+            texture: texture.clone(),
+            sheet: 0,
+            sums: true,
             edges: first..cells,
             cells: cells..self.staged.len() as u32,
         });
@@ -250,7 +295,61 @@ impl CoveragePass {
 
     /// Encodes the passes of the staged masks and forgets them.
     pub(super) fn encode(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
-        let batches = std::mem::take(&mut self.batches);
+        let mut batches = std::mem::take(&mut self.batches);
+        // The images of sums first, each in a pass of its own: the rects of the new masks
+        // zeroed, then their edges added. Nothing else of the frame's masks reads them.
+        for batch in batches.iter().filter(|batch| batch.sums) {
+            let size = [batch.texture.width(), batch.texture.height()];
+            let edge_layout = &self.edge_layout;
+            let group = self.sum_sizes.entry(size).or_insert_with(|| {
+                use wgpu::util::DeviceExt;
+                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("femtovg coverage target size"),
+                    contents: bytemuck::cast_slice(&[size[0] as f32, size[1] as f32, 0.0, 0.0]),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: edge_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform.as_entire_binding(),
+                    }],
+                })
+            });
+            let view = batch.texture.create_view(&super::base_level());
+            let mut sums = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("femtovg coverage sums"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            sums.set_bind_group(0, &*group, &[]);
+            sums.set_vertex_buffer(0, self.instances.slice(..));
+            sums.set_pipeline(&self.clear_pipeline);
+            sums.draw(0..4, batch.cells.clone());
+            sums.set_pipeline(&self.edge_pipeline);
+            sums.draw(0..4, batch.edges.clone());
+        }
+        batches.retain(|batch| !batch.sums);
+        if batches.is_empty() {
+            self.batches = batches;
+            self.staged.clear();
+            self.packing = Packing::default();
+            return;
+        }
         let most = std::mem::take(&mut self.packing).extent;
         if self
             .sums

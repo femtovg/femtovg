@@ -3370,6 +3370,7 @@ fn fill_text_selects_atlas_or_path_rendering() {
             GlyphTexture::None => false,
             GlyphTexture::AlphaMask(id) => Some(id) != fill_masks,
             GlyphTexture::ColorTexture(_) => true,
+            GlyphTexture::CoverageSums { .. } => false,
         });
         let filled_outlines = commands.iter().any(|c| match c.glyph_texture {
             GlyphTexture::None => matches!(
@@ -3378,6 +3379,7 @@ fn fill_text_selects_atlas_or_path_rendering() {
             ),
             GlyphTexture::AlphaMask(id) => Some(id) == fill_masks,
             GlyphTexture::ColorTexture(_) => false,
+            GlyphTexture::CoverageSums { image, .. } => Some(image) == fill_masks,
         });
 
         match expect {

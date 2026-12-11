@@ -70,6 +70,8 @@ pub(crate) struct PlacedMask {
 pub(crate) struct FillMasks {
     enabled: bool,
     pub(crate) image: Option<ImageId>,
+    /// The image holds the masks' sums, which a draw folds as it reads them.
+    pub(crate) summed: bool,
     packer: Atlas,
     masks: WordMap<MaskKey, [u32; 2]>,
     /// The masks of requests asked for bit for bit as before: the fill rule,
@@ -126,6 +128,7 @@ impl Default for FillMasks {
         Self {
             enabled: true,
             image: None,
+            summed: false,
             packer: Atlas::new(ATLAS_FIRST, ATLAS_FIRST),
             masks: WordMap::default(),
             asked: WordMap::default(),

@@ -548,13 +548,24 @@ pub enum GlyphTexture {
     None,
     AlphaMask(ImageId),
     ColorTexture(ImageId),
+    /// A mask kept as coverage sums (see
+    /// [`ImageFlags::COVERAGE_SUMS`](crate::ImageFlags::COVERAGE_SUMS)): the draw folds
+    /// the texel it reads by the fill rule, even-odd or nonzero.
+    CoverageSums {
+        /// The image of sums.
+        image: ImageId,
+        /// Whether the fill rule is even-odd.
+        even_odd: bool,
+    },
 }
 
 impl GlyphTexture {
     pub(crate) fn image_id(&self) -> Option<ImageId> {
         match self {
             Self::None => None,
-            Self::AlphaMask(image_id) | Self::ColorTexture(image_id) => Some(*image_id),
+            Self::AlphaMask(image_id) | Self::ColorTexture(image_id) | Self::CoverageSums { image: image_id, .. } => {
+                Some(*image_id)
+            }
         }
     }
 }

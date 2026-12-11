@@ -140,3 +140,112 @@ fn a_wide_mask_of_many_contours_adds_up_without_rounding() {
         .unwrap();
     assert!(worst <= 2, "drawn and rasterized masks differ by {worst}/255");
 }
+
+/// Stars with thin arms that turn every frame: each frame makes every mask anew, where the
+/// frame before had other masks. An atlas that keeps the masks' sums has each new mask's
+/// rect zeroed ahead of its edges; left as it was, a mask would carry the last one's ink.
+#[test]
+fn a_mask_made_where_another_was_starts_from_nothing() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let draw = |canvas: &mut Canvas<WGPURenderer>, frame: usize| {
+        for i in 0..60 {
+            let (x, y) = (40.0 + (i % 12) as f32 * 70.0, 40.0 + (i / 12) as f32 * 52.0);
+            let turn = frame as f32 * 0.7 + i as f32;
+            let mut path = Path::new();
+            for k in 0..10 {
+                let angle = turn + k as f32 * std::f32::consts::TAU / 10.0;
+                let radius = if k % 2 == 0 {
+                    14.0 + (frame % 3) as f32 * 5.0
+                } else {
+                    1.2
+                };
+                let (px, py) = (x + angle.cos() * radius, y + angle.sin() * radius);
+                if k == 0 {
+                    path.move_to(px, py);
+                } else {
+                    path.line_to(px, py);
+                }
+            }
+            path.close();
+            canvas.fill_path(&path, &Paint::color(Color::black()));
+        }
+    };
+    let frames = |cpu: bool| {
+        let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+        renderer.set_cpu_coverage_masks(cpu);
+        renderer.set_draw_fill_masks(true);
+        render_frames_on(&device, &queue, W, H, Color::white(), renderer, 5, draw).0
+    };
+    let (drawn, rasterized) = (frames(false), frames(true));
+    for (frame, (drawn, rasterized)) in drawn.iter().zip(&rasterized).enumerate() {
+        let inked = rasterized.chunks_exact(4).filter(|px| px[1] < 250).count();
+        assert!(inked > 1500, "frame {frame}: the stars are drawn ({inked} pixels)");
+        let worst = drawn.iter().zip(rasterized).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(
+            worst <= 2,
+            "frame {frame}: drawn and rasterized masks differ by {worst}/255"
+        );
+    }
+}
+
+/// A sliver whose outline goes round it twice is wound twice where its two rounds overlap:
+/// the even-odd rule and the nonzero rule take those texels differently. A mask kept as sums
+/// is folded by the draw's own rule where it is read, as the rasterizer folds its own.
+#[test]
+fn a_mask_kept_as_sums_is_folded_by_the_fill_rule() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let rows = [40.0f32, 80.0];
+    let draw = |canvas: &mut Canvas<WGPURenderer>, _: usize| {
+        for (y, rule) in rows.iter().zip([FillRule::EvenOdd, FillRule::NonZero]) {
+            let mut path = Path::new();
+            path.move_to(30.0, *y);
+            for _ in 0..2 {
+                path.line_to(90.0, y + 6.0);
+                path.line_to(90.0, y + 6.7);
+                path.line_to(30.0, y + 0.7);
+                path.line_to(30.0, *y);
+            }
+            path.close();
+            canvas.fill_path(&path, &Paint::color(Color::black()).with_fill_rule(rule));
+        }
+    };
+    let frame = |cpu: bool| {
+        let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+        renderer.set_cpu_coverage_masks(cpu);
+        renderer.set_draw_fill_masks(true);
+        render_frames_on(&device, &queue, W, H, Color::white(), renderer, 1, draw)
+            .0
+            .remove(0)
+    };
+    let (drawn, rasterized) = (frame(false), frame(true));
+    // The ink of the rows around each sliver, in pixels.
+    let ink = |frame: &[u8], y: f32| -> f64 {
+        let rows = y as usize - 2..y as usize + 10;
+        rows.flat_map(|row| frame[row * W as usize * 4..][..W as usize * 4].chunks_exact(4))
+            .map(|px| f64::from(255 - px[0]) / 255.0)
+            .sum()
+    };
+    let (even_odd, nonzero) = (ink(&rasterized, rows[0]), ink(&rasterized, rows[1]));
+    assert!(
+        nonzero > even_odd + 5.0,
+        "the rules differ on this sliver: {even_odd} and {nonzero}"
+    );
+    for (y, expected) in rows.iter().zip([even_odd, nonzero]) {
+        let ink = ink(&drawn, *y);
+        assert!(
+            (ink - expected).abs() < 1.0,
+            "the sliver at {y} has {ink} pixels of ink, not {expected}"
+        );
+    }
+    let worst = drawn
+        .iter()
+        .zip(&rasterized)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    assert!(worst <= 2, "drawn and rasterized masks differ by {worst}/255");
+}

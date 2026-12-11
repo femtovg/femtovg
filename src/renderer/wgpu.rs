@@ -859,6 +859,15 @@ impl WGPURenderer {
                 }
                 _ => None,
             };
+            if let Texture::Internal(texture) = &image.texture {
+                if texture.format() == coverage::SUMS_FORMAT {
+                    // An atlas of sums takes its masks' edges as they are, in one pass.
+                    let device = &self.device;
+                    let pass = self.coverage.get_or_insert_with(|| coverage::CoveragePass::new(device));
+                    pass.stage_sums(texture, masks);
+                    continue;
+                }
+            }
             if let Some(texture) = target {
                 let device = &self.device;
                 let pass = self.coverage.get_or_insert_with(|| coverage::CoveragePass::new(device));
@@ -1650,6 +1659,10 @@ impl Renderer for WGPURenderer {
                 format: match info.format() {
                     crate::PixelFormat::Rgb8 => wgpu::TextureFormat::Rgba8Unorm,
                     crate::PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+                    // Sums of signed areas: see `coverage::CoveragePass`.
+                    crate::PixelFormat::Gray8 if info.flags().contains(crate::ImageFlags::COVERAGE_SUMS) => {
+                        coverage::SUMS_FORMAT
+                    }
                     crate::PixelFormat::Gray8 => wgpu::TextureFormat::R8Unorm,
                 },
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
@@ -1834,6 +1847,10 @@ impl Renderer for WGPURenderer {
 
     fn draws_fill_masks(&self) -> bool {
         self.draw_fill_masks && !self.cpu_coverage_masks
+    }
+
+    fn keeps_coverage_sums(&self) -> bool {
+        true
     }
 
     fn max_texture_size(&self) -> usize {

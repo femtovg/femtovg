@@ -47,6 +47,15 @@ bitflags! {
         const PREMULTIPLIED = 1 << 4;
         /// Uses nearest-neighbor interpolation instead of linear interpolation when rendering the image.
         const NEAREST = 1 << 5;
+        /// The image holds coverage sums that the fill rule has not folded yet: winding
+        /// numbers with their fractions, which only [`CommandType::CoverageMasks`] writes
+        /// and only a draw with [`GlyphTexture::CoverageSums`] reads. A canvas sets it on
+        /// its thin fills' atlas for a renderer whose [`Renderer::keeps_coverage_sums`] is
+        /// true, and the renderer picks a format that holds them.
+        ///
+        /// [`CommandType::CoverageMasks`]: crate::renderer::CommandType::CoverageMasks
+        /// [`GlyphTexture::CoverageSums`]: crate::paint::GlyphTexture::CoverageSums
+        const COVERAGE_SUMS = 1 << 6;
     }
 }
 

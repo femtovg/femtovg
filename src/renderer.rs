@@ -528,6 +528,16 @@ pub trait Renderer {
         false
     }
 
+    /// Whether the thin fills' masks stay as the sums their edges add up to, in an image
+    /// made with [`ImageFlags::COVERAGE_SUMS`](crate::ImageFlags::COVERAGE_SUMS), and are
+    /// folded by the fill rule where a draw reads them
+    /// ([`GlyphTexture::CoverageSums`](crate::paint::GlyphTexture::CoverageSums)): one pass
+    /// writes a frame's masks, where masks folded into bytes take a second. Only asked of a
+    /// renderer that [draws](Self::draws_fill_masks) them.
+    fn keeps_coverage_sums(&self) -> bool {
+        false
+    }
+
     /// Additional bytes a pooled image needs to retain a stencil clip between
     /// passes. Zero when the attachment is included in the initial estimate.
     fn persistent_clip_cost(&self, _info: ImageInfo) -> usize {

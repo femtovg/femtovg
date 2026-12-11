@@ -111,3 +111,9 @@ fn fs_cell(in: CellVertex) -> @location(0) vec4<f32> {
     let coverage = select(min(winding, 1.0), even_odd, in.even_odd > 0.5);
     return vec4<f32>(coverage);
 }
+
+// Zeroes a mask's rect in an image that keeps the sums themselves, ahead of the mask's edges.
+@fragment
+fn fs_zero(in: CellVertex) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
