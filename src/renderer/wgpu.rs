@@ -162,6 +162,42 @@ const FAN_INDEX_LABEL: &str = "femtovg fan indices";
 const FAN_INDEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDEX.union(wgpu::BufferUsages::COPY_DST);
 
 /// Replaces `buffer` with a larger one when `needed` bytes no longer fit.
+/// Copies `bytes` to the start of `target` in `encoder`'s command buffer: from the belt, or,
+/// past a chunk, from a buffer of their own. The belt keeps a chunk it made for a larger
+/// write and hands it out again only to a write that fits, so frames that each write a little
+/// more than the last (a zoom into text) would each leave a chunk behind.
+fn stage_bytes(
+    device: &wgpu::Device,
+    belt: &mut wgpu::util::StagingBelt,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Buffer,
+    bytes: &[u8],
+) {
+    let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) else {
+        return;
+    };
+    if size.get() <= STAGING_CHUNK_BYTES {
+        belt.write_buffer(encoder, target, 0, size).copy_from_slice(bytes);
+        return;
+    }
+    // Mapped buffers are a multiple of the copy alignment long.
+    let padded = size.get().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+    let staged = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("femtovg frame upload"),
+        size: padded,
+        usage: wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    // A buffer mapped at creation has its range; without one, nothing is copied.
+    let Ok(mut view) = staged.get_mapped_range_mut(..) else {
+        return;
+    };
+    view.slice(..bytes.len()).copy_from_slice(bytes);
+    drop(view);
+    staged.unmap();
+    encoder.copy_buffer_to_buffer(&staged, 0, target, 0, size.get());
+}
+
 fn grow_buffer(device: &wgpu::Device, buffer: &mut wgpu::Buffer, needed: u64, label: &str, usage: wgpu::BufferUsages) {
     if buffer.size() >= needed {
         return;
@@ -1263,10 +1299,8 @@ impl Renderer for WGPURenderer {
             let (buffer, bytes) = pass.instances(&self.device);
             if self.slicing.is_some() {
                 self.queue.write_buffer(buffer, 0, bytes);
-            } else if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
-                self.staging_belt
-                    .write_buffer(&mut encoder, buffer, 0, size)
-                    .copy_from_slice(bytes);
+            } else {
+                stage_bytes(&self.device, &mut self.staging_belt, &mut encoder, buffer, bytes);
             }
             pass.encode(&self.device, &mut encoder);
         }
@@ -1274,10 +1308,14 @@ impl Renderer for WGPURenderer {
             if !vertex_bytes.is_empty() {
                 self.queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
             }
-        } else if let Some(size) = wgpu::BufferSize::new(vertex_bytes.len() as u64) {
-            self.staging_belt
-                .write_buffer(&mut encoder, &self.vertex_buffer, 0, size)
-                .copy_from_slice(vertex_bytes);
+        } else {
+            stage_bytes(
+                &self.device,
+                &mut self.staging_belt,
+                &mut encoder,
+                &self.vertex_buffer,
+                vertex_bytes,
+            );
         }
         let vertex_buffer = self.vertex_buffer.clone();
         self.fan_indices.build(&commands);
@@ -1293,10 +1331,14 @@ impl Renderer for WGPURenderer {
             if !fan_index_bytes.is_empty() {
                 self.queue.write_buffer(&self.fan_index_buffer, 0, fan_index_bytes);
             }
-        } else if let Some(size) = wgpu::BufferSize::new(fan_index_bytes.len() as u64) {
-            self.staging_belt
-                .write_buffer(&mut encoder, &self.fan_index_buffer, 0, size)
-                .copy_from_slice(fan_index_bytes);
+        } else {
+            stage_bytes(
+                &self.device,
+                &mut self.staging_belt,
+                &mut encoder,
+                &self.fan_index_buffer,
+                fan_index_bytes,
+            );
         }
 
         // A screen of another size starts over: its clip plane went with the old stencil.
@@ -4194,4 +4236,57 @@ fn blend_factor(factor: BlendFactor) -> wgpu::BlendFactor {
         BlendFactor::OneMinusDstAlpha => wgpu::BlendFactor::OneMinusDstAlpha,
         BlendFactor::SrcAlphaSaturate => wgpu::BlendFactor::SrcAlphaSaturated,
     }
+}
+
+/// Frames that each write more than the last, as a zoom into text does: a write past the
+/// belt's chunk size is staged in a buffer of its own, where the belt would keep a chunk for
+/// every one of them (336 MB of them after a zoom into a page of Chinese text).
+#[cfg(test)]
+#[test]
+fn writes_past_a_staging_chunk_leave_the_belt_no_chunks() {
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        eprintln!("skipping: no wgpu adapter available");
+        return;
+    };
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+        eprintln!("skipping: no wgpu device available");
+        return;
+    };
+    let target = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 8 * STAGING_CHUNK_BYTES,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut belt = wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES);
+    // The chunks the belt holds, in use or not: its debug output counts them.
+    let chunks = |belt: &wgpu::util::StagingBelt| -> usize {
+        let debug = format!("{belt:?}");
+        ["active_chunks: ", "closed_chunks: ", "free_chunks: "]
+            .iter()
+            .map(|field| {
+                let rest = &debug[debug.find(field).expect("the belt prints its chunks") + field.len()..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse::<usize>().expect("a count")
+            })
+            .sum()
+    };
+    for megabytes in [2, 3, 4, 5] {
+        let bytes = vec![7u8; megabytes * STAGING_CHUNK_BYTES as usize + 12];
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        stage_bytes(&device, &mut belt, &mut encoder, &target, &bytes);
+        belt.finish_and_recall_on_submit(&encoder);
+        queue.submit([encoder.finish()]);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the device is there");
+    }
+    assert_eq!(chunks(&belt), 0, "{belt:?}");
+    // A write that fits a chunk still goes through the belt.
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    stage_bytes(&device, &mut belt, &mut encoder, &target, &[7u8; 4096]);
+    assert_eq!(chunks(&belt), 1, "{belt:?}");
+    belt.finish_and_recall_on_submit(&encoder);
+    queue.submit([encoder.finish()]);
 }

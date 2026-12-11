@@ -43,6 +43,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- WGPU: a frame whose vertices, fan indices or glyph mask edges take more than
+  1 MiB stages them in a buffer of their own, freed after the frame. The staging
+  belt kept a chunk for each such upload that no earlier chunk could hold: frames
+  that each uploaded a little more than the last, as a zoom into a page of text
+  does, each left one behind.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 
