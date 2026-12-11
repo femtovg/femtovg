@@ -35,7 +35,11 @@ A pair that every engine renders differently is reported as reference-inconsiste
   `css/filter-effects/fecomposite-non-zero-inoffset-001.html` (BSD-3-Clause) and two resvg tests (MIT OR
   Apache-2.0); each file names the test it adapts and what it changes. `feComposite-paint-01` takes floods where
   the original takes `FillPaint` and `StrokePaint`. The `figma-*` and `inner-shadow-*` probes are written for this
-  repository (MIT OR Apache-2.0) in the idioms design tools export.
+  repository (MIT OR Apache-2.0) in the idioms design tools export. `mdn-operators-feimage` is the example of MDN's
+  feComposite page (CC0), each operator between an `feImage` and `SourceGraphic`, with a stand-in picture and
+  without its labels. The `codepen-goo-button-*` probes apply the goo filter of codepen.io/A_krohn/pen/ZOQrMp
+  (a blur, an alpha threshold, `SourceGraphic` composited over the result; MIT, as CodePen licenses public pens)
+  to a rect and particles at three moments of the pen's animation.
 - `issues/<N>`: reductions cited in issue #N, MIT OR Apache-2.0. A few adapt resvg tests (MIT OR Apache-2.0);
   `issues/424/shoe_merged.svg` is an SVGenius icon (Apache-2.0). The `issues/426` label probes name macOS fonts
   (Arial, Hiragino Sans GB, Geeza Pro); elsewhere they fall back to other faces.

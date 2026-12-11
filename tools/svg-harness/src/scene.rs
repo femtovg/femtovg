@@ -162,6 +162,8 @@ pub struct Painter {
     pub(crate) clip_coverage: HashMap<(usize, usize), ImageId>,
     /// Source-graphic captures for `feBlend` chains, by group.
     pub(crate) blend_sources: HashMap<usize, ImageId>,
+    /// `feImage` pictures for graph chains, by group and primitive.
+    filter_images: HashMap<(usize, usize), ImageId>,
     /// Images made while drawing one frame, deleted at its end (femtovg defers that past the flush that reads them),
     /// so a persistent canvas does not hold every frame's.
     frame_images: Vec<ImageId>,
@@ -180,6 +182,7 @@ impl Painter {
             masks: HashMap::new(),
             clip_coverage: HashMap::new(),
             blend_sources: HashMap::new(),
+            filter_images: HashMap::new(),
             frame_images: Vec::new(),
         }
     }
@@ -232,6 +235,7 @@ impl Painter {
         canvas.restore();
 
         self.blend_sources.clear();
+        self.filter_images.clear();
         self.clip_coverage.clear();
         if page_layer {
             canvas.end_layer();
@@ -340,6 +344,7 @@ impl Painter {
         for node in children {
             let usvg::Node::Group(group) = node else { continue };
             self.precapture_blend_sources(canvas, group.children());
+            self.precapture_filter_images(canvas, group);
             let filters = self.filters(group);
             let (alpha_only, linear) = match filters::blur_blend(filters) {
                 Some(b) => (b.alpha_only, b.linear),
@@ -382,6 +387,57 @@ impl Painter {
         }
     }
 
+    /// The `feImage` pictures a group's graph chain composites with, each drawn alone into an image of the pixels
+    /// its subregion touches, before the frame draws, and converted where the composite runs in linearRGB.
+    fn precapture_filter_images(&mut self, canvas: &mut Canvas, group: &usvg::Group) {
+        let Some(graph) = self.graph_chain(canvas, group) else {
+            return;
+        };
+        let flags = ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y;
+        for (node, [x, y, width, height], linear) in graph.images() {
+            let Some((root, place)) = filters::fe_image(self.filters(group), node) else {
+                continue;
+            };
+            let Ok(image) = canvas.create_image_empty(width as usize, height as usize, PixelFormat::Rgba8, flags)
+            else {
+                continue;
+            };
+            self.frame_images.push(image);
+            let outer = self.abs_base;
+            self.abs_base = group.abs_transform().pre_concat(place);
+            canvas.save();
+            canvas.with_render_target(RenderTarget::Image(image), |canvas| {
+                canvas.clear_rect(0, 0, width, height, Color::rgbaf(0.0, 0.0, 0.0, 0.0));
+                canvas.reset_transform();
+                canvas.reset_scissor();
+                canvas.translate(-(x as f32), -(y as f32));
+                canvas.set_transform(&self.root_device);
+                self.draw_nodes(canvas, root.children());
+            });
+            canvas.restore();
+            self.abs_base = outer;
+            let mut picture = image;
+            if linear {
+                let converted = canvas.create_image_empty(
+                    width as usize,
+                    height as usize,
+                    PixelFormat::Rgba8,
+                    ImageFlags::PREMULTIPLIED,
+                );
+                if let Ok(converted) = converted {
+                    self.frame_images.push(converted);
+                    if canvas
+                        .filter_image_chain(converted, &[ImageFilter::SrgbToLinearRgb], image)
+                        .is_ok()
+                    {
+                        picture = converted;
+                    }
+                }
+            }
+            self.filter_images.insert((key(group), node), picture);
+        }
+    }
+
     /// The group's filter as a graph chain, when no other route draws it.
     fn graph_chain(&self, canvas: &Canvas, group: &usvg::Group) -> Option<filters::GraphChain> {
         let filters = self.filters(group);
@@ -397,7 +453,7 @@ impl Painter {
     }
 
     /// The graph chain's passes as layer filters: a flood a blend reads becomes a one-pixel image, the source
-    /// graphic it reads the group's precapture. `None` when one is missing.
+    /// graphic it reads and an `feImage` the group's precaptures. `None` when one is missing.
     fn graph_passes(&mut self, canvas: &mut Canvas, group: &usvg::Group) -> Option<Vec<ImageFilter>> {
         let graph = self.graph_chain(canvas, group)?;
         let (w, h) = self.opts.frame;
@@ -428,6 +484,23 @@ impl Painter {
                         height,
                     }
                 }
+                filters::GraphPass::CompositeImage {
+                    operator,
+                    other_first,
+                    node,
+                    region: [x, y, width, height],
+                    ..
+                } => ImageFilter::Composite {
+                    operator,
+                    other: femtovg::CompositeInput::Image {
+                        image: *self.filter_images.get(&(key(group), node))?,
+                        x: x as f32,
+                        y: y as f32,
+                        width: width as f32,
+                        height: height as f32,
+                    },
+                    other_first,
+                },
                 filters::GraphPass::BlendSource { mode, .. } => ImageFilter::Blend {
                     mode,
                     backdrop: *self.blend_sources.get(&key(group))?,

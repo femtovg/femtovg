@@ -1067,6 +1067,16 @@ pub enum GraphPass {
         mode: BlendMode,
         linear: bool,
     },
+    /// `feComposite` of the chain's image with an `feImage`: the primitive's place in the filter, the pixels its
+    /// picture covers in root device space, and whether the composite runs in linearRGB. The picture is
+    /// precaptured (see [`GraphChain::images`]).
+    CompositeImage {
+        operator: femtovg::CompositeOperator,
+        other_first: bool,
+        node: usize,
+        region: [u32; 4],
+        linear: bool,
+    },
 }
 
 /// A filter whose primitives read results other than the one before them, as one chain of layer passes (see
@@ -1083,6 +1093,28 @@ impl GraphChain {
             _ => None,
         })
     }
+
+    /// The `feImage` pictures the passes read: each primitive's place in the filter, its pixels in root device
+    /// space, and whether it is read in linearRGB.
+    pub fn images(&self) -> impl Iterator<Item = (usize, [u32; 4], bool)> + '_ {
+        self.passes.iter().filter_map(|pass| match pass {
+            GraphPass::CompositeImage {
+                node, region, linear, ..
+            } => Some((*node, *region, *linear)),
+            _ => None,
+        })
+    }
+}
+
+/// The picture of the filter's `feImage` at `node`: the subtree usvg made of it, and the transform that places it
+/// in the user space of `group` (its primitive subregion's corner).
+pub fn fe_image(filters: &Filters, node: usize) -> Option<(&usvg::Group, usvg::Transform)> {
+    let [f] = filters else { return None };
+    let Kind::Image(root) = &f.nodes().get(node)?.primitive else {
+        return None;
+    };
+    let subregion = f.subregions()[node];
+    Some((root, usvg::Transform::from_translate(subregion.x, subregion.y)))
 }
 
 /// What a primitive's result is while a filter graph is laid out as one chain.
@@ -1096,6 +1128,9 @@ enum Value {
     Flood(Color, [f32; 4]),
     /// The image the chain held after its pass of this number. Only the newest can be read.
     Chain(u32),
+    /// An `feImage`: the primitive's place in the filter and the whole pixels its subregion touches, in root
+    /// device space (x, y, width, height).
+    Image(usize, [u32; 4]),
 }
 
 /// The second operation a two-input primitive runs as.
@@ -1128,7 +1163,7 @@ impl Graph<'_> {
         match value {
             Value::Source => self.holds.is_none(),
             Value::Chain(n) => self.holds == Some(n),
-            Value::Alpha(_) | Value::Flood(..) => false,
+            Value::Alpha(_) | Value::Flood(..) | Value::Image(..) => false,
         }
     }
 
@@ -1159,8 +1194,33 @@ impl Graph<'_> {
                 color: Self::flood_color(color, linear),
                 region: Some(region),
             }),
-            Value::Chain(_) => None,
+            Value::Chain(_) | Value::Image(..) => None,
         }
+    }
+
+    /// A composite pass of the chain's image with `other`.
+    fn composite(
+        &mut self,
+        operator: femtovg::CompositeOperator,
+        other: Value,
+        other_first: bool,
+        linear: bool,
+    ) -> Option<()> {
+        match other {
+            Value::Image(node, region) => self.passes.push(GraphPass::CompositeImage {
+                operator,
+                other_first,
+                node,
+                region,
+                linear,
+            }),
+            other => self.push(ImageFilter::Composite {
+                operator,
+                other: Self::as_input(other, linear)?,
+                other_first,
+            }),
+        }
+        Some(())
     }
 
     /// Makes `value` the chain's image, in the given colour space: where it is not already, the image is replaced
@@ -1178,16 +1238,17 @@ impl Graph<'_> {
                 self.push(ImageFilter::ColorMatrix { matrix });
             }
             Value::Chain(_) => return None,
-            _ => self.push(ImageFilter::Composite {
-                operator: femtovg::CompositeOperator::Arithmetic {
+            _ => self.composite(
+                femtovg::CompositeOperator::Arithmetic {
                     k1: 0.0,
                     k2: 0.0,
                     k3: 1.0,
                     k4: 0.0,
                 },
-                other: Self::as_input(value, linear)?,
-                other_first: false,
-            }),
+                value,
+                false,
+                linear,
+            )?,
         }
         self.linear = linear;
         self.colorless = matches!(value, Value::Alpha(_));
@@ -1287,13 +1348,8 @@ impl Graph<'_> {
         self.enter_space(linear);
         match combine {
             Combine::Composite(operator) => {
-                let other_input = Self::as_input(other, linear)?;
+                self.composite(operator, other, other_first, linear)?;
                 self.colorless &= matches!(other, Value::Alpha(_));
-                self.push(ImageFilter::Composite {
-                    operator,
-                    other: other_input,
-                    other_first,
-                });
             }
             Combine::Blend(mode) => {
                 // The blend pass has the image on top: with it below, the mode must not care.
@@ -1308,7 +1364,7 @@ impl Graph<'_> {
                         region,
                     },
                     Value::Source => GraphPass::BlendSource { mode, linear },
-                    Value::Alpha(_) | Value::Chain(_) => return None,
+                    Value::Alpha(_) | Value::Chain(_) | Value::Image(..) => return None,
                 });
                 self.colorless = false;
             }
@@ -1318,7 +1374,7 @@ impl Graph<'_> {
     }
 }
 
-/// A filter whose primitives read the source graphic, its alpha or a flood beside the result before them - an
+/// A filter whose primitives read the source graphic, its alpha, a flood or an `feImage` beside the result before them - an
 /// inner shadow's `feComposite operator="arithmetic"` against the source's alpha, a flood composited or blended
 /// with the chain, a final merge with the source - as one chain of passes: the chain holds one image, and a
 /// two-input primitive runs as a composite (or blend) of that image with the other input, which the pass reads
@@ -1356,6 +1412,20 @@ pub fn graph_chain(group: &usvg::Group, filters: &Filters, scale: f32, root: Tra
                     return None;
                 }
                 Value::Flood(color, graph_region(group, f, subregion, root)?)
+            }
+            Kind::Image(_) => {
+                // As a flood's, its subregion is a rect of device pixels.
+                if !space.keeps_rects() {
+                    return None;
+                }
+                let [x, y, width, height] = graph_region(group, f, subregion, root)?;
+                let (x0, y0) = (x.floor().max(0.0), y.floor().max(0.0));
+                let (x1, y1) = ((x + width).ceil(), (y + height).ceil());
+                if x1 > x0 && y1 > y0 {
+                    Value::Image(index, [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+                } else {
+                    Value::Flood(Color::rgbaf(0.0, 0.0, 0.0, 0.0), [0.0; 4])
+                }
             }
             Kind::GaussianBlur(b) => match gaussian_blur(b, space) {
                 Some(blur) => graph.unary(input(0)?, blur, subregion, linear)?,
