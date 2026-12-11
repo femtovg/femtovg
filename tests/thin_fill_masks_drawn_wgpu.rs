@@ -83,6 +83,9 @@ fn thin_fills_drawn_by_the_renderer_agree_with_the_rasterized_ones() {
         let inked = rasterized.chunks_exact(4).filter(|px| px[1] < 250).count();
         assert!(inked > 3000, "frame {frame}: the fills are drawn ({inked} pixels)");
         let worst = drawn.iter().zip(rasterized).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-        assert!(worst <= 1, "frame {frame}: drawn and rasterized masks differ by {worst}/255");
+        assert!(
+            worst <= 1,
+            "frame {frame}: drawn and rasterized masks differ by {worst}/255"
+        );
     }
 }
