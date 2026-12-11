@@ -2,6 +2,7 @@
 //! paths with their paints, images, and text.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use femtovg::{
     renderer::WGPURenderer, Color, ColorSpace, CompositeOperation, FillRule, ImageFilter, ImageFlags, ImageId,
@@ -162,12 +163,20 @@ pub struct Painter {
     pub(crate) clip_coverage: HashMap<(usize, usize), ImageId>,
     /// Source-graphic captures for `feBlend` chains, by group.
     pub(crate) blend_sources: HashMap<usize, ImageId>,
+    /// Decoded `<image>` rasters by their data and sampling, kept while the same tree is drawn: decoding one
+    /// again every frame costs more than drawing it. Each entry holds its data, so no other can take its address.
+    rasters: HashMap<(usize, bool), Raster>,
+    /// The tree `rasters` belongs to.
+    rasters_of: usize,
     /// `feImage` pictures for graph chains, by group and primitive.
     filter_images: HashMap<(usize, usize), ImageId>,
     /// Images made while drawing one frame, deleted at its end (femtovg defers that past the flush that reads them),
     /// so a persistent canvas does not hold every frame's.
     frame_images: Vec<ImageId>,
 }
+
+/// A decoded raster and the data it was decoded from.
+type Raster = (Arc<Vec<u8>>, ImageId);
 
 impl Painter {
     pub fn new(opts: SceneOptions) -> Self {
@@ -183,6 +192,8 @@ impl Painter {
             clip_coverage: HashMap::new(),
             blend_sources: HashMap::new(),
             filter_images: HashMap::new(),
+            rasters: HashMap::new(),
+            rasters_of: 0,
             frame_images: Vec::new(),
         }
     }
@@ -195,6 +206,13 @@ impl Painter {
     /// node walk. Flushing is the caller's.
     pub fn render(&mut self, canvas: &mut Canvas, tree: &usvg::Tree, zoom: f32) {
         self.fonts.db = Some(crate::svg::system_fonts().db.clone());
+        let tree_id = std::ptr::from_ref(tree) as usize;
+        if self.rasters_of != tree_id {
+            for (_, (_, image)) in self.rasters.drain() {
+                canvas.delete_image(image);
+            }
+            self.rasters_of = tree_id;
+        }
         let (w, h) = self.opts.frame;
         let bg = self.opts.background;
         canvas.clear_rect(0, 0, w, h, bg);
@@ -1007,8 +1025,15 @@ impl Painter {
                 } else {
                     ImageFlags::GENERATE_MIPMAPS
                 };
-                if let Ok(id) = canvas.load_image_mem(data, flags) {
-                    self.frame_images.push(id);
+                let pixelated = flags == ImageFlags::NEAREST;
+                let cache_key = (Arc::as_ptr(data) as usize, pixelated);
+                let cached = self.rasters.get(&cache_key).map(|(_, id)| *id);
+                let loaded = cached.or_else(|| {
+                    let id = canvas.load_image_mem(data, flags).ok()?;
+                    self.rasters.insert(cache_key, (data.clone(), id));
+                    Some(id)
+                });
+                if let Some(id) = loaded {
                     let mut rect = Path::new();
                     rect.rect(0.0, 0.0, size.width(), size.height());
                     let mut paint = Paint::image(id, 0.0, 0.0, size.width(), size.height(), 0.0, 1.0);
