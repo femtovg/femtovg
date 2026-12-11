@@ -161,7 +161,6 @@ const VERTEX_BUFFER_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX.union
 const FAN_INDEX_LABEL: &str = "femtovg fan indices";
 const FAN_INDEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDEX.union(wgpu::BufferUsages::COPY_DST);
 
-/// Replaces `buffer` with a larger one when `needed` bytes no longer fit.
 /// Copies `bytes` to the start of `target` in `encoder`'s command buffer: from the belt, or,
 /// past a chunk, from a buffer of their own. The belt keeps a chunk it made for a larger
 /// write and hands it out again only to a write that fits, so frames that each write a little
@@ -198,6 +197,7 @@ fn stage_bytes(
     encoder.copy_buffer_to_buffer(&staged, 0, target, 0, size.get());
 }
 
+/// Replaces `buffer` with a larger one when `needed` bytes no longer fit.
 fn grow_buffer(device: &wgpu::Device, buffer: &mut wgpu::Buffer, needed: u64, label: &str, usage: wgpu::BufferUsages) {
     if buffer.size() >= needed {
         return;
