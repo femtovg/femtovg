@@ -405,8 +405,9 @@ const MAX_FAN: usize = 65_535;
 // At a dpi of 1: a cubic piece is flat once its control points' distances
 // from its chord sum to under the square root of TESS_TOL, in pixels, and
 // points nearer each other than DIST_TOL pixels may be taken as one.
-// The most textures (1 MiB each) that the atlas of directly drawn color glyphs keeps past a flush.
-const EPHEMERAL_ATLAS_TEXTURES: usize = 4;
+// The most bytes of textures (1 MiB each) that the atlas of directly drawn color glyphs keeps
+// past a flush. A 1920 by 1080 frame covered with different 256 px emoji draws from 32.
+const EPHEMERAL_ATLAS_BYTES: usize = 32 << 20;
 const TESS_TOL: f32 = 0.125;
 const DIST_TOL: f32 = 0.01;
 
@@ -418,10 +419,9 @@ pub struct Canvas<T: Renderer> {
     renderer: T,
     text_context: Rc<RefCell<TextContextImpl>>,
     glyph_atlas: Rc<GlyphAtlas>,
-    // Glyph atlas used for direct rendering of color glyphs. It is dropped by the flush of a
-    // frame that drew none from it, or that left it above EPHEMERAL_ATLAS_TEXTURES.
+    // Glyph atlas used for direct rendering of color glyphs. A flush keeps the textures its
+    // frame drew from, up to EPHEMERAL_ATLAS_BYTES, and drops the others.
     ephemeral_glyph_atlas: Option<Rc<GlyphAtlas>>,
-    ephemeral_glyph_atlas_used: bool,
     current_render_target: RenderTarget,
     state_stack: Vec<State>,
     // Saves (false) and layers (true) taken past MAX_STATE_DEPTH, innermost
@@ -532,7 +532,6 @@ where
             text_context,
             glyph_atlas,
             ephemeral_glyph_atlas: None,
-            ephemeral_glyph_atlas_used: false,
             current_render_target: RenderTarget::Screen,
             state_stack: Vec::new(),
             overflow: Vec::new(),
@@ -579,7 +578,6 @@ where
             text_context: text_context.0,
             glyph_atlas,
             ephemeral_glyph_atlas: None,
-            ephemeral_glyph_atlas_used: false,
             current_render_target: RenderTarget::Screen,
             state_stack: Vec::new(),
             overflow: Vec::new(),
@@ -750,20 +748,16 @@ where
         command_buffer
     }
 
-    /// Ends a frame for the atlas of directly drawn color glyphs. The atlas stays while each
-    /// frame draws from it, so that a still or turning emoji is decoded and resized once and
-    /// not in every frame. A scale that changes with every frame adds a size of each glyph in
-    /// every frame: past EPHEMERAL_ATLAS_TEXTURES the atlas starts over.
+    /// Ends a frame for the atlas of directly drawn color glyphs. Its textures stay while each
+    /// frame draws from them, so that still, moving or turning emoji are decoded and resized
+    /// once and not in every frame, however many they are. A scale that changes with every
+    /// frame bakes each glyph at a new size in every frame, and the sizes of the frame before
+    /// go with that frame's textures. Past EPHEMERAL_ATLAS_BYTES the newest textures go too,
+    /// and the next frame bakes their glyphs again.
     fn release_ephemeral_glyph_atlas(&mut self) {
-        let used = std::mem::take(&mut self.ephemeral_glyph_atlas_used);
-        let keep = used
-            && self
-                .ephemeral_glyph_atlas
-                .as_ref()
-                .is_some_and(|atlas| atlas.glyph_textures.borrow().len() <= EPHEMERAL_ATLAS_TEXTURES);
-        if !keep {
-            if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
-                atlas.clear(self);
+        if let Some(atlas) = self.ephemeral_glyph_atlas.clone() {
+            if !atlas.end_frame(self, EPHEMERAL_ATLAS_BYTES) {
+                self.ephemeral_glyph_atlas = None;
             }
         }
     }
@@ -2542,7 +2536,6 @@ where
                 // atlas of their own that lasts while frames draw from it. Its quads can lie anywhere
                 // between pixels, so it is sampled linearly; the glyph atlas stays NEAREST.
                 let atlas = if need_direct_rendering {
-                    self.ephemeral_glyph_atlas_used = true;
                     self.ephemeral_glyph_atlas
                         .get_or_insert_with(|| Rc::new(GlyphAtlas::new_linear(&self.text_context)))
                         .clone()
@@ -2760,6 +2753,8 @@ pub struct RecordingRenderer {
     pub image_allocation_attempts: usize,
     /// Number of backend images released.
     pub image_deletion_count: usize,
+    /// Number of image updates that succeeded.
+    pub image_update_count: usize,
     /// When true, each image stores the pixels of every RGBA `update_image` call it
     /// receives.
     pub retain_image_updates: bool,
@@ -2824,6 +2819,7 @@ impl Renderer for RecordingRenderer {
         if self.fail_image_updates {
             return Err(ErrorKind::UnknownError);
         }
+        self.image_update_count += 1;
         if let (true, crate::ImageSource::Rgba(pixels)) = (self.retain_image_updates, data) {
             let (pixels, width, height) = pixels.to_contiguous_buf();
             let pixels = imgref::ImgVec::new(pixels.into_owned(), width, height);
@@ -5413,39 +5409,121 @@ fn png_glyphs_drawn_directly_use_an_ephemeral_atlas() {
     }
 }
 
-/// The atlas of directly drawn color glyphs starts over once a frame leaves it with more
-/// textures than it may keep: a scale that changes every frame adds a size in every frame.
-#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
-#[test]
-fn the_ephemeral_atlas_starts_over_past_its_texture_limit() {
-    use crate::text::test_fonts::png_glyph_font;
-
+/// A canvas with the PNG glyph font, and a function that fills its glyph at each of `sizes`
+/// font sizes in px and ends the frame. Each size above 256 px takes an atlas texture (1 MiB)
+/// of its own in the atlas of directly drawn color glyphs.
+#[cfg(all(test, any(feature = "swash", all(feature = "textlayout", feature = "image-loading"))))]
+fn png_glyph_frames() -> (
+    Canvas<RecordingRenderer>,
+    impl Fn(&mut Canvas<RecordingRenderer>, &[f32]),
+) {
     let text_context = TextContext::default();
-    let font = text_context.add_font_mem(&png_glyph_font()).unwrap();
+    let font = text_context
+        .add_font_mem(&crate::text::test_fonts::png_glyph_font())
+        .unwrap();
     let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), text_context).unwrap();
     canvas.set_size(400, 400, 1.0);
-    let glyph = [PositionedGlyph {
-        x: 10.0,
-        y: 100.0,
-        glyph_id: 0,
-    }];
-    // Each size above 256 px takes an atlas texture of its own.
-    let mut most_textures = 0;
-    for frame in 0..3 * EPHEMERAL_ATLAS_TEXTURES {
-        let paint = Paint::color(Color::black()).with_font_size(300.0 + frame as f32);
-        canvas.fill_glyph_run(font, &[], glyph.clone(), &paint).unwrap();
+    let frame = move |canvas: &mut Canvas<RecordingRenderer>, sizes: &[f32]| {
+        for &size in sizes {
+            let paint = Paint::color(Color::black()).with_font_size(size);
+            let glyph = PositionedGlyph {
+                x: 10.0,
+                y: 100.0,
+                glyph_id: 0,
+            };
+            canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        }
         canvas.flush_to_output(());
-        let textures = canvas
+    };
+    (canvas, frame)
+}
+
+/// A frame that draws the large color glyphs the frame before it drew bakes none of them
+/// again, however many atlas textures they take: each is decoded, resized and uploaded once.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn a_steady_frame_of_large_color_glyphs_bakes_none_again() {
+    let (mut canvas, frame) = png_glyph_frames();
+    let sizes: Vec<f32> = (0..12).map(|glyph| 300.0 + glyph as f32).collect();
+    for _frame in 0..3 {
+        frame(&mut canvas, &sizes);
+        let atlas = canvas
             .ephemeral_glyph_atlas
             .as_ref()
-            .map_or(0, |atlas| atlas.glyph_textures.borrow().len());
-        most_textures = most_textures.max(textures);
-        assert!(
-            textures <= EPHEMERAL_ATLAS_TEXTURES,
-            "frame {frame}: {textures} textures"
-        );
+            .expect("the atlas outlives the frame");
+        assert_eq!(atlas.glyph_textures.borrow().len(), sizes.len());
+        assert_eq!(canvas.renderer.image_update_count, sizes.len(), "bitmaps uploaded");
+        assert_eq!(canvas.renderer.image_allocation_attempts, sizes.len(), "textures made");
+        assert_eq!(canvas.renderer.image_deletion_count, 0);
     }
-    assert_eq!(most_textures, EPHEMERAL_ATLAS_TEXTURES);
+}
+
+/// A scale that changes with every frame bakes a size in every frame. The atlas holds what
+/// the last frame drew from: the sizes before it go when a frame no longer draws them.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn the_ephemeral_atlas_drops_the_textures_a_frame_no_longer_draws_from() {
+    use crate::paint::GlyphTexture;
+
+    let (mut canvas, frame) = png_glyph_frames();
+    let still = 300.0;
+    for step in 0..8 {
+        let growing = 310.0 + step as f32;
+        frame(&mut canvas, &[still, growing]);
+        let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap();
+        assert_eq!(atlas.glyph_textures.borrow().len(), 2, "step {step}");
+        assert_eq!(atlas.rendered_glyphs.borrow().len(), 2, "step {step}");
+        // The still glyph is baked once, the growing one in each frame, and each frame
+        // releases the texture of the size before it.
+        assert_eq!(canvas.renderer.image_update_count, 2 + step, "step {step}");
+        assert_eq!(canvas.renderer.image_deletion_count, step, "step {step}");
+        // Each glyph keeps drawing from its own texture, whose index moved.
+        let mut drawn: Vec<ImageId> = canvas
+            .renderer
+            .last_commands
+            .borrow()
+            .iter()
+            .filter_map(|command| match command.glyph_texture {
+                GlyphTexture::ColorTexture(image) => Some(image),
+                _ => None,
+            })
+            .collect();
+        let mut held: Vec<ImageId> = atlas.glyph_textures.borrow().iter().map(|t| t.image_id).collect();
+        drawn.sort_by_key(|image| format!("{image:?}"));
+        held.sort_by_key(|image| format!("{image:?}"));
+        assert_eq!(drawn, held, "step {step}");
+        assert!(held.iter().all(|&image| canvas.images.info(image).is_some()));
+    }
+
+    // A frame that draws nothing from the atlas releases it.
+    canvas.flush_to_output(());
+    assert!(canvas.ephemeral_glyph_atlas.is_none());
+    assert_eq!(
+        canvas.renderer.image_deletion_count,
+        canvas.renderer.image_allocation_attempts
+    );
+}
+
+/// The atlas keeps at most EPHEMERAL_ATLAS_BYTES past a flush. A frame that draws from more
+/// has its newest textures released, and the next frame bakes only their glyphs again.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn the_ephemeral_atlas_keeps_no_more_than_its_byte_limit_past_a_flush() {
+    use crate::text::TEXTURE_SIZE;
+
+    let texture_bytes = TEXTURE_SIZE * TEXTURE_SIZE * 4;
+    let most_textures = EPHEMERAL_ATLAS_BYTES / texture_bytes;
+    let over = 3;
+    let (mut canvas, frame) = png_glyph_frames();
+    let sizes: Vec<f32> = (0..most_textures + over).map(|glyph| 300.0 + glyph as f32).collect();
+    for frames in 1..=3 {
+        frame(&mut canvas, &sizes);
+        let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap();
+        assert_eq!(atlas.glyph_textures.borrow().len(), most_textures);
+        assert_eq!(atlas.rendered_glyphs.borrow().len(), most_textures);
+        assert_eq!(canvas.renderer.image_update_count, most_textures + frames * over);
+        assert_eq!(canvas.renderer.image_deletion_count, frames * over);
+    }
 }
 
 /// A PNG glyph is drawn at a whole pixel, so drawing it at two subpixel offsets

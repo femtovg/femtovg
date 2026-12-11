@@ -250,6 +250,8 @@ pub struct RenderedGlyph {
 pub struct FontTexture {
     pub atlas: Atlas,
     pub(crate) image_id: ImageId,
+    // A glyph was drawn from the texture since GlyphAtlas::end_frame() last ran.
+    drawn: std::cell::Cell<bool>,
 }
 
 /// `TextContext` provides functionality for text processing in femtovg.
@@ -745,6 +747,7 @@ impl GlyphAtlas {
             };
 
             if let Some(texture) = self.glyph_textures.borrow().get(rendered.texture_index) {
+                texture.drawn.set(true);
                 let image_id = texture.image_id;
                 let size = texture.atlas.size();
                 let itw = 1.0 / size.0 as f32;
@@ -1340,7 +1343,11 @@ impl GlyphAtlas {
                 }
             }
 
-            self.glyph_textures.borrow_mut().push(FontTexture { atlas, image_id });
+            self.glyph_textures.borrow_mut().push(FontTexture {
+                atlas,
+                image_id,
+                drawn: std::cell::Cell::new(false),
+            });
 
             let index = self.glyph_textures.borrow().len() - 1;
             texture_search_result = Some((index, image_id, loc));
@@ -1349,13 +1356,49 @@ impl GlyphAtlas {
         texture_search_result.ok_or(ErrorKind::UnknownError)
     }
 
-    pub(crate) fn clear<T: Renderer>(&self, canvas: &mut Canvas<T>) {
-        let image_ids = std::mem::take(&mut *self.glyph_textures.borrow_mut())
-            .into_iter()
-            .map(|font_texture| font_texture.image_id);
-        image_ids.for_each(|id| canvas.delete_image(id));
+    /// Ends a frame, after its commands are rendered: keeps the textures a glyph was drawn from
+    /// since the last call, the oldest first up to `max_bytes`, and deletes the others with
+    /// their glyphs. So a frame that draws what the last one drew places no glyph, and what a
+    /// frame no longer draws is held no longer. Returns whether a texture is left.
+    pub(crate) fn end_frame<T: Renderer>(&self, canvas: &mut Canvas<T>, max_bytes: usize) -> bool {
+        let mut textures = self.glyph_textures.borrow_mut();
+        let mut kept_bytes = 0;
+        // Each texture's index after this call, if it stays.
+        let new_indices: Vec<Option<usize>> = {
+            let mut kept = 0;
+            let mut new_index = |texture: &FontTexture| {
+                let (width, height) = texture.atlas.size();
+                let bytes = width * height * 4;
+                if !texture.drawn.replace(false) || kept_bytes + bytes > max_bytes {
+                    return None;
+                }
+                kept_bytes += bytes;
+                kept += 1;
+                Some(kept - 1)
+            };
+            textures.iter().map(&mut new_index).collect()
+        };
+        if new_indices.iter().all(Option::is_some) {
+            return !textures.is_empty();
+        }
 
-        self.rendered_glyphs.borrow_mut().clear();
+        let mut stays = new_indices.iter();
+        textures.retain(|texture| {
+            let stays = stays.next().is_some_and(Option::is_some);
+            if !stays {
+                // The frame's commands are rendered, so nothing waits to draw from the image.
+                canvas.images.remove(&mut canvas.renderer, texture.image_id);
+            }
+            stays
+        });
+        // A glyph the font lacks has an entry for each size it was asked at: those go as well.
+        self.rendered_glyphs.borrow_mut().retain(|_, rendered| {
+            let Some(rendered) = rendered else { return false };
+            let new_index = new_indices[rendered.texture_index];
+            rendered.texture_index = new_index.unwrap_or(0);
+            new_index.is_some()
+        });
+        !textures.is_empty()
     }
 }
 
