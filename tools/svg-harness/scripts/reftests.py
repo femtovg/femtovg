@@ -2,7 +2,7 @@
 """reftests.py BUILD [BUILD2] [threshold=0.15] [group=G] [framings=z1,z2,z4,hd] [engines=E,...] [workers=N]
 
 The reftest pairs of the corpus, X.svg with X-ref.svg beside it: a pair passes when the build renders the two
-alike at every framing - at most `threshold` % of pixels beyond 20/255 apart. Each pair is checked in every browser
+alike at every framing - at most `threshold` % of pixels beyond 16/255 apart. Each pair is checked in every browser
 engine too (default chromium, firefox and webkit on macOS or webkitgtk on Linux; references missing are made now).
 A pair counts when at least one engine renders it alike; one that every engine renders apart is
 reference-inconsistent and listed separately, not counted as a failure. With BUILD2, flips between builds are bold.
@@ -72,7 +72,7 @@ def main():
     for b, label in zip(builds, labels):
         summary.append((label, len(consistent), sum(passes(r[b]) for r in consistent),
                         sum(not passes(r[b]) for r in consistent), len(inconsistent)))
-    print(f'## Reftests: within {threshold:g} % of pixels beyond 20/255 at {", ".join(framings)}\n')
+    print(f'## Reftests: within {threshold:g} % of pixels beyond 16/255 at {", ".join(framings)}\n')
     print(table(['build', 'pairs', 'pass', 'fail', 'reference-inconsistent (left out)'], summary))
 
     groups = collections.defaultdict(list)

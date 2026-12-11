@@ -314,6 +314,165 @@ pub struct PathCache {
     mean_width: Option<(FillRule, OutlineWidth)>,
 }
 
+/// Flattens a cubic into chords: a piece whose control points lie close
+/// enough to the line between its ends is taken as that line, and any
+/// other is halved, to ten halvings, the left half first. A chord lies
+/// on the inner side of its piece's bend, off the curve by up to its
+/// sagitta, so each point between two chords is moved outward, toward
+/// their control points, by the mean of their [`CHORD_SHIFT`]s: the
+/// chords then cross the curve and stray about half the sagitta either
+/// side. `point` takes each point between two chords, and the cubic's end,
+/// which stays on it, is returned if any chord was taken. `straddle` grows
+/// to the square of the farthest a point was moved.
+pub(crate) fn flatten_cubic(
+    curve: [f32; 8],
+    tess_tol: f32,
+    dist_tol: f32,
+    straddle: &mut f32,
+    mut point: impl FnMut(f32, f32),
+) -> Option<[f32; 2]> {
+    // The right halves still to flatten, the nearest last, each with its
+    // depth: one at most per depth.
+    let mut pending = [([0.0; 8], 0u8); 10];
+    let mut count = 0;
+    let (mut piece, mut depth) = (curve, 0u8);
+    // The end of the last chord, held until the next chord's shift is
+    // known, and its own shift.
+    let mut held: Option<([f32; 2], [f32; 2])> = None;
+    // The contour's last point: the cubic's start, then each point taken.
+    let mut last = [curve[0], curve[1]];
+
+    loop {
+        #[cfg(test)]
+        tests::BEZIER_PIECES.with(|pieces| pieces.set(pieces.get() + 1));
+
+        let [x1, y1, x2, y2, x3, y3, x4, y4] = piece;
+        let dx = x4 - x1;
+        let dy = y4 - y1;
+        // The control points' distances to the right of the chord, times its length.
+        let d2 = (x2 - x4) * dy - (y2 - y4) * dx;
+        let d3 = (x3 - x4) * dy - (y3 - y4) * dx;
+        let chord = dx * dx + dy * dy;
+
+        if (d2.abs() + d3.abs()) * (d2.abs() + d3.abs()) < tess_tol * chord {
+            let bend = if chord > 0.0 {
+                -CHORD_SHIFT * 0.5 * (d2 + d3) / chord
+            } else {
+                0.0
+            };
+            let shift = [-dy * bend, dx * bend];
+            if let Some((at, previous)) = held.replace(([x4, y4], shift)) {
+                let mean = [(previous[0] + shift[0]) * 0.5, (previous[1] + shift[1]) * 0.5];
+                *straddle = straddle.max(mean[0] * mean[0] + mean[1] * mean[1]);
+                // A point within dist_tol of the last is dropped, as `add_point` would; it has no flags to merge.
+                let next = [at[0] + mean[0], at[1] + mean[1]];
+                let (ex, ey) = (next[0] - last[0], next[1] - last[1]);
+                if ex * ex + ey * ey >= dist_tol * dist_tol {
+                    point(next[0], next[1]);
+                    last = next;
+                }
+            }
+        } else if depth < 10 {
+            let x12 = (x1 + x2) * 0.5;
+            let y12 = (y1 + y2) * 0.5;
+            let x23 = (x2 + x3) * 0.5;
+            let y23 = (y2 + y3) * 0.5;
+            let x34 = (x3 + x4) * 0.5;
+            let y34 = (y3 + y4) * 0.5;
+            let x123 = (x12 + x23) * 0.5;
+            let y123 = (y12 + y23) * 0.5;
+            let x234 = (x23 + x34) * 0.5;
+            let y234 = (y23 + y34) * 0.5;
+            let x1234 = (x123 + x234) * 0.5;
+            let y1234 = (y123 + y234) * 0.5;
+
+            depth += 1;
+            pending[count] = ([x1234, y1234, x234, y234, x34, y34, x4, y4], depth);
+            count += 1;
+            piece = [x1, y1, x12, y12, x123, y123, x1234, y1234];
+            continue;
+        }
+
+        // A piece is taken or, past ten halvings, dropped: on to the
+        // nearest right half left.
+        let Some(next) = count.checked_sub(1) else {
+            break;
+        };
+        count = next;
+        (piece, depth) = pending[count];
+    }
+
+    held.map(|(at, _)| at)
+}
+
+/// A path's contours as edges, each contour closed, for a mask of what the
+/// path's fill covers under a rule that does not ask which contour is a
+/// hole ([`Verb::Solid`] and [`Verb::Hole`] are not read): the curves are
+/// flattened as [`PathCache::new`] flattens them, and nothing else is worked
+/// out or kept.
+pub(crate) fn outline_edges(
+    verbs: impl Iterator<Item = Verb>,
+    transform: &Transform2D,
+    tess_tol: f32,
+    dist_tol: f32,
+    mut edge: impl FnMut([f32; 2], [f32; 2]),
+) {
+    let mut start: Option<[f32; 2]> = None;
+    let mut last = [0.0; 2];
+    for verb in verbs {
+        match verb {
+            Verb::MoveTo(x, y) => {
+                if let Some(start) = start {
+                    edge(last, start);
+                }
+                last = transform.transform_point(x, y).into();
+                start = Some(last);
+            }
+            Verb::LineTo(x, y) => {
+                let to = transform.transform_point(x, y).into();
+                if start.is_some() {
+                    edge(last, to);
+                } else {
+                    start = Some(to);
+                }
+                last = to;
+            }
+            Verb::BezierTo(c1x, c1y, c2x, c2y, x, y) => {
+                if start.is_none() {
+                    continue;
+                }
+                let (c1x, c1y) = transform.transform_point(c1x, c1y);
+                let (c2x, c2y) = transform.transform_point(c2x, c2y);
+                let (x, y) = transform.transform_point(x, y);
+                let end = flatten_cubic(
+                    [last[0], last[1], c1x, c1y, c2x, c2y, x, y],
+                    tess_tol,
+                    dist_tol,
+                    &mut 0.0,
+                    |x, y| {
+                        edge(last, [x, y]);
+                        last = [x, y];
+                    },
+                );
+                if let Some(end) = end {
+                    edge(last, end);
+                    last = end;
+                }
+            }
+            Verb::Close => {
+                if let Some(start) = start {
+                    edge(last, start);
+                    last = start;
+                }
+            }
+            Verb::Solid | Verb::Hole => {}
+        }
+    }
+    if let Some(start) = start {
+        edge(last, start);
+    }
+}
+
 impl PathCache {
     /// Whether the fill is one convex contour, which needs no stencil.
     pub(crate) fn is_convex(&self) -> bool {
@@ -645,87 +804,15 @@ impl PathCache {
         }
     }
 
-    /// Flattens a cubic into chords: a piece whose control points lie close
-    /// enough to the line between its ends is taken as that line, and any
-    /// other is halved, to ten halvings, the left half first. A chord lies
-    /// on the inner side of its piece's bend, off the curve by up to its
-    /// sagitta, so each point between two chords is moved outward, toward
-    /// their control points, by the mean of their [`CHORD_SHIFT`]s: the
-    /// chords then cross the curve and stray about half the sagitta either
-    /// side. The cubic's end stays on it and takes `flags`.
+    /// Flattens a cubic into the contour with [`flatten_cubic`]. The cubic's
+    /// end stays on it and takes `flags`.
     fn tesselate_bezier(&mut self, curve: [f32; 8], flags: PointFlags, tess_tol: f32, dist_tol: f32) {
-        // The right halves still to flatten, the nearest last, each with its
-        // depth: one at most per depth.
-        let mut pending = [([0.0; 8], 0u8); 10];
-        let mut count = 0;
-        let (mut piece, mut depth) = (curve, 0u8);
-        // The end of the last chord, held until the next chord's shift is
-        // known, and its own shift.
-        let mut held: Option<([f32; 2], [f32; 2])> = None;
-        // The contour's last point: the cubic's start, then each point taken.
-        let mut last = [curve[0], curve[1]];
-
-        loop {
-            #[cfg(test)]
-            tests::BEZIER_PIECES.with(|pieces| pieces.set(pieces.get() + 1));
-
-            let [x1, y1, x2, y2, x3, y3, x4, y4] = piece;
-            let dx = x4 - x1;
-            let dy = y4 - y1;
-            // The control points' distances to the right of the chord, times its length.
-            let d2 = (x2 - x4) * dy - (y2 - y4) * dx;
-            let d3 = (x3 - x4) * dy - (y3 - y4) * dx;
-            let chord = dx * dx + dy * dy;
-
-            if (d2.abs() + d3.abs()) * (d2.abs() + d3.abs()) < tess_tol * chord {
-                let bend = if chord > 0.0 {
-                    -CHORD_SHIFT * 0.5 * (d2 + d3) / chord
-                } else {
-                    0.0
-                };
-                let shift = [-dy * bend, dx * bend];
-                if let Some((at, previous)) = held.replace(([x4, y4], shift)) {
-                    let mean = [(previous[0] + shift[0]) * 0.5, (previous[1] + shift[1]) * 0.5];
-                    self.straddle = self.straddle.max(mean[0] * mean[0] + mean[1] * mean[1]);
-                    // A point within dist_tol of the last is dropped, as `add_point` would; it has no flags to merge.
-                    let point = [at[0] + mean[0], at[1] + mean[1]];
-                    let (ex, ey) = (point[0] - last[0], point[1] - last[1]);
-                    if ex * ex + ey * ey >= dist_tol * dist_tol {
-                        self.push_point(point[0], point[1], PointFlags::empty());
-                        last = point;
-                    }
-                }
-            } else if depth < 10 {
-                let x12 = (x1 + x2) * 0.5;
-                let y12 = (y1 + y2) * 0.5;
-                let x23 = (x2 + x3) * 0.5;
-                let y23 = (y2 + y3) * 0.5;
-                let x34 = (x3 + x4) * 0.5;
-                let y34 = (y3 + y4) * 0.5;
-                let x123 = (x12 + x23) * 0.5;
-                let y123 = (y12 + y23) * 0.5;
-                let x234 = (x23 + x34) * 0.5;
-                let y234 = (y23 + y34) * 0.5;
-                let x1234 = (x123 + x234) * 0.5;
-                let y1234 = (y123 + y234) * 0.5;
-
-                depth += 1;
-                pending[count] = ([x1234, y1234, x234, y234, x34, y34, x4, y4], depth);
-                count += 1;
-                piece = [x1, y1, x12, y12, x123, y123, x1234, y1234];
-                continue;
-            }
-
-            // A piece is taken or, past ten halvings, dropped: on to the
-            // nearest right half left.
-            let Some(next) = count.checked_sub(1) else {
-                break;
-            };
-            count = next;
-            (piece, depth) = pending[count];
-        }
-
-        if let Some((at, _)) = held {
+        let mut straddle = self.straddle;
+        let end = flatten_cubic(curve, tess_tol, dist_tol, &mut straddle, |x, y| {
+            self.push_point(x, y, PointFlags::empty());
+        });
+        self.straddle = straddle;
+        if let Some(at) = end {
             self.add_point(at[0], at[1], flags, dist_tol);
         }
     }

@@ -5,12 +5,32 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `WGPURenderer::set_cpu_coverage_masks` and `OpenGl::set_cpu_coverage_masks`
+  choose between drawing glyph masks on the GPU and rasterizing them on the CPU.
+  An application on WGPU's OpenGL backend whose adapter reports `R16Float` as a
+  blendable render target can turn the GPU passes on with it.
 - `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
   to the first draw, and returns the error of the first that fails to build: call
   it after `new` to fall back to another renderer, or to build them ahead of time.
 
 ### Changed
 
+- Text from the glyph atlas is drawn from exact coverage masks: each pixel of a
+  glyph gets the share of it the outline covers, at the scale the text is drawn
+  at. A mask was eight samples (nine levels of coverage) at a scale rounded to
+  1/32, which drew text at a scale of 0.3 with 8 % too much ink and merged thin
+  strokes of small CJK text. A frame's new masks are drawn on the GPU in two
+  passes for each atlas texture, before its first pass, where the backend has a
+  half-float render target (WGPU except on its OpenGL backend; OpenGL ES 3 and
+  OpenGL 3.3 with instanced draws), and rasterized on the CPU and uploaded
+  elsewhere. A stroked glyph's mask is clipped to its atlas cell, so a miter no
+  longer shows in a neighbouring glyph.
+- Glyph mask textures take one byte a texel instead of four, and the atlas keeps
+  16 of them (4 MiB): past that, the texture drawn from longest ago starts over.
+  The atlas no longer grows without bound while text is zoomed. A frame that
+  draws from more keeps them all.
+- Custom renderers: `CommandType` has a new `CoverageMasks` command, which a
+  `Renderer` must write into its image for text to appear.
 - `OpenGl::new` builds 3 shader programs instead of 27. Each other program is
   built by the first draw that needs it, in the frame that draws it: start-up is
   faster on drivers with a slow shader compiler, at the cost of a one-time stall
@@ -23,6 +43,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- WGPU: a frame whose vertices, fan indices or glyph mask edges take more than
+  1 MiB stages them in a buffer of their own, freed after the frame. The staging
+  belt kept a chunk for each such upload that no earlier chunk could hold: frames
+  that each uploaded a little more than the last, as a zoom into a page of text
+  does, each left one behind.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 

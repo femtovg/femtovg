@@ -17,7 +17,7 @@ TMP = os.path.join(OUT, 'tmp')
 
 # ---- thresholds: the one place every report takes them from -------------------------------------------------
 # A pixel differs when any channel is more than this many 255ths off; below it, antialiasing noise dominates.
-DIFF_LEVEL = 20
+DIFF_LEVEL = 16
 # Major accuracy change: a frame or group moving by at least this many percentage points of its pixels.
 MAJOR_PIXEL_POINTS = 1.0
 # Major timing change: a median ratio this far from 1 (in %), with the pair spread on one side of zero.

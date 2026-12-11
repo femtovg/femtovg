@@ -4,11 +4,7 @@
 //! own subpixel offset.
 
 use super::*;
-use crate::{
-    budgets::MAX_STATE_DEPTH,
-    renderer::{CommandType, Vertex},
-    LayerEffects, RecordingRenderer,
-};
+use crate::{budgets::MAX_STATE_DEPTH, renderer::CommandType, Color, LayerEffects, RecordingRenderer, RenderTarget};
 
 const FONT: &[u8] = include_bytes!("../../examples/assets/RobotoFlex-VariableFont.ttf");
 
@@ -110,85 +106,57 @@ fn keeping_caller_state<R>(canvas: &mut TestCanvas, context: &str, draw: impl Fn
     result
 }
 
-/// One glyph mask in the command queue: the atlas image, the cleared rect as
-/// `[x0, y0, x1, y1]`, and the vertices of each sample drawn after the clear.
+/// One glyph mask in the command queue: the atlas image, the texels written as
+/// `[x, y, width, height]`, and the outline's edges.
 #[derive(Debug, PartialEq)]
 struct QueuedMask {
     image: ImageId,
-    clear: [f32; 4],
-    samples: Vec<Vec<Vertex>>,
+    rect: [u16; 4],
+    edges: Vec<[f32; 4]>,
 }
 
-/// Parses the command queue into the masks drawn on atlas textures, in order.
+/// The masks queued for atlas textures, in order.
 fn queued_masks(canvas: &TestCanvas) -> Vec<QueuedMask> {
-    let textures = canvas.glyph_atlas.glyph_textures.borrow();
-    let verts =
-        |range: Option<(usize, usize)>| range.map_or(&[][..], |(start, count)| &canvas.verts[start..start + count]);
-    let mut atlas = None;
-    let mut masks = Vec::new();
+    let mut queued = Vec::new();
     for command in &canvas.commands {
-        match command.cmd_type {
-            CommandType::SetRenderTarget(target) => {
-                atlas = textures
-                    .iter()
-                    .map(|texture| texture.image_id)
-                    .find(|image| target == RenderTarget::Image(*image));
-            }
-            CommandType::ClearRect { .. } => {
-                let Some(image) = atlas else { continue };
-                let corners = verts(command.triangles_verts);
-                let bound = |pick: fn(&Vertex) -> f32, fold: fn(f32, f32) -> f32| {
-                    corners.iter().map(pick).reduce(fold).unwrap()
-                };
-                masks.push(QueuedMask {
-                    image,
-                    clear: [
-                        bound(|v| v.x, f32::min),
-                        bound(|v| v.y, f32::min),
-                        bound(|v| v.x, f32::max),
-                        bound(|v| v.y, f32::max),
-                    ],
-                    samples: Vec::new(),
-                });
-            }
-            _ => {
-                if let (Some(_), Some(mask)) = (atlas, masks.last_mut()) {
-                    let mut sample = verts(command.triangles_verts).to_vec();
-                    for drawable in &command.drawables {
-                        sample.extend_from_slice(verts(drawable.fill_verts));
-                        sample.extend_from_slice(verts(drawable.stroke_verts));
-                    }
-                    mask.samples.push(sample);
+        if let CommandType::CoverageMasks { image, masks } = &command.cmd_type {
+            queued.extend(masks.cells.iter().map(|cell| {
+                let (first, count) = cell.edges;
+                QueuedMask {
+                    image: *image,
+                    rect: cell.rect,
+                    edges: masks.edges[first as usize..(first + count) as usize].to_vec(),
                 }
-            }
+            }));
         }
     }
-    masks
+    queued
 }
 
-/// Returns a cached glyph's atlas cell in `clear_rect()` coordinates, where y is
-/// measured from the bottom of the texture.
-fn cell(glyph: &RenderedGlyph) -> [f32; 4] {
-    let x0 = glyph.atlas_x as f32;
-    let y0 = (TEXTURE_SIZE as u32 - glyph.atlas_y - glyph.height) as f32;
-    [x0, y0, x0 + glyph.width as f32, y0 + glyph.height as f32]
+/// A cached glyph's atlas cell with its margin, as a mask's rect: `[x, y, width, height]`.
+fn cell(glyph: &RenderedGlyph) -> [u16; 4] {
+    [
+        glyph.atlas_x - GLYPH_MARGIN,
+        glyph.atlas_y - GLYPH_MARGIN,
+        glyph.width + 2 * GLYPH_MARGIN,
+        glyph.height + 2 * GLYPH_MARGIN,
+    ]
+    .map(|v| v as u16)
 }
 
-/// Asserts that every cached glyph has a clear and eight samples queued for its
-/// cell. A cached glyph without them would be drawn from an empty cell. Only
-/// valid when every cached glyph is a path glyph, as with stroked text.
+/// Asserts that every cached glyph has a mask with edges queued for its cell. A cached glyph
+/// without one would be drawn from an empty cell. Only valid when every cached glyph is a
+/// path glyph, as with stroked text.
 fn assert_every_cached_glyph_has_its_mask_queued(canvas: &TestCanvas) {
     let masks = queued_masks(canvas);
     let textures = canvas.glyph_atlas.glyph_textures.borrow();
-    let margin = GLYPH_MARGIN as f32;
     for glyph in canvas.glyph_atlas.rendered_glyphs.borrow().values().flatten() {
-        let [x0, y0, x1, y1] = cell(glyph);
-        let cleared = [x0 - margin, y0 - margin, x1 + margin, y1 + margin];
+        let rect = cell(glyph);
         let image = textures[glyph.texture_index].image_id;
-        let mask = masks.iter().find(|mask| mask.image == image && mask.clear == cleared);
+        let mask = masks.iter().find(|mask| mask.image == image && mask.rect == rect);
         assert!(
-            mask.is_some_and(|mask| mask.samples.len() == 8 && mask.samples.iter().all(|sample| !sample.is_empty())),
-            "{glyph:?} is cached but has no clear and eight samples queued for {cleared:?}"
+            mask.is_some_and(|mask| !mask.edges.is_empty()),
+            "{glyph:?} is cached but has no mask with edges queued for {rect:?}"
         );
     }
 }
@@ -202,26 +170,36 @@ fn oversized_stroke_paint() -> Paint {
     Paint::color(Color::black()).with_font_size(40.0).with_line_width(480.0)
 }
 
-/// Swash uploads glyphs immediately, but a queued `ClearRect` runs at flush.
-/// A clear that overlaps an uploaded glyph would erase it.
-#[cfg(all(feature = "swash", feature = "debug_inspector"))]
+/// Swash uploads glyphs as they are placed, and a queued mask is written when the frame is
+/// drawn: one that overlaps an uploaded glyph would overwrite it.
+#[cfg(feature = "swash")]
 #[test]
-fn no_queued_clear_covers_an_uploaded_glyph() {
+fn no_queued_mask_covers_an_uploaded_glyph() {
     let (mut canvas, font) = canvas();
     let paint = Paint::color(Color::black()).with_font_size(24.0);
     canvas.fill_glyph_run(font, &[], glyphs("Atlas"), &paint).unwrap();
+    canvas
+        .stroke_glyph_run(font, &[], glyphs("Atlas"), &stroke_paint())
+        .unwrap();
 
     let rendered = canvas.glyph_atlas.rendered_glyphs.borrow();
     let textures = canvas.glyph_atlas.glyph_textures.borrow();
-    assert_eq!(rendered.values().flatten().count(), 5, "every glyph is in the atlas");
+    let masks = queued_masks(&canvas);
+    assert_eq!(rendered.values().flatten().count(), 10, "every glyph is in the atlas");
+    assert_eq!(masks.len(), 5, "the strokes are masks, the fills swash's uploads");
     for glyph in rendered.values().flatten() {
-        let [left, top, right, bottom] = cell(glyph);
+        let [left, top, width, height] = cell(glyph);
         let image = textures[glyph.texture_index].image_id;
-        for mask in queued_masks(&canvas).iter().filter(|mask| mask.image == image) {
-            let [x0, y0, x1, y1] = mask.clear;
+        for mask in masks
+            .iter()
+            .filter(|mask| mask.image == image && mask.rect != cell(glyph))
+        {
+            let [x, y, w, h] = mask.rect;
             assert!(
-                x1 <= left || right <= x0 || y1 <= top || bottom <= y0,
-                "ClearRect ({x0}, {y0})..({x1}, {y1}) overlaps the uploaded glyph at ({left}, {top})..({right}, {bottom})"
+                x + w <= left || left + width <= x || y + h <= top || top + height <= y,
+                "the mask at {:?} overlaps the glyph at {:?}",
+                mask.rect,
+                cell(glyph)
             );
         }
     }
@@ -321,8 +299,7 @@ fn stroking_text_at_the_depth_limit_draws_the_mask_and_keeps_the_callers_state()
     };
     let at_root = masks_at(1, 0);
     assert_eq!(at_root.len(), 1);
-    assert_eq!(at_root[0].samples.len(), 8);
-    assert!(at_root[0].samples.iter().all(|sample| !sample.is_empty()));
+    assert!(!at_root[0].edges.is_empty());
 
     for past in [0, 1, 3] {
         assert!(
@@ -332,33 +309,130 @@ fn stroking_text_at_the_depth_limit_draws_the_mask_and_keeps_the_callers_state()
     }
 }
 
-/// All masks for a run are drawn in one switch to the atlas texture and back,
-/// before the quad that samples them.
+/// All masks for a run are queued as one command, before the quad that samples them, and
+/// the render target is not switched for them.
 #[test]
-fn a_cold_run_visits_the_atlas_once() {
+fn a_cold_run_queues_its_masks_as_one_command() {
     let (mut canvas, font) = canvas();
     let queued = canvas.commands.len();
     canvas
         .stroke_glyph_run(font, &[], glyphs("Batch"), &stroke_paint())
         .unwrap();
 
-    let atlas = RenderTarget::Image(canvas.glyph_atlas.glyph_textures.borrow()[0].image_id);
     let kinds: String = canvas.commands[queued..]
         .iter()
-        .map(|command| match command.cmd_type {
-            CommandType::SetRenderTarget(target) if target == atlas => 'A',
-            CommandType::SetRenderTarget(RenderTarget::Screen) => 'S',
-            CommandType::SetRenderTarget(_) => '?',
-            CommandType::ClearRect { .. } => 'c',
+        .map(|command| match &command.cmd_type {
+            CommandType::CoverageMasks { masks, .. } if masks.cells.len() == 5 => 'M',
             CommandType::Triangles { .. } => 'q',
-            _ => 'm',
+            _ => '?',
         })
         .collect();
-    let mask = "cmmmmmmmm";
-    assert_eq!(kinds, format!("A{}Sq", mask.repeat(5)));
+    assert_eq!(kinds, "Mq");
 }
 
-/// When a run's masks land in two atlas textures, each mask is drawn on the
+/// A frame's runs add their masks to the command the first one queued for the texture: a
+/// renderer pays for each command with passes of its own.
+#[test]
+fn the_runs_of_a_frame_queue_a_textures_masks_as_one_command() {
+    let (mut canvas, font) = canvas();
+    for text in ["Batch", "Other", "Batch"] {
+        canvas
+            .stroke_glyph_run(font, &[], glyphs(text), &stroke_paint())
+            .unwrap();
+    }
+    let commands: Vec<_> = canvas
+        .commands
+        .iter()
+        .filter_map(|command| match &command.cmd_type {
+            CommandType::CoverageMasks { image, masks } => Some((*image, masks.cells.len())),
+            _ => None,
+        })
+        .collect();
+    // B a t c h O e r: "Other" shares t and h, and the second "Batch" is cached.
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0].1, 8);
+    assert_every_cached_glyph_has_its_mask_queued(&canvas);
+
+    // The next frame starts a command of its own.
+    canvas.flush_to_output(());
+    canvas
+        .stroke_glyph_run(font, &[], glyphs("Nix"), &stroke_paint())
+        .unwrap();
+    assert_eq!(queued_masks(&canvas).len(), 3);
+}
+
+/// Fills `letter` at `size` and returns how many masks the draw queued.
+#[cfg(not(feature = "swash"))]
+fn fill_at(canvas: &mut TestCanvas, font: FontId, letter: char, size: f32) -> usize {
+    let queued = queued_masks(canvas).len();
+    let paint = Paint::color(Color::black()).with_font_size(size);
+    canvas
+        .fill_glyph_run(font, &[], glyphs(&letter.to_string()), &paint)
+        .unwrap();
+    queued_masks(canvas).len() - queued
+}
+
+/// Sixty sizes of one letter near 85 px: more masks than one texture holds.
+#[cfg(not(feature = "swash"))]
+fn sizes() -> impl Iterator<Item = f32> {
+    (0..60).map(|step| 82.0 + step as f32 * 0.1)
+}
+
+/// The atlas keeps `MASK_TEXTURES_KEPT` mask textures: past them the one drawn from longest
+/// ago starts over, and a glyph that was in it is made again when it is next drawn.
+#[cfg(not(feature = "swash"))]
+#[test]
+fn the_mask_texture_drawn_from_longest_ago_starts_over() {
+    let (mut canvas, font) = canvas();
+    let letters: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+    // Each frame draws a letter of its own and fills a texture or more.
+    for &letter in &letters[..2 * MASK_TEXTURES_KEPT] {
+        for size in sizes() {
+            assert_eq!(fill_at(&mut canvas, font, letter, size), 1);
+        }
+        canvas.flush_to_output(());
+    }
+    assert_eq!(canvas.glyph_atlas.glyph_textures.borrow().len(), MASK_TEXTURES_KEPT);
+    let last = letters[2 * MASK_TEXTURES_KEPT - 1];
+    assert_eq!(
+        fill_at(&mut canvas, font, last, 82.0),
+        0,
+        "the last frame's glyphs are known"
+    );
+    assert_eq!(
+        fill_at(&mut canvas, font, 'a', 82.0),
+        1,
+        "the first frame's are made again"
+    );
+    assert_eq!(fill_at(&mut canvas, font, 'a', 82.0), 0, "and then known");
+}
+
+/// A frame that draws from more textures than the atlas keeps has them all: none of them
+/// starts over under the frame's own draws.
+#[cfg(not(feature = "swash"))]
+#[test]
+fn a_frame_keeps_every_texture_it_draws_from() {
+    let (mut canvas, font) = canvas();
+    let letters: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+    let mut drawn = 0;
+    while canvas.glyph_atlas.glyph_textures.borrow().len() <= MASK_TEXTURES_KEPT {
+        for size in sizes() {
+            assert_eq!(fill_at(&mut canvas, font, letters[drawn], size), 1);
+        }
+        drawn += 1;
+    }
+    for &letter in &letters[..drawn] {
+        for size in sizes() {
+            assert_eq!(
+                fill_at(&mut canvas, font, letter, size),
+                0,
+                "{letter} at {size} px is still known"
+            );
+        }
+    }
+}
+
+/// When a run's masks land in two atlas textures, each mask is queued for the
 /// texture its glyph was placed in.
 #[test]
 fn a_run_spilling_into_a_second_atlas_texture_draws_each_mask_on_its_own() {
@@ -375,18 +449,28 @@ fn a_run_spilling_into_a_second_atlas_texture_draws_each_mask_on_its_own() {
     assert_eq!(canvas.current_render_target, RenderTarget::Screen);
 }
 
-/// If the debug fill upload fails, the draw returns the error, the texture is
-/// not registered and its image is deleted.
+/// If the debug fill upload of a texture of color glyphs fails, the draw returns the error,
+/// the texture is not registered and its image is deleted.
 #[cfg(feature = "debug_inspector")]
 #[test]
 fn a_failed_debug_fill_releases_the_new_atlas_texture() {
-    let (mut canvas, font) = canvas();
+    let (mut canvas, _) = canvas();
+    let font = canvas
+        .text_context
+        .borrow_mut()
+        .add_font_mem(&test_fonts::png_glyph_font())
+        .unwrap();
     let paint = Paint::color(Color::black()).with_font_size(24.0);
     let allocated = canvas.renderer.image_allocation_attempts;
     canvas.renderer.fail_image_updates = true;
 
     let result = keeping_caller_state(&mut canvas, "failed fill", |canvas| {
-        canvas.fill_glyph_run(font, &[], glyphs("A"), &paint)
+        let glyph = PositionedGlyph {
+            x: 40.0,
+            y: 70.0,
+            glyph_id: 0,
+        };
+        canvas.fill_glyph_run(font, &[], [glyph], &paint)
     });
 
     assert!(matches!(result, Err(ErrorKind::UnknownError)), "{result:?}");
@@ -566,18 +650,18 @@ fn swash_fill_at_negative_x_uses_the_mask_for_its_subpixel_offset() {
         let command = &commands.alpha_glyphs[0];
         let quad = &command.quads[0];
 
-        // The mask that the quad samples is the upload to the quad's atlas cell, without the
-        // padding. Its coverage is in the red channel.
+        // The mask that the quad samples is the upload to the quad's atlas cell with its margin,
+        // without margin and padding. Its coverage is in the red channel.
         let cell = (
-            (quad.s0 * TEXTURE_SIZE as f32).round() as usize,
-            (quad.t0 * TEXTURE_SIZE as f32).round() as usize,
+            (quad.s0 * TEXTURE_SIZE as f32).round() as usize - GLYPH_MARGIN as usize,
+            (quad.t0 * TEXTURE_SIZE as f32).round() as usize - GLYPH_MARGIN as usize,
         );
         let uploads = &canvas.images.get(command.image_id).unwrap().updates;
         let (_, _, upload) = uploads
             .iter()
             .find(|(x, y, _)| (*x, *y) == cell)
             .expect("Swash should have uploaded a mask to the quad's atlas cell");
-        let padding = GLYPH_PADDING as usize;
+        let padding = (GLYPH_PADDING + GLYPH_MARGIN) as usize;
         let (width, height) = (upload.width() - 2 * padding, upload.height() - 2 * padding);
         let mask = upload.as_ref().sub_image(padding, padding, width, height);
         let coverage: Vec<u8> = mask.pixels().map(|pixel| pixel.r).collect();

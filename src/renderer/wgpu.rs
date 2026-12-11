@@ -10,6 +10,8 @@ use crate::image::ImageStore;
 use crate::paint::GlyphTexture;
 use crate::renderer::ShaderType;
 use crate::BlendFactor;
+
+mod coverage;
 use crate::FillRule;
 use crate::ImageId;
 use crate::ImageInfo;
@@ -158,6 +160,42 @@ const VERTEX_BUFFER_LABEL: &str = "Main Vertex Buffer";
 const VERTEX_BUFFER_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::COPY_DST);
 const FAN_INDEX_LABEL: &str = "femtovg fan indices";
 const FAN_INDEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDEX.union(wgpu::BufferUsages::COPY_DST);
+
+/// Copies `bytes` to the start of `target` in `encoder`'s command buffer: from the belt, or,
+/// past a chunk, from a buffer of their own. The belt keeps a chunk it made for a larger
+/// write and hands it out again only to a write that fits, so frames that each write a little
+/// more than the last (a zoom into text) would each leave a chunk behind.
+fn stage_bytes(
+    device: &wgpu::Device,
+    belt: &mut wgpu::util::StagingBelt,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Buffer,
+    bytes: &[u8],
+) {
+    let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) else {
+        return;
+    };
+    if size.get() <= STAGING_CHUNK_BYTES {
+        belt.write_buffer(encoder, target, 0, size).copy_from_slice(bytes);
+        return;
+    }
+    // Mapped buffers are a multiple of the copy alignment long.
+    let padded = size.get().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+    let staged = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("femtovg frame upload"),
+        size: padded,
+        usage: wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    // A buffer mapped at creation has its range; without one, nothing is copied.
+    let Ok(mut view) = staged.get_mapped_range_mut(..) else {
+        return;
+    };
+    view.slice(..bytes.len()).copy_from_slice(bytes);
+    drop(view);
+    staged.unmap();
+    encoder.copy_buffer_to_buffer(&staged, 0, target, 0, size.get());
+}
 
 /// Replaces `buffer` with a larger one when `needed` bytes no longer fit.
 fn grow_buffer(device: &wgpu::Device, buffer: &mut wgpu::Buffer, needed: u64, label: &str, usage: wgpu::BufferUsages) {
@@ -529,6 +567,11 @@ pub struct WGPURenderer {
     mipmaps: Option<MipmapGenerator>,
     flush_count: u64,
     render_target_reader: RenderTargetReader,
+    /// Built on the first frame with coverage masks.
+    coverage: Option<coverage::CoveragePass>,
+    /// Whether coverage masks are worked out on the CPU and uploaded.
+    cpu_coverage_masks: bool,
+    coverage_scratch: (crate::clip::Coverage, Vec<u8>),
 }
 
 /// Rasterizes an image element into an offscreen canvas at the given size.
@@ -658,6 +701,7 @@ impl WGPURenderer {
 
     /// Creates a new renderer for the device.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        let device_backend = device.adapter_info().backend;
         let module = wgpu::ShaderModuleDescriptor {
             label: Some("femtovg"),
             source: wgpu::ShaderSource::Wgsl(
@@ -769,6 +813,55 @@ impl WGPURenderer {
             mipmaps: None,
             flush_count: 0,
             render_target_reader: RenderTargetReader::default(),
+            coverage: None,
+            // OpenGL ES 3.0 and WebGL 2 draw to a float target only with an extension, which
+            // a device does not report.
+            cpu_coverage_masks: device_backend == wgpu::Backend::Gl,
+            coverage_scratch: Default::default(),
+        }
+    }
+
+    /// Whether glyph masks and other coverage masks are rasterized on the CPU and uploaded,
+    /// instead of drawn in two passes a frame. The default is the GPU, except on the OpenGL
+    /// backend, where the float target the passes need is an extension.
+    pub fn set_cpu_coverage_masks(&mut self, cpu: bool) {
+        self.cpu_coverage_masks = cpu;
+    }
+
+    /// Queues the frame's coverage masks: staged for the two passes of each image, or
+    /// rasterized here and uploaded with the frame's other uploads.
+    fn stage_coverage_masks(&mut self, images: &mut crate::image::ImageStore<Image>, commands: &[super::Command]) {
+        for command in commands {
+            let super::CommandType::CoverageMasks { image, masks } = &command.cmd_type else {
+                continue;
+            };
+            let Some(image) = images.get_mut(*image) else {
+                continue;
+            };
+            let target = match &image.texture {
+                Texture::Internal(texture)
+                    if !self.cpu_coverage_masks && texture.format() == wgpu::TextureFormat::R8Unorm =>
+                {
+                    Some(texture.clone())
+                }
+                _ => None,
+            };
+            if let Some(texture) = target {
+                let device = &self.device;
+                let pass = self.coverage.get_or_insert_with(|| coverage::CoveragePass::new(device));
+                pass.stage(&texture, masks);
+                continue;
+            }
+            for cell in &masks.cells {
+                let (mut scratch, mut mask) = std::mem::take(&mut self.coverage_scratch);
+                masks.rasterize(cell, &mut scratch, &mut mask);
+                let [x, y, width, height] = cell.rect.map(usize::from);
+                let source = imgref::Img::new(rgb::FromSlice::as_gray(&mask[..]), width, height);
+                if let Err(error) = self.update_image(image, source.into(), x, y) {
+                    log::warn!("femtovg: a coverage mask was not uploaded: {error:?}");
+                }
+                self.coverage_scratch = (scratch, mask);
+            }
         }
     }
 
@@ -1196,18 +1289,33 @@ impl Renderer for WGPURenderer {
         // Unsliced, the copies come first in the frame's own command buffer, so a frame flushed before the one
         // before it is submitted cannot overwrite what that one draws with. Sliced, the frame is submitted during
         // the flush and uploads through the queue, ahead of its first slice (see `SubmissionSlicing`).
+        self.stage_coverage_masks(images, &commands);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         self.encode_pending_copies(&mut encoder);
+        // The frame's new masks come before its first pass: nothing earlier in the frame reads their texels.
+        if let Some(pass) = self.coverage.as_mut().filter(|pass| !pass.is_empty()) {
+            let (buffer, bytes) = pass.instances(&self.device);
+            if self.slicing.is_some() {
+                self.queue.write_buffer(buffer, 0, bytes);
+            } else {
+                stage_bytes(&self.device, &mut self.staging_belt, &mut encoder, buffer, bytes);
+            }
+            pass.encode(&self.device, &mut encoder);
+        }
         if self.slicing.is_some() {
             if !vertex_bytes.is_empty() {
                 self.queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
             }
-        } else if let Some(size) = wgpu::BufferSize::new(vertex_bytes.len() as u64) {
-            self.staging_belt
-                .write_buffer(&mut encoder, &self.vertex_buffer, 0, size)
-                .copy_from_slice(vertex_bytes);
+        } else {
+            stage_bytes(
+                &self.device,
+                &mut self.staging_belt,
+                &mut encoder,
+                &self.vertex_buffer,
+                vertex_bytes,
+            );
         }
         let vertex_buffer = self.vertex_buffer.clone();
         self.fan_indices.build(&commands);
@@ -1223,10 +1331,14 @@ impl Renderer for WGPURenderer {
             if !fan_index_bytes.is_empty() {
                 self.queue.write_buffer(&self.fan_index_buffer, 0, fan_index_bytes);
             }
-        } else if let Some(size) = wgpu::BufferSize::new(fan_index_bytes.len() as u64) {
-            self.staging_belt
-                .write_buffer(&mut encoder, &self.fan_index_buffer, 0, size)
-                .copy_from_slice(fan_index_bytes);
+        } else {
+            stage_bytes(
+                &self.device,
+                &mut self.staging_belt,
+                &mut encoder,
+                &self.fan_index_buffer,
+                fan_index_bytes,
+            );
         }
 
         // A screen of another size starts over: its clip plane went with the old stencil.
@@ -1307,6 +1419,8 @@ impl Renderer for WGPURenderer {
             render_pass_builder.command_index = index;
             render_pass_builder.set_clip_bounds(&command);
             match command.cmd_type {
+                // Drawn before the frame's first pass.
+                super::CommandType::CoverageMasks { .. } => {}
                 super::CommandType::SetRenderTarget(render_target) => {
                     current_render_target = render_target;
                     match render_target {
@@ -3377,6 +3491,8 @@ impl StencilUse {
                     Self::Unused
                 }
             }
+            // Drawn in passes of its own, ahead of the frame's.
+            CommandType::CoverageMasks { .. } => Self::Unused,
             CommandType::ConvexFill { .. } | CommandType::Stroke { .. } | CommandType::Triangles { .. } => {
                 if command.clip_active {
                     Self::Used
@@ -4120,4 +4236,57 @@ fn blend_factor(factor: BlendFactor) -> wgpu::BlendFactor {
         BlendFactor::OneMinusDstAlpha => wgpu::BlendFactor::OneMinusDstAlpha,
         BlendFactor::SrcAlphaSaturate => wgpu::BlendFactor::SrcAlphaSaturated,
     }
+}
+
+/// Frames that each write more than the last, as a zoom into text does: a write past the
+/// belt's chunk size is staged in a buffer of its own, where the belt would keep a chunk for
+/// every one of them (336 MB of them after a zoom into a page of Chinese text).
+#[cfg(test)]
+#[test]
+fn writes_past_a_staging_chunk_leave_the_belt_no_chunks() {
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        eprintln!("skipping: no wgpu adapter available");
+        return;
+    };
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+        eprintln!("skipping: no wgpu device available");
+        return;
+    };
+    let target = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 8 * STAGING_CHUNK_BYTES,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut belt = wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES);
+    // The chunks the belt holds, in use or not: its debug output counts them.
+    let chunks = |belt: &wgpu::util::StagingBelt| -> usize {
+        let debug = format!("{belt:?}");
+        ["active_chunks: ", "closed_chunks: ", "free_chunks: "]
+            .iter()
+            .map(|field| {
+                let rest = &debug[debug.find(field).expect("the belt prints its chunks") + field.len()..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse::<usize>().expect("a count")
+            })
+            .sum()
+    };
+    for megabytes in [2, 3, 4, 5] {
+        let bytes = vec![7u8; megabytes * STAGING_CHUNK_BYTES as usize + 12];
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        stage_bytes(&device, &mut belt, &mut encoder, &target, &bytes);
+        belt.finish_and_recall_on_submit(&encoder);
+        queue.submit([encoder.finish()]);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the device is there");
+    }
+    assert_eq!(chunks(&belt), 0, "{belt:?}");
+    // A write that fits a chunk still goes through the belt.
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    stage_bytes(&device, &mut belt, &mut encoder, &target, &[7u8; 4096]);
+    assert_eq!(chunks(&belt), 1, "{belt:?}");
+    belt.finish_and_recall_on_submit(&encoder);
+    queue.submit([encoder.finish()]);
 }

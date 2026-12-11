@@ -3,7 +3,7 @@
 
 Render every selected corpus file at every framing with each build and compare each frame with every reference
 refs.py has made. One row per frame goes to OUT/results/<BUILD>.jsonl: the frame's pixel hash, the harness's
---stats, and per reference the share of pixels beyond 20/255 (px, %), the share 1..20/255 off (faint, %) and the
+--stats, and per reference the share of pixels beyond 16/255 (px, %), the share 1..16/255 off (faint, %) and the
 largest difference (max).
 
 keep: which frames stay in OUT/frames/<BUILD>/<KEY>@<framing>.png - all, none, or (default) those whose hash
