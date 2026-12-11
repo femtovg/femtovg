@@ -84,7 +84,7 @@ fn thin_fills_drawn_by_the_renderer_agree_with_the_rasterized_ones() {
         let inked = rasterized.chunks_exact(4).filter(|px| px[1] < 250).count();
         assert!(inked > 3000, "frame {frame}: the fills are drawn ({inked} pixels)");
         let worst = drawn.iter().zip(rasterized).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-        // A texel that several edges cross takes each one's area in 512ths.
+        // A texel that several edges cross takes each one's area in 1024ths.
         assert!(
             worst <= 2,
             "frame {frame}: drawn and rasterized masks differ by {worst}/255"
@@ -95,7 +95,7 @@ fn thin_fills_drawn_by_the_renderer_agree_with_the_rasterized_ones() {
 /// One fill of many contours, wide: a bar at its right end, and 160 leaning strokes left of it
 /// whose ends lie at every height. Each row of the bar's texels has the area of every stroke
 /// end in that row added and taken off again. The sums are half floats; each edge's area is in
-/// 512ths, which they add exactly, where a sum rounded at each edge came out several 255ths
+/// 1024ths, which they add exactly up to a winding of two, where a sum rounded at each edge came out several 255ths
 /// off.
 #[test]
 fn a_wide_mask_of_many_contours_adds_up_without_rounding() {
