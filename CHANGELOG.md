@@ -12,7 +12,13 @@ All notable changes to this project will be documented in this file.
 - `Renderer::draws_fill_masks` tells a canvas whether to send its thin fills'
   masks as `CommandType::CoverageMasks` for the renderer to draw; the default is
   `false`. `WGPURenderer::set_draw_fill_masks` turns it on for WGPU, where it
-  pays for frames that make a hundred masks or more.
+  pays for frames that make a hundred masks or more. A renderer whose
+  `Renderer::keeps_coverage_sums` is true gets the masks' atlas as an image with
+  `ImageFlags::COVERAGE_SUMS` and draws from it with
+  `GlyphTexture::CoverageSums`: WGPU keeps the sums in a half-float atlas, writes
+  a frame's masks in one pass and folds them by the fill rule where a fill reads
+  them. Custom renderers that match on `GlyphTexture` need an arm for the new
+  variant.
 - `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
   to the first draw, and returns the error of the first that fails to build: call
   it after `new` to fall back to another renderer, or to build them ahead of time.
