@@ -11,6 +11,7 @@ mod coverage;
 mod fill;
 mod mask;
 mod shape;
+pub(crate) use coverage::Coverage;
 pub(crate) use fill::{is_thin, FillMasks, THIN_FILL_SPAN};
 use fill::{PlacedMask, Placement};
 use mask::MaskOutline;
@@ -537,6 +538,7 @@ where
         let mut mask = self.fill_masks.asked(&request);
         if self.fill_masks.image.is_none() {
             self.fill_masks.limit(self.renderer.max_texture_size());
+            self.fill_masks.set_drawn(self.renderer.draws_fill_masks());
         }
         // A fill whose mask the atlas would refuse - past the frame's share,
         // or larger than the atlas grows - builds no outline to find out.
@@ -578,7 +580,15 @@ where
             Vertex::new(x0, y1, s_below, t_below),
             Vertex::new(x1, y1, s1, t1),
         ];
-        self.render_triangles(&verts, paint_transform, paint_flavor, GlyphTexture::AlphaMask(image));
+        let texture = if self.fill_masks.summed {
+            GlyphTexture::CoverageSums {
+                image,
+                even_odd: fill_rule == FillRule::EvenOdd,
+            }
+        } else {
+            GlyphTexture::AlphaMask(image)
+        };
+        self.render_triangles(&verts, paint_transform, paint_flavor, texture);
         true
     }
 
@@ -649,8 +659,23 @@ where
             return Some(image);
         }
         let [width, height] = self.fill_masks.size();
-        let info = ImageInfo::new(ImageFlags::NEAREST, width, height, PixelFormat::Gray8);
+        // A renderer that draws the masks may keep them as the sums their edges add up to.
+        let summed = self.fill_masks.drawn() && self.renderer.keeps_coverage_sums();
+        let flags = if summed {
+            ImageFlags::NEAREST | ImageFlags::COVERAGE_SUMS
+        } else {
+            ImageFlags::NEAREST
+        };
+        let info = ImageInfo::new(flags, width, height, PixelFormat::Gray8);
         let image = self.images.alloc(&mut self.renderer, info).ok()?;
+        self.fill_masks.summed = summed;
+        if self.fill_masks.drawn() {
+            // A draw reads its own mask's texels and no others: nothing is uploaded, and an
+            // atlas that grew has the masks of the one before drawn again.
+            self.fill_masks.draw_again();
+            self.fill_masks.image = Some(image);
+            return Some(image);
+        }
         // Whole, the rows kept and blank ones below them: an atlas that grew
         // keeps the masks of the one before.
         let mut whole = vec![0; width * height];
@@ -670,6 +695,9 @@ where
         let Some(image) = self.fill_masks.image else {
             return;
         };
+        if let Some(masks) = self.fill_masks.take_pending() {
+            self.append_cmd(Command::new(CommandType::CoverageMasks { image, masks }));
+        }
         let Some(([x, y], [width, height], rows)) = self.fill_masks.take_upload() else {
             return;
         };
@@ -3108,6 +3136,128 @@ fn a_failed_upload_leaves_the_rest_of_the_frame_to_the_fringe() {
     canvas.renderer.fail_image_updates = false;
     frame(&mut canvas);
     assert_eq!((quads(&recorded.borrow()), fills(&recorded.borrow())), (3, 0));
+}
+
+/// The masks of `image` a frame's commands have the renderer draw.
+#[cfg(test)]
+fn drawn_cells(commands: &[Command], image: Option<ImageId>) -> Vec<(crate::renderer::CoverageCell, Vec<u8>)> {
+    let mut cells = Vec::new();
+    for command in commands {
+        if let CommandType::CoverageMasks { image: id, masks } = &command.cmd_type {
+            assert_eq!(Some(*id), image, "a mask of another image");
+            for cell in &masks.cells {
+                let mut pixels = Vec::new();
+                masks.rasterize(cell, &mut Coverage::default(), &mut pixels);
+                cells.push((*cell, pixels));
+            }
+        }
+    }
+    cells
+}
+
+/// A renderer that draws fill masks is sent a thin fill's outline to draw into the atlas,
+/// the frame's fills in one command: nothing is rasterized here, kept or uploaded. Its edges
+/// are those the canvas would have summed, and a fill found again sends none.
+#[test]
+fn a_renderer_that_draws_masks_is_sent_the_thin_fills_edges() {
+    let renderer = RecordingRenderer {
+        draws_fill_masks: true,
+        ..Default::default()
+    };
+    let recorded = renderer.last_commands.clone();
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(100, 100, 1.0);
+    let paint = Paint::color(Color::black());
+    let mut ring = Path::new();
+    ring.circle(50.0, 60.0, 12.0);
+    ring.circle(50.0, 60.0, 11.5);
+    let mut tall = Path::new();
+    tall.rect(80.3, 10.0, 0.4, 70.0);
+    let draw = |canvas: &mut Canvas<RecordingRenderer>| {
+        canvas.fill_path(&thin_strip(0.0, 0.3), &paint);
+        canvas.fill_path(&ring, &paint.clone().with_fill_rule(FillRule::EvenOdd));
+        canvas.fill_path(&tall, &paint);
+        canvas.flush_to_output(());
+    };
+    draw(&mut canvas);
+    let atlas = canvas.fill_masks.image;
+    assert_eq!(mask_quads(&recorded.borrow(), atlas), 3);
+    let commands = recorded.borrow();
+    let masks = commands
+        .iter()
+        .filter(|command| matches!(command.cmd_type, CommandType::CoverageMasks { .. }))
+        .count();
+    assert_eq!(masks, 1, "the frame's masks are one command");
+    let cells = drawn_cells(&commands, atlas);
+    drop(commands);
+    assert_eq!(cells.len(), 3);
+    assert_eq!(canvas.renderer.image_update_count, 0, "nothing uploaded");
+    assert!(canvas.fill_masks.pixels.is_empty(), "no rows kept");
+
+    // The same fills on a canvas that rasterizes them: the same places, the same coverage.
+    let mut rasterized = Canvas::new(RecordingRenderer::default()).unwrap();
+    rasterized.set_size(100, 100, 1.0);
+    draw(&mut rasterized);
+    let [width, _] = rasterized.fill_masks.size();
+    for (cell, pixels) in &cells {
+        let [x, y, cell_width, cell_height] = cell.rect.map(usize::from);
+        assert!(pixels.iter().any(|&p| p > 0), "the mask at {x}, {y} covers something");
+        for row in 0..cell_height {
+            assert_eq!(
+                pixels[row * cell_width..][..cell_width],
+                rasterized.fill_masks.pixels[(y + row) * width + x..][..cell_width],
+                "row {row} of the mask at {x}, {y}"
+            );
+        }
+    }
+
+    draw(&mut canvas);
+    assert_eq!(mask_quads(&recorded.borrow(), atlas), 3);
+    assert_eq!(drawn_cells(&recorded.borrow(), atlas).len(), 0, "found again");
+}
+
+/// An atlas that grows for a renderer that draws its masks has no rows to copy: the image
+/// outgrown is sent the masks its quads read, and the new one every mask the atlas holds.
+#[test]
+fn an_atlas_that_grows_has_its_masks_drawn_again() {
+    let renderer = RecordingRenderer {
+        draws_fill_masks: true,
+        ..Default::default()
+    };
+    let recorded = renderer.last_commands.clone();
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(1000, 100, 1.0);
+    let paint = Paint::color(Color::black());
+    let mut small = Path::new();
+    small.rect(10.0, 50.0, 40.0, 0.4);
+    let mut other = Path::new();
+    other.rect(10.0, 70.0, 30.0, 0.4);
+    let mut bar = Path::new();
+    bar.rect(10.0, 10.0, 700.0, 0.4);
+    canvas.fill_path(&small, &paint);
+    canvas.flush_to_output(());
+    let first = canvas.fill_masks.image;
+
+    canvas.fill_path(&small, &paint);
+    canvas.fill_path(&other, &paint);
+    canvas.fill_path(&bar, &paint);
+    canvas.flush_to_output(());
+    let atlas = canvas.fill_masks.image;
+    assert_ne!(atlas, first);
+    assert_eq!(canvas.fill_masks.size(), [1024, 512]);
+    let mut widths: Vec<(bool, u16)> = Vec::new();
+    for command in recorded.borrow().iter() {
+        if let CommandType::CoverageMasks { image, masks } = &command.cmd_type {
+            widths.extend(masks.cells.iter().map(|cell| (Some(*image) == atlas, cell.rect[2])));
+        }
+    }
+    widths.sort_unstable();
+    assert_eq!(
+        widths,
+        [(false, 32), (true, 32), (true, 42), (true, 702)],
+        "the mask made before the atlas grew goes into both images, the one from the frame before into the new one"
+    );
+    assert_eq!(canvas.renderer.image_update_count, 0);
 }
 
 /// The atlas starts small and doubles when a mask finds no room in it, in

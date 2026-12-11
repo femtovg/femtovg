@@ -69,9 +69,123 @@ impl FanIndices {
     }
 }
 
+/// One mask of a [`CommandType::CoverageMasks`]: the texels it fills and the
+/// edges of its outline.
+#[derive(Clone, Copy, Debug)]
+pub struct CoverageCell {
+    /// The texels the mask is written to: x, y, width and height, counted
+    /// from the image's first uploaded row as [`Renderer::update_image`]
+    /// counts them. Every one of them is written, the empty ones as zero.
+    pub rect: [u16; 4],
+    /// The first of the mask's edges and how many it has.
+    pub edges: (u32, u32),
+    /// The rule that folds the winding into coverage.
+    pub fill_rule: FillRule,
+}
+
+/// The masks of a [`CommandType::CoverageMasks`].
+#[derive(Clone, Debug, Default)]
+pub struct CoverageMasks {
+    /// The masks, none overlapping another.
+    pub cells: Vec<CoverageCell>,
+    /// Every mask's edges, `[x0, y0, x1, y1]` in texels from the corner of
+    /// its mask's rect, so that a mask comes out the same wherever its rect
+    /// lies. An outline's edges close, and none is horizontal. What an
+    /// outline covers outside its mask's rect is not written: the rect clips
+    /// it.
+    pub edges: Vec<[f32; 4]>,
+}
+
+impl CoverageMasks {
+    /// Adds a triangle strip as its triangles, each wound the same way: under the nonzero
+    /// rule their union is covered once, however they overlap. The edge two triangles in a
+    /// row share from opposite sides is left out, as the two would cancel: what is summed is
+    /// the strip's boundary, and few sums are rounded where many triangles meet.
+    pub(crate) fn strip(&mut self, vertices: &[Vertex]) {
+        let at = |i: usize| [vertices[i].x, vertices[i].y];
+        let area = |i: usize| {
+            let [a, b, c] = [at(i), at(i + 1), at(i + 2)];
+            (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+        };
+        let count = vertices.len().saturating_sub(2);
+        let mut before = 0.0;
+        for i in 0..count {
+            let area_here = area(i);
+            let after = if i + 1 < count { area(i + 1) } else { 0.0 };
+            if area_here != 0.0 && area_here.is_finite() {
+                let [a, b, c] = [at(i), at(i + 1), at(i + 2)];
+                // Counter-clockwise as drawn: a, b, c, or with a negative area a, c, b.
+                let forward = area_here > 0.0;
+                let mut side = |from: [f32; 2], to: [f32; 2]| {
+                    if forward {
+                        self.edge(from, to);
+                    } else {
+                        self.edge(to, from);
+                    }
+                };
+                // a-b is shared with the triangle before, b-c with the one after.
+                if before * area_here >= 0.0 {
+                    side(a, b);
+                }
+                if after * area_here >= 0.0 {
+                    side(b, c);
+                }
+                side(c, a);
+            }
+            before = if area_here.is_finite() { area_here } else { 0.0 };
+        }
+    }
+
+    /// Adds the masks of `other`, which go into the same image.
+    pub(crate) fn append(&mut self, other: Self) {
+        let shift = self.edges.len() as u32;
+        self.edges.extend_from_slice(&other.edges);
+        self.cells.extend(other.cells.into_iter().map(|cell| CoverageCell {
+            edges: (cell.edges.0 + shift, cell.edges.1),
+            ..cell
+        }));
+    }
+
+    /// Adds one edge of a closed contour.
+    pub(crate) fn edge(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2]) {
+        // A horizontal edge sweeps no area to its right.
+        if y0 != y1 && x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+            self.edges.push([x0, y0, x1, y1]);
+        }
+    }
+
+    /// A mask's coverage worked out on the CPU, a byte a texel in rows from
+    /// the top of its rect: what a renderer without a float target uploads.
+    pub(crate) fn rasterize(&self, cell: &CoverageCell, scratch: &mut crate::clip::Coverage, mask: &mut Vec<u8>) {
+        let [_, _, width, height] = cell.rect.map(usize::from);
+        scratch.reset(width, height);
+        let (first, count) = cell.edges;
+        for &[x0, y0, x1, y1] in &self.edges[first as usize..(first + count) as usize] {
+            scratch.edge([x0, y0], [x1, y1]);
+        }
+        mask.clear();
+        mask.resize(width * height, 0);
+        scratch.resolve(cell.fill_rule, mask);
+    }
+}
+
 /// Defines different types of commands that can be executed by the renderer.
 #[derive(Debug)]
 pub enum CommandType {
+    /// Writes coverage masks into `image`, a [`crate::PixelFormat::Gray8`]
+    /// image nothing earlier in the frame draws these masks' texels from.
+    /// Each mask is the share of every texel that its outline covers, exactly:
+    /// every edge adds the signed area it sweeps to its right, and the fill
+    /// rule folds the sum. Neither the render target nor any other state takes
+    /// part or changes, so a renderer may run every such command of a frame
+    /// before the frame's first pass. A canvas sends the masks a frame adds
+    /// to an image as one command: a renderer's cost is by the command.
+    CoverageMasks {
+        /// The image written to.
+        image: ImageId,
+        /// The masks and their edges.
+        masks: CoverageMasks,
+    },
     /// Intersects the persistent stencil clip with a path: the drawables carry
     /// the winding fan triangles and `triangles_verts` the resolve quad over
     /// the previously visible clip bounds. `fill_rule` is the clip-rule.
@@ -404,6 +518,24 @@ pub trait Renderer {
     /// (Raspberry Pi Zero through 3) reports 2048.
     fn max_texture_size(&self) -> usize {
         8192
+    }
+
+    /// Whether a canvas sends its thin fills' masks as [`CommandType::CoverageMasks`] for the
+    /// renderer to draw with the frame's glyph masks. Otherwise the canvas rasterizes them and
+    /// uploads them once a frame, which is the cheaper of the two where an upload is cheap and
+    /// a frame makes few masks.
+    fn draws_fill_masks(&self) -> bool {
+        false
+    }
+
+    /// Whether the thin fills' masks stay as the sums their edges add up to, in an image
+    /// made with [`ImageFlags::COVERAGE_SUMS`](crate::ImageFlags::COVERAGE_SUMS), and are
+    /// folded by the fill rule where a draw reads them
+    /// ([`GlyphTexture::CoverageSums`](crate::paint::GlyphTexture::CoverageSums)): one pass
+    /// writes a frame's masks, where masks folded into bytes take a second. Only asked of a
+    /// renderer that [draws](Self::draws_fill_masks) them.
+    fn keeps_coverage_sums(&self) -> bool {
+        false
     }
 
     /// Additional bytes a pooled image needs to retain a stencil clip between
