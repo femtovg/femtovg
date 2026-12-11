@@ -538,7 +538,7 @@ where
         let mut mask = self.fill_masks.asked(&request);
         if self.fill_masks.image.is_none() {
             self.fill_masks.limit(self.renderer.max_texture_size());
-            self.fill_masks.set_drawn(self.renderer.draws_coverage_masks());
+            self.fill_masks.set_drawn(self.renderer.draws_fill_masks());
         }
         // A fill whose mask the atlas would refuse - past the frame's share,
         // or larger than the atlas grows - builds no outline to find out.
@@ -3139,13 +3139,13 @@ fn drawn_cells(commands: &[Command], image: Option<ImageId>) -> Vec<(crate::rend
     cells
 }
 
-/// A renderer that draws coverage masks is sent a thin fill's outline to draw into the atlas,
+/// A renderer that draws fill masks is sent a thin fill's outline to draw into the atlas,
 /// the frame's fills in one command: nothing is rasterized here, kept or uploaded. Its edges
 /// are those the canvas would have summed, and a fill found again sends none.
 #[test]
 fn a_renderer_that_draws_masks_is_sent_the_thin_fills_edges() {
     let renderer = RecordingRenderer {
-        draws_coverage_masks: true,
+        draws_fill_masks: true,
         ..Default::default()
     };
     let recorded = renderer.last_commands.clone();
@@ -3205,7 +3205,7 @@ fn a_renderer_that_draws_masks_is_sent_the_thin_fills_edges() {
 #[test]
 fn an_atlas_that_grows_has_its_masks_drawn_again() {
     let renderer = RecordingRenderer {
-        draws_coverage_masks: true,
+        draws_fill_masks: true,
         ..Default::default()
     };
     let recorded = renderer.last_commands.clone();

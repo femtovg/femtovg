@@ -535,6 +535,8 @@ pub struct WGPURenderer {
     coverage: Option<coverage::CoveragePass>,
     /// Whether coverage masks are worked out on the CPU and uploaded.
     cpu_coverage_masks: bool,
+    /// Whether thin fills' masks are drawn in the coverage passes.
+    draw_fill_masks: bool,
     coverage_scratch: (crate::clip::Coverage, Vec<u8>),
 }
 
@@ -781,6 +783,7 @@ impl WGPURenderer {
             // OpenGL ES 3.0 and WebGL 2 draw to a float target only with an extension, which
             // a device does not report.
             cpu_coverage_masks: device_backend == wgpu::Backend::Gl,
+            draw_fill_masks: false,
             coverage_scratch: Default::default(),
         }
     }
@@ -790,6 +793,16 @@ impl WGPURenderer {
     /// backend, where the float target the passes need is an extension.
     pub fn set_cpu_coverage_masks(&mut self, cpu: bool) {
         self.cpu_coverage_masks = cpu;
+    }
+
+    /// Whether thin fills' masks are drawn in the coverage passes, with the frame's glyph
+    /// masks, instead of rasterized by the canvas and uploaded. Off by default: an upload is
+    /// cheap here and the passes are not. With 200 thin fills made anew every frame, drawing
+    /// them took a quarter off the frame on an Apple A12's efficiency cores and an eighth on
+    /// an M4, and added 6 % on a Mali-G52 under Vulkan; with 60, it added a tenth on the M4.
+    /// Nothing is drawn while [`Self::set_cpu_coverage_masks`] is on.
+    pub fn set_draw_fill_masks(&mut self, draw: bool) {
+        self.draw_fill_masks = draw;
     }
 
     /// Queues the frame's coverage masks: staged for the two passes of each image, or
@@ -1777,8 +1790,8 @@ impl Renderer for WGPURenderer {
         drop(image);
     }
 
-    fn draws_coverage_masks(&self) -> bool {
-        !self.cpu_coverage_masks
+    fn draws_fill_masks(&self) -> bool {
+        self.draw_fill_masks && !self.cpu_coverage_masks
     }
 
     fn max_texture_size(&self) -> usize {

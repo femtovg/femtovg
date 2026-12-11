@@ -520,10 +520,11 @@ pub trait Renderer {
         8192
     }
 
-    /// Whether the renderer draws [`CommandType::CoverageMasks`] itself, a frame's masks in a
-    /// few draws, instead of rasterizing each on the CPU and uploading it. A canvas then sends
-    /// its thin fills' masks that way too; otherwise it rasterizes them and uploads them once.
-    fn draws_coverage_masks(&self) -> bool {
+    /// Whether a canvas sends its thin fills' masks as [`CommandType::CoverageMasks`] for the
+    /// renderer to draw with the frame's glyph masks. Otherwise the canvas rasterizes them and
+    /// uploads them once a frame, which is the cheaper of the two where an upload is cheap and
+    /// a frame makes few masks.
+    fn draws_fill_masks(&self) -> bool {
         false
     }
 

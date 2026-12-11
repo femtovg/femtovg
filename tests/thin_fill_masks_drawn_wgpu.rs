@@ -76,6 +76,7 @@ fn thin_fills_drawn_by_the_renderer_agree_with_the_rasterized_ones() {
     let frames = |cpu: bool| {
         let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
         renderer.set_cpu_coverage_masks(cpu);
+        renderer.set_draw_fill_masks(true);
         render_frames_on(&device, &queue, W, H, Color::white(), renderer, 3, fills).0
     };
     let (drawn, rasterized) = (frames(false), frames(true));
@@ -104,6 +105,7 @@ fn a_wide_mask_of_many_contours_adds_up_without_rounding() {
     let frame = |cpu: bool| {
         let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
         renderer.set_cpu_coverage_masks(cpu);
+        renderer.set_draw_fill_masks(true);
         let draw = |canvas: &mut Canvas<WGPURenderer>, _| {
             let mut seed = 99u32;
             let mut next = || {

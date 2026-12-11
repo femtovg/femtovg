@@ -9,8 +9,10 @@ All notable changes to this project will be documented in this file.
   choose between drawing glyph masks on the GPU and rasterizing them on the CPU.
   An application on WGPU's OpenGL backend whose adapter reports `R16Float` as a
   blendable render target can turn the GPU passes on with it.
-- `Renderer::draws_coverage_masks` tells a canvas whether the renderer draws
-  `CommandType::CoverageMasks` itself. The default is `false`.
+- `Renderer::draws_fill_masks` tells a canvas whether to send its thin fills'
+  masks as `CommandType::CoverageMasks` for the renderer to draw; the default is
+  `false`. `WGPURenderer::set_draw_fill_masks` turns it on for WGPU, where it
+  pays for frames that make a hundred masks or more.
 - `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
   to the first draw, and returns the error of the first that fails to build: call
   it after `new` to fall back to another renderer, or to build them ahead of time.
@@ -27,11 +29,10 @@ All notable changes to this project will be documented in this file.
   OpenGL 3.3 with instanced draws), and rasterized on the CPU and uploaded
   elsewhere. A stroked glyph's mask is clipped to its atlas cell, so a miter no
   longer shows in a neighbouring glyph.
-- Thin fills' coverage masks are drawn in the same passes as the frame's glyph
-  masks where the renderer draws coverage masks, instead of being rasterized on
-  the CPU and uploaded: a frame whose thin fills move no longer rasterizes them
-  on the CPU, and the canvas keeps no copy of their atlas. Elsewhere they are
-  rasterized and uploaded once a frame as before.
+- The OpenGL renderer draws thin fills' coverage masks in the same draws as the
+  frame's glyph masks, where it draws those, instead of having them rasterized on
+  the CPU and uploaded: a frame whose thin fills move no longer uploads into the
+  atlas it has just drawn from, and the canvas keeps no copy of that atlas.
 - Glyph mask textures take one byte a texel instead of four, and the atlas keeps
   16 of them (4 MiB): past that, the texture drawn from longest ago starts over.
   The atlas no longer grows without bound while text is zoomed. A frame that
