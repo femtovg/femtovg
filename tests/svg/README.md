@@ -30,6 +30,12 @@ A pair that every engine renders differently is reported as reference-inconsiste
   `css/filter-effects` and `css/masking` tests (BSD-3-Clause), the rest is MIT OR Apache-2.0. Each pair moved
   toward the browsers in recent releases, is still more than 1 % off a browser, or is cited in an issue. The
   linear-gradient and mask `color-interpolation` probes adapt resvg tests (MIT OR Apache-2.0).
+- `filters/feComposite`: Firefox `layout/reftests/svg/filters/feComposite-*.svg` (test code in the public domain),
+  WebKit `LayoutTests/svg/filters/feComposite-*.svg` (BSD-2-Clause), WPT
+  `css/filter-effects/fecomposite-non-zero-inoffset-001.html` (BSD-3-Clause) and two resvg tests (MIT OR
+  Apache-2.0); each file names the test it adapts and what it changes. `feComposite-paint-01` takes floods where
+  the original takes `FillPaint` and `StrokePaint`. The `figma-*` and `inner-shadow-*` probes are written for this
+  repository (MIT OR Apache-2.0) in the idioms design tools export.
 - `issues/<N>`: reductions cited in issue #N, MIT OR Apache-2.0. A few adapt resvg tests (MIT OR Apache-2.0);
   `issues/424/shoe_merged.svg` is an SVGenius icon (Apache-2.0). The `issues/426` label probes name macOS fonts
   (Arial, Hiragino Sans GB, Geeza Pro); elsewhere they fall back to other faces.
@@ -41,6 +47,8 @@ another renders it alike:
 |---|---|
 | `blend-svg-root-isolation` | Firefox |
 | `morphology-closing-chain` | WebKit |
+| `arithmetic-k4-beyond-inputs`, `arithmetic-clamps-before-next-primitive`, `composite-in-dilated-alpha`, `composite-zero-size-flood` | Chromium, Firefox |
+| `arithmetic-two-floods` | Chromium, WebKit |
 | `blur-negative-and-zero-stddev`, `blur-primitive-subregion-clipping`, `clip-path-hidden-child`, `morphology-erode-complete` | Chromium, Firefox |
 
 Some pairs differ by design in every engine (the `-ref` is not an equal rendering); they serve as two probes.

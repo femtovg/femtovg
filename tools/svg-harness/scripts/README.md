@@ -87,6 +87,8 @@ difference as a regression.
 | `hd` (default) | 1920x1080 | 1080 at 420,0 | 1 |
 | `z01` ... `z3` | 460x260 | 200 at 130,30 | 0.1, 0.25, 0.33, 0.5, 0.75, 1.25, 1.5, 1.75, 3 |
 | `zt2`, `zt4` | 460x260 | 200 at 130,30 | 2, 4 about 230,48, for wide artwork |
+| `hdz2`, `hdz4` | 1920x1080 | 1080 at 420,0 | 2, 4 about the frame centre |
+| `p480`, `p480z2`, `p480z4` | 854x480 | 480 at 187,0 | 1, 2, 4 about the frame centre |
 | `p240` | 426x240 | 240 at 93,0 | 1 |
 
 ## References

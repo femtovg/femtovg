@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+  <!-- Firefox's reference adds the two on a canvas with globalCompositeOperation "lighter"; red plus the gradient
+       from green to blue is the gradient from yellow to magenta. -->
+  <linearGradient id="g" x1="0" x2="0" y1="0" y2="1">
+    <stop offset="0" stop-color="#ff0"/>
+    <stop offset="1" stop-color="#f0f"/>
+  </linearGradient>
+  <rect width="200" height="200" fill="url(#g)"/>
+</svg>

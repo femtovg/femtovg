@@ -43,6 +43,8 @@ pub struct SceneOptions {
     pub viewport_clip: bool,
     pub text: TextMode,
     pub without: Without,
+    /// Print each filter that is not run, with the primitive its chain stops at, to stderr.
+    pub filter_log: bool,
 }
 
 impl Default for SceneOptions {
@@ -56,6 +58,7 @@ impl Default for SceneOptions {
             viewport_clip: true,
             text: TextMode::Outlines,
             without: Without::default(),
+            filter_log: false,
         }
     }
 }
@@ -346,7 +349,10 @@ impl Painter {
                     .filter(|b| b.swapped)
                 {
                     Some(b) => (false, b.linear),
-                    None => continue,
+                    None => match self.graph_chain(canvas, group).and_then(|g| g.blend_source()) {
+                        Some(linear) => (false, linear),
+                        None => continue,
+                    },
                 },
             };
             let Some(image) = self.capture(canvas, None, |painter, canvas| {
@@ -374,6 +380,65 @@ impl Painter {
             }
             self.blend_sources.insert(key(group), source);
         }
+    }
+
+    /// The group's filter as a graph chain, when no other route draws it.
+    fn graph_chain(&self, canvas: &Canvas, group: &usvg::Group) -> Option<filters::GraphChain> {
+        let filters = self.filters(group);
+        if filters.is_empty()
+            || filters::drop_shadow(filters).is_some()
+            || filters::blur_blend(filters).is_some()
+            || self.turbulence_plan(canvas, group).is_some()
+            || filters::layer_chain(group, filters, self.scale, self.root_device).complete
+        {
+            return None;
+        }
+        filters::graph_chain(group, filters, self.scale, self.root_device)
+    }
+
+    /// The graph chain's passes as layer filters: a flood a blend reads becomes a one-pixel image, the source
+    /// graphic it reads the group's precapture. `None` when one is missing.
+    fn graph_passes(&mut self, canvas: &mut Canvas, group: &usvg::Group) -> Option<Vec<ImageFilter>> {
+        let graph = self.graph_chain(canvas, group)?;
+        let (w, h) = self.opts.frame;
+        let mut passes = Vec::with_capacity(graph.passes.len());
+        for pass in graph.passes {
+            passes.push(match pass {
+                filters::GraphPass::Filter(filter) => filter,
+                filters::GraphPass::BlendFlood { mode, color, region } => {
+                    let backdrop = canvas
+                        .create_image_empty(
+                            1,
+                            1,
+                            PixelFormat::Rgba8,
+                            ImageFlags::PREMULTIPLIED | ImageFlags::NEAREST,
+                        )
+                        .ok()?;
+                    self.frame_images.push(backdrop);
+                    canvas.with_render_target(RenderTarget::Image(backdrop), |canvas| {
+                        canvas.clear_rect(0, 0, 1, 1, color);
+                    });
+                    let [x, y, width, height] = region;
+                    ImageFilter::Blend {
+                        mode,
+                        backdrop,
+                        x,
+                        y,
+                        width,
+                        height,
+                    }
+                }
+                filters::GraphPass::BlendSource { mode, .. } => ImageFilter::Blend {
+                    mode,
+                    backdrop: *self.blend_sources.get(&key(group))?,
+                    x: 0.0,
+                    y: 0.0,
+                    width: w as f32,
+                    height: h as f32,
+                },
+            });
+        }
+        Some(passes)
     }
 
     fn turbulence_plan(&self, canvas: &Canvas, group: &usvg::Group) -> Option<NoisePlan> {
@@ -491,8 +556,32 @@ impl Painter {
         // A filter this backend cannot run takes its subtree with it when it replaces the source graphic: that
         // source is routinely a shape never meant to be seen, so drawing it raw is worse than drawing nothing.
         let plan = self.turbulence_plan(canvas, group);
-        let chain = filters::layer_chain(group, filters, self.scale, self.root_device);
-        let mapped = plan.is_some() || filters::blur_blend(filters).is_some() || chain.complete;
+        let mut chain = filters::layer_chain(group, filters, self.scale, self.root_device);
+        let mut mapped = plan.is_some() || filters::blur_blend(filters).is_some() || chain.complete;
+        // A chain none of the idioms covers may still run as a graph of composites.
+        if !mapped {
+            if let Some(passes) = self.graph_passes(canvas, group) {
+                chain = LayerChain {
+                    passes,
+                    linear: false,
+                    complete: true,
+                    with_source: None,
+                    stopped_at: None,
+                };
+                mapped = true;
+            }
+        }
+        // A drop shadow is drawn with the canvas shadow, whatever its chain.
+        if !mapped && filters::drop_shadow(filters).is_none() {
+            self.stats.filters_unmapped += 1;
+            if self.opts.filter_log {
+                eprintln!(
+                    "filter not run: stops at {} in {}",
+                    chain.stopped_at.unwrap_or("its start"),
+                    filters::describe(filters)
+                );
+            }
+        }
         if !mapped && filters.iter().any(|f| filters::replaces_source(f)) {
             self.stats.filters_skipped += 1;
             return;
