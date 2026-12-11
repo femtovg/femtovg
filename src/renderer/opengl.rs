@@ -42,10 +42,10 @@ pub struct OpenGl {
     view: [f32; 2],
     screen_view: [f32; 2],
     // The programs of draws with no clip, by shader type, each built when first drawn with (`Some(None)` if that
-    // failed): a canvas draws few of the 19 types, and some drivers take 100 ms or more to build one.
-    main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 19],
+    // failed): a canvas draws few of the 20 types, and some drivers take 100 ms or more to build one.
+    main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 20],
     // Same shader programs but with has_glyph_texture being false
-    main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 19],
+    main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 20],
     // The programs of draws under a clip shape, by shader type and glyph texture use, each built when first drawn
     // with (None if that failed): no other program evaluates a shape, and few of them are ever drawn under one.
     clip_programs: FnvHashMap<(u8, bool, (bool, bool)), Option<MainProgram>>,
@@ -85,7 +85,7 @@ const RECT_BLUR_SAMPLING: [(u32, u32); 4] = [
 ];
 
 /// The programs a draw with no clip can use, as shader type and glyph texture use.
-const MAIN_PROGRAMS: [(ShaderType, bool); 26] = [
+const MAIN_PROGRAMS: [(ShaderType, bool); 28] = [
     (ShaderType::FillGradient, false),
     (ShaderType::FillGradient, true),
     (ShaderType::FillImage, false),
@@ -109,6 +109,8 @@ const MAIN_PROGRAMS: [(ShaderType, bool); 26] = [
     (ShaderType::FilterImageTurbulence, false),
     (ShaderType::FilterImageTransfer, false),
     (ShaderType::FilterImageBlend, true),
+    (ShaderType::FilterImageComposite, false),
+    (ShaderType::FilterImageComposite, true),
     (ShaderType::FilterImageMorphology, false),
     (ShaderType::FilterImageOffset, false),
     (ShaderType::FillBlur, false),
@@ -188,9 +190,9 @@ impl OpenGl {
         // `render` binds program 0 before any draw selects one.
         let fill_gradient =
             |with_glyph_texture| MainProgram::new(&context, antialias, ShaderType::FillGradient, with_glyph_texture);
-        let mut main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 19] = Default::default();
+        let mut main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 20] = Default::default();
         main_programs_with_glyph_texture[ShaderType::FillGradient.to_u8() as usize] = Some(Some(fill_gradient(true)?));
-        let mut main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 19] = Default::default();
+        let mut main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 20] = Default::default();
         main_programs_without_glyph_texture[ShaderType::FillGradient.to_u8() as usize] =
             Some(Some(fill_gradient(false)?));
         // One of them now: a driver that cannot build the clip shape's code fails here, not at a draw.
@@ -980,6 +982,9 @@ impl OpenGl {
         );
         params.shader_type = shader_type;
         let mut slots = slots;
+        if shader_type == ShaderType::FilterImageComposite {
+            slots[6] = f32::from(u8::from(cmd.blend_pass.backdrop_flipped));
+        }
         if shader_type == ShaderType::FilterImageBlend {
             let pass = cmd.blend_pass;
             slots[1] = f32::from(u8::from(pass.backdrop_flipped));

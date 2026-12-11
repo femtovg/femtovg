@@ -4,6 +4,7 @@ use rgb::alt::Gray;
 use rgb::*;
 use slotmap::{DefaultKey, SlotMap};
 
+use crate::color::Color;
 use crate::geometry::Transform2D;
 use crate::renderer::ShaderType;
 
@@ -573,6 +574,27 @@ pub enum ImageFilter {
         /// Height of the backdrop's placement.
         height: f32,
     },
+    /// Combines the image with a second input per pixel: the SVG
+    /// `feComposite` primitive, with the Porter-Duff operators and
+    /// `arithmetic`. The image being filtered is one input and `other` the
+    /// second; `other_first` says which of them is the primitive's `in`.
+    /// Both are premultiplied, and so is the result, each channel clamped to
+    /// [0, 1] and color to alpha, as the browsers store it.
+    ///
+    /// It is one shader pass over both inputs. The chain's own source
+    /// ([`CompositeInput::Source`], [`CompositeInput::SourceAlpha`]) is read
+    /// where it already is, a flood is a color in the pass's uniforms, and
+    /// only an [`Image`](CompositeInput::Image) is first placed into a
+    /// scratch image, as a blend's backdrop is.
+    Composite {
+        /// How the two inputs combine.
+        operator: CompositeOperator,
+        /// The second input.
+        other: CompositeInput,
+        /// Whether `other` is the primitive's `in` and the image its `in2`,
+        /// rather than the image `in` and `other` `in2`.
+        other_first: bool,
+    },
     /// Clips the image to a rectangle, transparent outside it: the filter
     /// primitive subregion of SVG - by default the filter region - that each
     /// primitive's result is clipped to, and Skia's crop filter. The
@@ -614,6 +636,107 @@ pub enum MorphologyOperator {
     Erode,
     /// Grows them: each pixel takes the maximum within the radius.
     Dilate,
+}
+
+/// How an [`ImageFilter::Composite`] combines its inputs `in` and `in2`:
+/// SVG `feComposite`'s `operator`. Colors are premultiplied.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CompositeOperator {
+    /// `in` over `in2`.
+    Over,
+    /// The part of `in` inside `in2`.
+    In,
+    /// The part of `in` outside `in2`.
+    Out,
+    /// The part of `in` inside `in2`, over `in2`.
+    Atop,
+    /// The parts of each outside the other.
+    Xor,
+    /// The sum of the two.
+    Lighter,
+    /// `k1 * in * in2 + k2 * in + k3 * in2 + k4` on every channel, alpha
+    /// included. Non-finite factors count as zero.
+    Arithmetic {
+        /// The factor of the product of the inputs.
+        k1: f32,
+        /// The factor of `in`.
+        k2: f32,
+        /// The factor of `in2`.
+        k3: f32,
+        /// The constant.
+        k4: f32,
+    },
+}
+
+impl CompositeOperator {
+    /// The operator as the factors of `k1 * a * b + k2 * a + k3 * b + k4 +
+    /// pa * a * b.a + pb * b * a.a`, where `a` is `in` and `b` is `in2`:
+    /// `[k1, k2, k3, k4, pa, pb]`. Every operator is that one expression, so
+    /// the shader has no branch on it.
+    pub(crate) fn factors(self) -> [f32; 6] {
+        let finite = |k: f32| if k.is_finite() { k } else { 0.0 };
+        match self {
+            Self::Over => [0.0, 1.0, 1.0, 0.0, 0.0, -1.0],
+            Self::In => [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            Self::Out => [0.0, 1.0, 0.0, 0.0, -1.0, 0.0],
+            Self::Atop => [0.0, 0.0, 1.0, 0.0, 1.0, -1.0],
+            Self::Xor => [0.0, 1.0, 1.0, 0.0, -1.0, -1.0],
+            Self::Lighter => [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+            Self::Arithmetic { k1, k2, k3, k4 } => [finite(k1), finite(k2), finite(k3), finite(k4), 0.0, 0.0],
+        }
+    }
+}
+
+/// The second input of an [`ImageFilter::Composite`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum CompositeInput {
+    /// The image the chain started from - SVG's `SourceGraphic` for a
+    /// layer's filters, the source image of
+    /// [`Canvas::filter_image_chain`](crate::Canvas::filter_image_chain) -
+    /// read in place, so it costs no image and no pass of its own. Such a
+    /// chain cannot run in place (target the same as source).
+    Source {
+        /// Convert its color from sRGB to linearRGB as it is read, rounded
+        /// to 8 bits as a conversion pass stores it: for a composite in a
+        /// chain that runs in linearRGB.
+        to_linear_rgb: bool,
+    },
+    /// The alpha of the image the chain started from, scaled by `gain` and
+    /// clamped to [0, 1], with no color: SVG's `SourceAlpha` at a gain of 1,
+    /// and at a larger one the hardened silhouette design tools build with
+    /// an `feColorMatrix` on it (Figma's `hardAlpha`, a gain of 127).
+    SourceAlpha {
+        /// The factor on alpha.
+        gain: f32,
+    },
+    /// A color, SVG's `feFlood`: carried in the pass's uniforms, with no
+    /// image. It fills `region` - x, y, width and height, in the pixels of
+    /// the image being filtered for
+    /// [`Canvas::filter_image_chain`](crate::Canvas::filter_image_chain) and
+    /// in root device space for a layer's filters, rounded out to whole
+    /// pixels - and is transparent outside it; `None` fills everything.
+    Flood {
+        /// The color, not premultiplied.
+        color: Color,
+        /// The primitive subregion the flood is clipped to.
+        region: Option<[f32; 4]>,
+    },
+    /// An image placed at a rect, transparent outside it: the rect is given
+    /// as [`ImageFilter::Blend`]'s backdrop rect is, and the image is placed
+    /// into a scratch image of the chain's size the same way.
+    Image {
+        /// The image.
+        image: ImageId,
+        /// Left edge of its placement.
+        x: f32,
+        /// Top edge of its placement.
+        y: f32,
+        /// Width of its placement.
+        width: f32,
+        /// Height of its placement.
+        height: f32,
+    },
 }
 
 impl ImageFilter {
@@ -922,10 +1045,51 @@ impl ImageFilter {
             | Self::LinearRgbToSrgb
             | Self::SrgbToLinearRgb
             | Self::Blend { .. }
+            | Self::Composite { .. }
             | Self::Offset { .. }
             | Self::Crop { .. } => !source_flipped,
             Self::GaussianBlur { .. } | Self::Morphology { .. } => source_flipped,
         }
+    }
+
+    /// The image a pass of this filter reads besides the one it filters and
+    /// places into a scratch first: a blend's backdrop, a composite's
+    /// [`CompositeInput::Image`]. With the rect it is placed at.
+    pub(crate) fn placed_input(&self) -> Option<(ImageId, [f32; 4])> {
+        match *self {
+            Self::Blend {
+                backdrop,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => Some((backdrop, [x, y, width, height])),
+            Self::Composite {
+                other:
+                    CompositeInput::Image {
+                        image,
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                ..
+            } => Some((image, [x, y, width, height])),
+            _ => None,
+        }
+    }
+
+    /// Whether a pass of this filter reads the image its chain started
+    /// from: a composite with it or its alpha.
+    pub(crate) fn reads_chain_source(&self) -> bool {
+        matches!(
+            self,
+            Self::Composite {
+                other: CompositeInput::Source { .. } | CompositeInput::SourceAlpha { .. },
+                ..
+            }
+        )
     }
 
     /// Whether this filter runs as two draws along the axes through a
@@ -987,6 +1151,54 @@ impl ImageFilter {
                 let mut slots = [0.0f32; 20];
                 slots[0] = mode.shader_index();
                 Some((ShaderType::FilterImageBlend, slots))
+            }
+            Self::Composite {
+                operator,
+                other,
+                other_first,
+            } => {
+                // The shader's `a` is the image and `b` the other input:
+                // with the other one first, the factors swap sides. Slot 6,
+                // whether `b` is sampled upside down, is the pass's to set.
+                let [k1, k2, k3, k4, pa, pb] = operator.factors();
+                let mut slots = [0.0f32; 20];
+                slots[..6].copy_from_slice(&if other_first {
+                    [k1, k3, k2, k4, pb, pa]
+                } else {
+                    [k1, k2, k3, k4, pa, pb]
+                });
+                // What `b` is: the bound texture's color and alpha through
+                // a gain each (slots 8 and 9), converted to linearRGB first
+                // (slot 7), plus a color (slots 12..16) inside a rect of
+                // the pass's pixels (slots 16..20).
+                match other {
+                    CompositeInput::Source { to_linear_rgb } => {
+                        slots[7] = f32::from(u8::from(to_linear_rgb));
+                        slots[8] = 1.0;
+                        slots[9] = 1.0;
+                    }
+                    CompositeInput::SourceAlpha { gain } => {
+                        slots[9] = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
+                    }
+                    CompositeInput::Image { .. } => {
+                        slots[8] = 1.0;
+                        slots[9] = 1.0;
+                    }
+                    CompositeInput::Flood { color, region } => {
+                        let alpha = if color.a.is_finite() {
+                            color.a.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let channel = |c: f32| if c.is_finite() { c.clamp(0.0, 1.0) * alpha } else { 0.0 };
+                        slots[12..16].copy_from_slice(&[channel(color.r), channel(color.g), channel(color.b), alpha]);
+                        // Resolved to the pass's pixels by the chain; a
+                        // rect with an edge that is no number holds none.
+                        let [x, y, w, h] = region.unwrap_or([0.0, 0.0, width, height]);
+                        slots[16..20].copy_from_slice(&[x, y, x + w, y + h]);
+                    }
+                }
+                Some((ShaderType::FilterImageComposite, slots))
             }
         }
     }

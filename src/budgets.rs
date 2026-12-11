@@ -320,10 +320,11 @@ where
             .layers
             .iter()
             .flat_map(|layer| {
-                let backdrops = layer.effects.filters.iter().filter_map(|filter| match filter {
-                    ImageFilter::Blend { backdrop, .. } => Some(*backdrop),
-                    _ => None,
-                });
+                let backdrops = layer
+                    .effects
+                    .filters
+                    .iter()
+                    .filter_map(|filter| filter.placed_input().map(|(image, _)| image));
                 layer.effects.mask.map(|mask| mask.image).into_iter().chain(backdrops)
             })
             .collect();

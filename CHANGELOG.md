@@ -8,6 +8,13 @@ All notable changes to this project will be documented in this file.
 - `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
   to the first draw, and returns the error of the first that fails to build: call
   it after `new` to fall back to another renderer, or to build them ahead of time.
+- `ImageFilter::Composite`, the SVG `feComposite` primitive: the Porter-Duff
+  operators and `arithmetic` (`CompositeOperator`) between the image a chain
+  filters and a second input (`CompositeInput`) - the image the chain started
+  from or its alpha, a flood color with a region, or a placed image. It is one
+  pass; the chain's source is read in place and a flood is a uniform, so neither
+  takes an image. An inner shadow is a blur, an offset and an `arithmetic`
+  composite against the source's alpha.
 
 ### Changed
 
