@@ -23,22 +23,30 @@ const VERTEX: &str = "
 uniform vec2 size;
 in vec4 edge;
 in vec4 rect;
+// A mask's rule in x, or the edge's upper end, its slope dx/dy and its lower end's y.
 flat out vec4 v_edge;
-flat out vec2 v_corner;
+// The mask's corner, and 1 for an edge that runs down, -1 for one that runs up.
+flat out vec3 v_corner;
 
 void main() {
     vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
 #ifdef CELLS
     vec2 texel = rect.xy + rect.zw * corner;
+    v_edge = edge;
+    v_corner = vec3(rect.xy, 0.0);
 #else
     // A quad over the edge's rows, from the texel the edge starts in to the mask's right
     // side, kept inside the mask's rect.
     vec2 high = vec2(rect.z, min(ceil(max(edge.y, edge.w)), rect.w));
     vec2 low = min(max(floor(min(edge.xy, edge.zw)), vec2(0.0)), high);
     vec2 texel = rect.xy + mix(low, high, corner);
+    // What is the same for all of an edge's texels is worked out here, four times an edge.
+    bool down = edge.y < edge.w;
+    vec2 upper = down ? edge.xy : edge.zw;
+    vec2 lower = down ? edge.zw : edge.xy;
+    v_edge = vec4(upper, (lower.x - upper.x) / (lower.y - upper.y), lower.y);
+    v_corner = vec3(rect.xy, down ? 1.0 : -1.0);
 #endif
-    v_edge = edge;
-    v_corner = rect.xy;
     // A texture's first uploaded row is the framebuffer's first row.
     gl_Position = vec4(2.0 * texel / size - 1.0, 0.0, 1.0);
 }
@@ -46,7 +54,7 @@ void main() {
 
 const FRAGMENT: &str = "
 flat in vec4 v_edge;
-flat in vec2 v_corner;
+flat in vec3 v_corner;
 out vec4 color;
 
 #ifdef CELLS
@@ -69,13 +77,11 @@ float right_of(float x) {
 // The edge is counted from its mask's corner, and so is every sum here: a mask comes out
 // the same wherever its rect lies.
 void main() {
-    vec2 texel = floor(gl_FragCoord.xy) - v_corner;
-    bool down = v_edge.y < v_edge.w;
-    vec2 upper = down ? v_edge.xy : v_edge.zw;
-    vec2 lower = down ? v_edge.zw : v_edge.xy;
+    vec2 texel = floor(gl_FragCoord.xy) - v_corner.xy;
+    vec2 upper = v_edge.xy;
+    float slope = v_edge.z;
     float top = max(upper.y, texel.y);
-    float bottom = min(lower.y, texel.y + 1.0);
-    float slope = (lower.x - upper.x) / (lower.y - upper.y);
+    float bottom = min(v_edge.w, texel.y + 1.0);
     float xa = upper.x + (top - upper.y) * slope - texel.x;
     float xb = upper.x + (bottom - upper.y) * slope - texel.x;
     float lo = min(xa, xb);
@@ -85,7 +91,7 @@ void main() {
         share = (right_of(lo + span) - right_of(lo)) / span;
     }
     float area = max(bottom - top, 0.0) * share;
-    color = vec4(down ? area : -area, 0.0, 0.0, 0.0);
+    color = vec4(v_corner.z * area, 0.0, 0.0, 0.0);
 }
 #endif
 ";

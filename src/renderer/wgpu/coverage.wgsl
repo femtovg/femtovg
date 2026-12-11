@@ -23,13 +23,16 @@ fn clip_position(texel: vec2<f32>) -> vec4<f32> {
 
 struct EdgeVertex {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) edge: vec4<f32>,
-    @location(1) @interpolate(flat) corner: vec2<f32>,
+    // The edge's upper end, its slope dx/dy and its lower end's y.
+    @location(0) @interpolate(flat) line: vec4<f32>,
+    // The mask's corner, and 1 for an edge that runs down, -1 for one that runs up.
+    @location(1) @interpolate(flat) corner: vec3<f32>,
 }
 
 // A quad over the edge's rows, from the texel the edge starts in to the mask's right side,
 // kept inside the mask's rect. The edge is counted from the rect's corner, and so is every
-// sum in the fragment shader: a mask comes out the same wherever its rect lies.
+// sum in the fragment shader: a mask comes out the same wherever its rect lies. What is the
+// same for all of an edge's texels is worked out here, four times an edge.
 @vertex
 fn vs_edge(
     @builtin(vertex_index) index: u32,
@@ -40,10 +43,13 @@ fn vs_edge(
     let high = vec2<f32>(r.z, min(ceil(max(edge.y, edge.w)), r.w));
     let low = min(max(floor(min(edge.xy, edge.zw)), vec2<f32>(0.0)), high);
     let corner = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
+    let down = edge.y < edge.w;
+    let upper = select(edge.zw, edge.xy, down);
+    let lower = select(edge.xy, edge.zw, down);
     var out: EdgeVertex;
     out.position = clip_position(r.xy + mix(low, high, corner));
-    out.edge = edge;
-    out.corner = r.xy;
+    out.line = vec4<f32>(upper, (lower.x - upper.x) / (lower.y - upper.y), lower.y);
+    out.corner = vec3<f32>(r.xy, select(-1.0, 1.0, down));
     return out;
 }
 
@@ -56,13 +62,11 @@ fn right_of(x: f32) -> f32 {
 
 @fragment
 fn fs_edge(in: EdgeVertex) -> @location(0) vec4<f32> {
-    let texel = floor(in.position.xy) - in.corner;
-    let down = in.edge.y < in.edge.w;
-    let upper = select(in.edge.zw, in.edge.xy, down);
-    let lower = select(in.edge.xy, in.edge.zw, down);
+    let texel = floor(in.position.xy) - in.corner.xy;
+    let upper = in.line.xy;
+    let slope = in.line.z;
     let top = max(upper.y, texel.y);
-    let bottom = min(lower.y, texel.y + 1.0);
-    let slope = (lower.x - upper.x) / (lower.y - upper.y);
+    let bottom = min(in.line.w, texel.y + 1.0);
     let xa = upper.x + (top - upper.y) * slope - texel.x;
     let xb = upper.x + (bottom - upper.y) * slope - texel.x;
     let lo = min(xa, xb);
@@ -72,7 +76,7 @@ fn fs_edge(in: EdgeVertex) -> @location(0) vec4<f32> {
         share = (right_of(lo + span) - right_of(lo)) / span;
     }
     let area = max(bottom - top, 0.0) * share;
-    return vec4<f32>(select(-area, area, down), 0.0, 0.0, 0.0);
+    return vec4<f32>(in.corner.z * area, 0.0, 0.0, 0.0);
 }
 
 struct CellVertex {
