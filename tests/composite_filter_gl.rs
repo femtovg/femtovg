@@ -438,3 +438,23 @@ fn a_composite_reads_texels_not_blends_of_them() {
         assert!(whole > 0 && clear > 0);
     }
 }
+
+/// As the wgpu test of the name: half-opaque blue is (0, 0, 128, 128), and leaves 127/255 of what is under it.
+#[test]
+fn a_floods_alpha_is_one_of_256_steps() {
+    let Some(mut gl) = headless_gl() else {
+        return;
+    };
+    let source = gl.upload(|x, _| if x < 8 { [7, 7, 7, 255] } else { [9, 9, 9, 255] });
+    let flood = ImageFilter::Composite {
+        operator: CompositeOperator::Over,
+        other: CompositeInput::Flood {
+            color: Color::rgbaf(0.0, 0.0, 1.0, 0.5),
+            region: None,
+        },
+        other_first: true,
+    };
+    let out = gl.chain(&[flood], source);
+    assert_eq!(px(&out, 4, 8), [3, 3, 131, 255]);
+    assert_eq!(px(&out, 12, 8), [4, 4, 132, 255]);
+}

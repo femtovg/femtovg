@@ -490,6 +490,31 @@ fn a_flood_fills_its_region_of_an_image() {
     }
 }
 
+/// A flood's alpha is the one an 8-bit pixel of it would hold: half-opaque
+/// blue is (0, 0, 128, 128), which leaves 127/255 of what is under it. Kept
+/// at 0.5 it would leave 3.5 of a 7, a tie that renderers round either way.
+#[test]
+fn a_floods_alpha_is_one_of_256_steps() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let out = render_rgba(&device, &queue, W, H, Color::rgba(0, 0, 0, 0), |c| {
+        let source = upload(c, W, H, |x, _| if x < 8 { [7, 7, 7, 255] } else { [9, 9, 9, 255] });
+        let flood = ImageFilter::Composite {
+            operator: CompositeOperator::Over,
+            other: CompositeInput::Flood {
+                color: Color::rgbaf(0.0, 0.0, 1.0, 0.5),
+                region: None,
+            },
+            other_first: true,
+        };
+        chain_to_screen(c, &[flood], source);
+    });
+    // 7 * 127 / 255 = 3.49 and 9 * 127 / 255 = 4.48; at 0.5 both are ties.
+    assert_eq!(px(&out, 4, 8), [3, 3, 131, 255]);
+    assert_eq!(px(&out, 12, 8), [4, 4, 132, 255]);
+}
+
 /// A layer's flood region is root device space, as a crop's rect is.
 #[test]
 fn a_flood_fills_its_region_of_a_layer_in_device_space() {

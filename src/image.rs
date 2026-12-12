@@ -715,7 +715,8 @@ pub enum CompositeInput {
     /// the image being filtered for
     /// [`Canvas::filter_image_chain`](crate::Canvas::filter_image_chain) and
     /// in root device space for a layer's filters, rounded out to whole
-    /// pixels - and is transparent outside it; `None` fills everything.
+    /// pixels - and is transparent outside it; `None` fills everything. Its
+    /// alpha is rounded to the 8 bits a pixel of it would hold.
     Flood {
         /// The color, not premultiplied.
         color: Color,
@@ -1190,6 +1191,13 @@ impl ImageFilter {
                         } else {
                             0.0
                         };
+                        // The alpha an 8-bit pixel of the flood would hold,
+                        // as every other operand of a chain is one: a
+                        // half-opaque flood kept at 0.5 puts odd values of
+                        // the other input on a tie between two steps, which
+                        // renderers round either way, and no product of
+                        // two 8-bit values is one.
+                        let alpha = (alpha * 255.0 + 0.5).floor() / 255.0;
                         let channel = |c: f32| if c.is_finite() { c.clamp(0.0, 1.0) * alpha } else { 0.0 };
                         slots[12..16].copy_from_slice(&[channel(color.r), channel(color.g), channel(color.b), alpha]);
                         // Resolved to the pass's pixels by the chain; a
