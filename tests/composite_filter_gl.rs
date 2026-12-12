@@ -321,6 +321,8 @@ fn the_source_keeps_its_orientation_behind_any_number_of_passes() {
     }
 }
 
+/// The layer is 8 pixels a side: its own composite back onto the canvas is a filtered 1:1 draw, exact on every GPU
+/// at a power of two and 1/255 off at hard edges on Mali and Adreno at other sizes.
 #[test]
 fn a_layers_capture_is_the_source_of_its_chain() {
     let Some(mut gl) = headless_gl() else {
@@ -328,20 +330,20 @@ fn a_layers_capture_is_the_source_of_its_chain() {
     };
     for passes in 0..4 {
         let out = gl.render(|canvas| {
-            canvas.scissor(4.0, 2.0, 10.0, 12.0);
+            canvas.scissor(4.0, 2.0, 8.0, 8.0);
             assert!(canvas.begin_layer(&LayerEffects::new().with_filters(&green_in_source_alpha(passes))));
             let mut top = Path::new();
-            top.rect(4.0, 2.0, 10.0, 4.0);
+            top.rect(4.0, 2.0, 8.0, 4.0);
             let mut paint = Paint::color(Color::rgb(255, 0, 0));
             paint.set_anti_alias(false);
             canvas.fill_path(&top, &paint);
             canvas.end_layer();
             canvas.reset_scissor();
         });
-        assert_eq!(px(&out, 12, 3), [0, 255, 0, 255], "{passes} passes: inside the source");
-        assert_eq!(px(&out, 12, 5), [0, 255, 0, 255], "{passes} passes: its last row");
-        assert_eq!(px(&out, 12, 6), [0, 0, 0, 0], "{passes} passes: below it");
-        assert_eq!(px(&out, 12, 12), [0, 0, 0, 0], "{passes} passes: far below it");
+        assert_eq!(px(&out, 10, 3), [0, 255, 0, 255], "{passes} passes: inside the source");
+        assert_eq!(px(&out, 10, 5), [0, 255, 0, 255], "{passes} passes: its last row");
+        assert_eq!(px(&out, 10, 6), [0, 0, 0, 0], "{passes} passes: below it");
+        assert_eq!(px(&out, 10, 9), [0, 0, 0, 0], "{passes} passes: far below it");
     }
 }
 
@@ -382,4 +384,57 @@ fn a_flood_fills_its_region_and_a_gain_hardens_the_source_alpha() {
     let out = gl.chain(&filters, faint);
     assert!(near(px(&out, 4, 8), [0, 0, 0, 127], 1), "{:?}", px(&out, 4, 8));
     assert_eq!(px(&out, 12, 8), [0, 0, 0, 255]);
+}
+
+/// As the wgpu test of the name: a composite reads each input as the texel under the fragment. The source is read
+/// into a target half as wide again, where a filtered read blends its columns on any GPU; the target comes back
+/// through a nearest lookup, which lands on blended columns too.
+#[test]
+fn a_composite_reads_texels_not_blends_of_them() {
+    let Some(mut gl) = headless_gl() else {
+        return;
+    };
+    let source = gl.upload(|x, _| if x % 2 == 0 { [255, 0, 0, 255] } else { [0, 0, 0, 0] });
+    let source_alpha = ImageFilter::Composite {
+        operator: CompositeOperator::In,
+        other: CompositeInput::SourceAlpha { gain: 1.0 },
+        other_first: false,
+    };
+    let nothing_over = ImageFilter::Composite {
+        operator: CompositeOperator::Over,
+        other: CompositeInput::Flood {
+            color: Color::rgba(0, 0, 0, 0),
+            region: None,
+        },
+        other_first: true,
+    };
+    for filter in [source_alpha, nothing_over] {
+        let out = gl.render(|canvas| {
+            let wide = SIZE as usize * 3 / 2;
+            let target = canvas
+                .create_image_empty(
+                    wide,
+                    SIZE as usize,
+                    PixelFormat::Rgba8,
+                    ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y | ImageFlags::NEAREST,
+                )
+                .expect("target");
+            canvas.filter_image_chain(target, &[filter], source).expect("chain");
+            let mut whole = Path::new();
+            whole.rect(0.0, 0.0, SIZE as f32, SIZE as f32);
+            let mut paint = Paint::image(target, 0.0, 0.0, SIZE as f32, SIZE as f32, 0.0, 1.0);
+            paint.set_anti_alias(false);
+            canvas.fill_path(&whole, &paint);
+        });
+        let (mut whole, mut clear) = (0, 0);
+        for pixel in out.chunks_exact(4) {
+            if pixel == [255, 0, 0, 255] {
+                whole += 1;
+            } else {
+                assert_eq!(pixel, [0, 0, 0, 0], "a blend of two texels under {filter:?}");
+                clear += 1;
+            }
+        }
+        assert!(whole > 0 && clear > 0);
+    }
 }

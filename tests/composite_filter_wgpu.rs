@@ -268,13 +268,75 @@ fn the_source_keeps_its_orientation_behind_any_number_of_passes() {
     }
 }
 
+/// A composite reads each input as the texel under the fragment, never a
+/// blend of two: Mali and Adreno weigh a bilinear lookup in 256ths, and a
+/// texel center computed a hair off takes 1/256 of the neighbor, which a
+/// hardening gain multiplies. No desktop GPU shows that 1:1, so the source
+/// is read into a target half as wide again, where a filtered read blends
+/// its columns in plain sight.
+#[test]
+fn a_composite_reads_texels_not_blends_of_them() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let wide = W * 3 / 2;
+    let source_alpha = ImageFilter::Composite {
+        operator: CompositeOperator::In,
+        other: CompositeInput::SourceAlpha { gain: 1.0 },
+        other_first: false,
+    };
+    let nothing_over = ImageFilter::Composite {
+        operator: CompositeOperator::Over,
+        other: CompositeInput::Flood {
+            color: Color::rgba(0, 0, 0, 0),
+            region: None,
+        },
+        other_first: true,
+    };
+    // One pass each, straight into the wider target: the image and the
+    // second input both read there, then the image alone.
+    for filters in [[source_alpha], [nothing_over]] {
+        let out = render_rgba(&device, &queue, wide, H, Color::rgba(0, 0, 0, 0), |c| {
+            let stripes = |x: u32, _| if x % 2 == 0 { [255, 0, 0, 255] } else { [0, 0, 0, 0] };
+            let source = upload(c, W, H, stripes);
+            let target = c
+                .create_image_empty(
+                    wide as usize,
+                    H as usize,
+                    PixelFormat::Rgba8,
+                    ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y | ImageFlags::NEAREST,
+                )
+                .expect("target");
+            c.filter_image_chain(target, &filters, source).expect("chain");
+            let mut p = Path::new();
+            p.rect(0.0, 0.0, wide as f32, H as f32);
+            let mut paint = Paint::image(target, 0.0, 0.0, wide as f32, H as f32, 0.0, 1.0);
+            paint.set_anti_alias(false);
+            c.fill_path(&p, &paint);
+        });
+        let (mut whole, mut clear) = (0, 0);
+        for pixel in out.chunks_exact(4) {
+            if pixel == [255, 0, 0, 255] {
+                whole += 1;
+            } else {
+                assert_eq!(pixel, [0, 0, 0, 0], "a blend of two texels under {:?}", filters[0]);
+                clear += 1;
+            }
+        }
+        assert!(whole > 0 && clear > 0);
+    }
+}
+
 fn px64(buf: &[u8], x: u32, y: u32) -> [u8; 4] {
     let i = ((y * 64 + x) * 4) as usize;
     [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
 }
 
 /// A layer's capture is a render target, stored the other way up from an
-/// upload, in a store that does not start at the canvas origin.
+/// upload, in a store that does not start at the canvas origin. The layers
+/// of these tests are 32 pixels a side: the layer's own composite back onto
+/// the canvas is a filtered 1:1 draw, exact on every GPU at a power of two
+/// and 1/255 off at hard edges on Mali and Adreno at other sizes.
 #[test]
 fn a_layers_capture_is_the_source_of_its_chain() {
     let Some((device, queue)) = headless_device() else {
@@ -282,24 +344,24 @@ fn a_layers_capture_is_the_source_of_its_chain() {
     };
     for passes in 0..4 {
         let out = render_rgba(&device, &queue, 64, 64, Color::white(), |c| {
-            c.scissor(20.0, 10.0, 40.0, 40.0);
+            c.scissor(16.0, 8.0, 32.0, 32.0);
             assert!(c.begin_layer(&LayerEffects::new().with_filters(&green_in_source_alpha(passes))));
             let mut p = Path::new();
-            p.rect(20.0, 10.0, 40.0, 12.0);
+            p.rect(16.0, 8.0, 32.0, 12.0);
             let mut paint = Paint::color(Color::rgb(255, 0, 0));
             paint.set_anti_alias(false);
             c.fill_path(&p, &paint);
             c.end_layer();
         });
         assert_eq!(
-            px64(&out, 40, 12),
+            px64(&out, 40, 10),
             [0, 255, 0, 255],
             "{passes} passes: inside the source"
         );
-        assert_eq!(px64(&out, 40, 21), [0, 255, 0, 255], "{passes} passes: its last row");
-        assert_eq!(px64(&out, 40, 22), [255, 255, 255, 255], "{passes} passes: below it");
+        assert_eq!(px64(&out, 40, 19), [0, 255, 0, 255], "{passes} passes: its last row");
+        assert_eq!(px64(&out, 40, 20), [255, 255, 255, 255], "{passes} passes: below it");
         assert_eq!(
-            px64(&out, 40, 45),
+            px64(&out, 40, 36),
             [255, 255, 255, 255],
             "{passes} passes: far below it"
         );
@@ -436,7 +498,7 @@ fn a_flood_fills_its_region_of_a_layer_in_device_space() {
     };
     for passes in 0..3 {
         let out = render_rgba(&device, &queue, 64, 64, Color::white(), |c| {
-            c.scissor(20.0, 10.0, 40.0, 40.0);
+            c.scissor(16.0, 8.0, 32.0, 32.0);
             let mut filters = vec![ImageFilter::Offset { dx: 1.0, dy: 0.0 }; passes];
             filters.push(blue_flood_over([30.0, 14.0, 10.0, 6.0]));
             assert!(c.begin_layer(&LayerEffects::new().with_filters(&filters)));
@@ -450,7 +512,7 @@ fn a_flood_fills_its_region_of_a_layer_in_device_space() {
         assert_eq!(px64(&out, 40, 19), white, "{passes} passes: right of it");
         assert_eq!(px64(&out, 39, 20), white, "{passes} passes: below it");
         assert_eq!(
-            px64(&out, 35, 42),
+            px64(&out, 35, 30),
             white,
             "{passes} passes: where it would be upside down"
         );
@@ -488,7 +550,7 @@ fn a_placed_image_keeps_its_rect_and_orientation() {
 
     let out = render_rgba(&device, &queue, 64, 64, Color::white(), |c| {
         let image = upload(c, 8, 8, halves);
-        c.scissor(20.0, 10.0, 40.0, 40.0);
+        c.scissor(16.0, 8.0, 32.0, 32.0);
         let filters = [ImageFilter::identity(), placed(image, 30.0, 14.0)];
         assert!(c.begin_layer(&LayerEffects::new().with_filters(&filters)));
         c.end_layer();

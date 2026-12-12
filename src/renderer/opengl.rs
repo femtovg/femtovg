@@ -1011,13 +1011,37 @@ impl OpenGl {
             Color::rgbaf(0., 0., 0., 0.),
             false,
         );
+        // A composite reads both inputs 1:1. A bilinear lookup at a texel
+        // center is exact only where the coordinate is: Mali and Adreno keep
+        // 8 bits of the weight, so a center computed a millionth of a texel
+        // off takes 1/256 of the neighbor.
+        let texel_reads = shader_type == ShaderType::FilterImageComposite;
+        if texel_reads {
+            self.set_texel_reads(images, &cmd, true);
+        }
         if self.begin_crop(cmd.crop) {
             self.triangles(images, &cmd, &params);
         }
         self.end_crop(cmd.crop);
+        if texel_reads {
+            self.set_texel_reads(images, &cmd, false);
+        }
 
         self.set_target(images, original_render_target);
         self.main_program().set_view(self.view);
+    }
+
+    /// Makes the lookups of the command's image and of the texture in its
+    /// glyph slot take one texel each, or filter again as their flags ask.
+    fn set_texel_reads(&self, images: &ImageStore<GlTexture>, cmd: &Command, texel_reads: bool) {
+        unsafe {
+            self.context.active_texture(glow::TEXTURE0);
+        }
+        for image in [cmd.image, cmd.glyph_texture.image_id()].into_iter().flatten() {
+            if let Some(texture) = images.get(image) {
+                texture.set_texel_reads(&self.context, texel_reads);
+            }
+        }
     }
 
     /// A filter of two draws along the axes: the horizontal one, with the

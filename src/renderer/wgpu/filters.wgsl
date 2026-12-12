@@ -256,12 +256,16 @@ fn renderBlend(vertex: VertexOutput, params: Params) -> vec4<f32> {
 // scissor_mat[0] and scissor_mat[1].xy, so the pass has no branch on it; the
 // result is clamped to [0, 1] and its color to its alpha, as Skia's
 // arithmetic filter and Gecko's store it. scissor_mat[1].z says `b` is
-// stored the other way up.
+// stored the other way up. Each input is read as the one texel under the
+// fragment, not filtered: the pass is 1:1, and a bilinear lookup at a texel
+// center is exact only where the coordinate is - Mali and Adreno keep 8 bits
+// of the weight, so a center computed a millionth of a texel off takes 1/256
+// of the neighbor, which a hardening gain of 127 on alpha turns into half.
 fn renderComposite(vertex: VertexOutput, params: Params) -> vec4<f32> {
     let uv = vertex.fpos.xy / params.extent;
     let buv = select(uv, vec2<f32>(uv.x, 1.0 - uv.y), params.scissor_mat[1].z > 0.5);
-    let a = textureSample(image_texture, image_sampler, uv);
-    var t = textureSample(glyph_texture, glyph_sampler, buv);
+    let a = textureLoad(image_texture, vec2<i32>(uv * vec2<f32>(textureDimensions(image_texture))), 0);
+    var t = textureLoad(glyph_texture, vec2<i32>(buv * vec2<f32>(textureDimensions(glyph_texture))), 0);
     if (params.scissor_mat[1].w > 0.5) {
         t = floor(transferColor(t, false) * 255.0 + 0.5) / 255.0;
     }
