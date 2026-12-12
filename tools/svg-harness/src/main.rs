@@ -2,6 +2,7 @@
 //! browser references and for timing and memory runs. See `svg-harness --help`.
 
 mod clip;
+mod extent;
 mod filters;
 mod gpu;
 mod scene;

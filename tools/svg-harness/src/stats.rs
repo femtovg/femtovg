@@ -8,6 +8,8 @@ pub struct Counters {
     pub layers: usize,
     /// Layers the canvas could not allocate, drawn straight into their parent without their effects.
     pub layers_passed_through: usize,
+    /// What the canvas left out for its budgets: the library's own counts, layers of every kind included.
+    pub degraded: femtovg::DegradedEffects,
     pub clip_coverage_layers: usize,
     /// Groups left out because their filter replaces the source graphic and cannot be run.
     pub filters_skipped: usize,
@@ -74,6 +76,16 @@ impl Counters {
         ];
         for (key, value) in fields {
             json.int(key, value as u64);
+        }
+        let degraded = [
+            ("layers_suppressed", self.degraded.layers_suppressed),
+            ("filters_omitted_for_work", self.degraded.filters_omitted_for_work),
+            ("filters_omitted_for_memory", self.degraded.filters_omitted_for_memory),
+            ("blends_omitted", self.degraded.blends_omitted),
+            ("shadows_omitted", self.degraded.shadows_omitted),
+        ];
+        for (key, value) in degraded {
+            json.int(key, value);
         }
     }
 }
