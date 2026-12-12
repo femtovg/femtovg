@@ -8,6 +8,13 @@ All notable changes to this project will be documented in this file.
 - `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
   to the first draw, and returns the error of the first that fails to build: call
   it after `new` to fall back to another renderer, or to build them ahead of time.
+- `LayerEffects::with_content_bounds` promises where a layer's content stays, as
+  Skia's `saveLayer` bounds do: its store, filter images and filter work then span
+  the content and its filters' reach rather than the scissor. A blurred shape
+  under an SVG filter region as large as the canvas costs its own size.
+- `Canvas::degraded_effects` counts the filters, blend modes, shadows and layers a
+  budget or the texture limit left out, by kind, so a caller can tell a frame
+  that drew in full from one that did not.
 
 ### Changed
 
@@ -23,6 +30,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- OpenGL: a frame of many layers no longer holds a store's worth of driver memory
+  for every layer on deferred (tiled) GPUs. The renderer finishes the queued
+  passes once their targets pass the transient image budget: 100 blurred layers
+  at 1080p held 0.7 GB on a Mali-G52.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 

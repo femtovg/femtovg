@@ -104,6 +104,10 @@ impl StoreSpan {
         Self { x0, y0, x1, y1 }
     }
 
+    pub(crate) fn is_finite(&self) -> bool {
+        [self.x0, self.y0, self.x1, self.y1].iter().all(|v| v.is_finite())
+    }
+
     /// The store: ends rounded outward to whole pixels, size rounded up to
     /// `granularity`.
     pub(crate) fn store(self, granularity: usize) -> StorePlan {
@@ -125,6 +129,33 @@ pub(crate) struct StorePlan {
 }
 
 impl StorePlan {
+    /// The part of the store that holds `span`, in whole steps of
+    /// `granularity` from the store's origin, so that a filter pyramid,
+    /// which halves an image from its origin, keeps its texel grid. Never
+    /// empty: one step at the origin when `span` lies outside the store.
+    pub(crate) fn cropped_to(self, span: StoreSpan, granularity: usize) -> Self {
+        let step = granularity as f32;
+        let axis = |origin: f32, size: usize, lo: f32, hi: f32| {
+            let end = origin + size as f32;
+            let (lo, hi) = (lo.floor().max(origin), hi.ceil().min(end));
+            if hi <= lo {
+                return (origin, granularity.min(size));
+            }
+            let start = origin + ((lo - origin) / step).floor() * step;
+            (
+                start,
+                transient::round_up((hi - start) as usize, granularity).min((end - start) as usize),
+            )
+        };
+        let (x, width) = axis(self.origin.0, self.width, span.x0, span.x1);
+        let (y, height) = axis(self.origin.1, self.height, span.y0, span.y1);
+        Self {
+            origin: (x, y),
+            width,
+            height,
+        }
+    }
+
     /// Whether the backend can hold it: non-empty and within its texture
     /// `limit`.
     pub(crate) fn fits(&self, limit: usize) -> bool {
@@ -157,6 +188,40 @@ fn reach_within(lo: f32, hi: f32, before: f32, after: f32, limit: usize) -> (f32
 pub(crate) const MAX_STATE_DEPTH: usize = 16 * 1024;
 
 pub(crate) const DEFAULT_FILTER_WORK_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
+
+/// What the canvas left out because a budget or the backend's texture limit
+/// had no room for it, counted since the canvas was created; see
+/// [`Canvas::degraded_effects`]. Each is the documented fallback of its
+/// operation - the frame still draws - so nothing else reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DegradedEffects {
+    /// Layers without a store, whose content drew straight onto the target
+    /// with none of their effects but an approximate opacity:
+    /// [`Canvas::begin_layer`] returned `false`.
+    pub layers_passed_through: u64,
+    /// Layers whose content was dropped because a mask or a filter that
+    /// replaces its source could not be applied.
+    pub layers_suppressed: u64,
+    /// Layer filter chains left out for the filter work budget
+    /// ([`Canvas::set_filter_work_budget`]): the layer composited unfiltered.
+    pub filters_omitted_for_work: u64,
+    /// Layer filter chains left out because their images did not fit the
+    /// transient image budget ([`Canvas::set_transient_image_budget`]).
+    pub filters_omitted_for_memory: u64,
+    /// Layer blend modes left out for either budget: the layer composited
+    /// source-over.
+    pub blends_omitted: u64,
+    /// Shadows not drawn for either budget or the texture limit.
+    pub shadows_omitted: u64,
+}
+
+impl DegradedEffects {
+    /// Whether nothing was left out.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 impl<T> Canvas<T>
 where
@@ -282,6 +347,16 @@ where
     /// platform-appropriate value.
     pub fn set_transient_image_budget(&mut self, bytes: usize) {
         self.transients.set_budget(bytes);
+        self.renderer.set_transient_image_budget(bytes);
+    }
+
+    /// What layers and shadows have left out so far for the transient image
+    /// budget, the filter work budget or the texture limit. The counts only
+    /// grow: compare them before and after a frame to learn whether it drew
+    /// in full, and which budget to raise or which effect to simplify when
+    /// it did not.
+    pub fn degraded_effects(&self) -> DegradedEffects {
+        self.degraded
     }
 
     /// Caps texture-sampling work recorded between flushes by filter chains,

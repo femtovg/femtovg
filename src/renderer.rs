@@ -412,6 +412,12 @@ pub trait Renderer {
         0
     }
 
+    /// Tells the backend the canvas's transient image budget
+    /// ([`Canvas::set_transient_image_budget`](crate::Canvas::set_transient_image_budget)),
+    /// for memory a frame's offscreen passes hold in the driver rather than
+    /// in images the canvas allocates.
+    fn set_transient_image_budget(&mut self, _bytes: usize) {}
+
     /// Backend allocation charged when the transient pool creates `info`.
     /// Renderers override this for attachments or scratch reserved alongside
     /// pooled images.

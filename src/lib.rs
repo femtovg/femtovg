@@ -61,6 +61,7 @@ pub use crate::image::{
     TurbulenceKind,
 };
 use crate::transient::TransientPool;
+pub use budgets::DegradedEffects;
 use budgets::*;
 use clip::*;
 use filters::*;
@@ -443,6 +444,7 @@ pub struct Canvas<T: Renderer> {
     transients: TransientPool,
     filter_work: u64,
     filter_work_budget: u64,
+    degraded: DegradedEffects,
     // Open layers from begin_layer(), innermost last.
     layers: Vec<LayerRecord>,
     // Effect passes in progress (a backdrop placed, a mask normalised): their
@@ -545,6 +547,7 @@ where
             transients: TransientPool::new(transient::DEFAULT_BUDGET),
             filter_work: 0,
             filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
+            degraded: DegradedEffects::default(),
             layers: Vec::new(),
             offscreen_passes: 0,
             turbulence_lattices: Vec::new(),
@@ -591,6 +594,7 @@ where
             transients: TransientPool::new(transient::DEFAULT_BUDGET),
             filter_work: 0,
             filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
+            degraded: DegradedEffects::default(),
             layers: Vec::new(),
             offscreen_passes: 0,
             turbulence_lattices: Vec::new(),
