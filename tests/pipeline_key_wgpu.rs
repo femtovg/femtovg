@@ -12,8 +12,8 @@
 #![cfg(feature = "wgpu")]
 
 use femtovg::{
-    renderer::WGPURenderer, Canvas, Color, DrawCommand, FillRule, GlyphDrawCommands, ImageFlags, Paint, Path,
-    PixelFormat, Quad,
+    renderer::WGPURenderer, Canvas, Color, DrawCommand, FillRule, GlyphDrawCommands, ImageFilter, ImageFlags,
+    LayerEffects, Paint, Path, PixelFormat, Quad,
 };
 
 mod common;
@@ -151,5 +151,49 @@ fn glyph_quads_share_the_pipeline_of_a_plain_fill() {
     assert_eq!(
         with_glyphs, fill_only,
         "a solid fill needs {fill_only} pipelines, but adding a glyph quad in the same paint left {with_glyphs} alive"
+    );
+}
+
+/// Ordinary paints do not share pipelines with image filter draws, and
+/// repeated filter flushes reuse their cached filter pipelines.
+#[test]
+fn filter_draws_use_their_own_pipelines_without_affecting_ordinary_paints() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let target = target(&device);
+    let mut canvas = Canvas::new(WGPURenderer::new(device.clone(), queue.clone())).expect("canvas");
+    canvas.set_size(SIZE, SIZE, 1.0);
+    let red = Paint::color(Color::rgb(255, 0, 0));
+
+    canvas.fill_path(&rect(), &red);
+    let ordinary_only = live_pipelines_after_flush(&device, &queue, &mut canvas, &target);
+
+    assert!(
+        canvas.begin_layer(&LayerEffects::new().with_filters(&[ImageFilter::GaussianBlur {
+            sigma_x: 3.0,
+            sigma_y: 3.0,
+        }]))
+    );
+    canvas.fill_path(&rect(), &red);
+    canvas.end_layer();
+    let after_first_filter = live_pipelines_after_flush(&device, &queue, &mut canvas, &target);
+    assert!(
+        after_first_filter > ordinary_only,
+        "a filter draw should build its own filter pipeline(s) beyond the {ordinary_only} ordinary-paint pipelines"
+    );
+
+    assert!(
+        canvas.begin_layer(&LayerEffects::new().with_filters(&[ImageFilter::GaussianBlur {
+            sigma_x: 2.0,
+            sigma_y: 2.0,
+        }]))
+    );
+    canvas.fill_path(&rect(), &red);
+    canvas.end_layer();
+    let after_second_filter = live_pipelines_after_flush(&device, &queue, &mut canvas, &target);
+    assert_eq!(
+        after_second_filter, after_first_filter,
+        "subsequent filter draws must reuse cached filter pipelines"
     );
 }

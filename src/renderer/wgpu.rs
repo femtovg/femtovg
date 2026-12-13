@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use fnv::FnvHashMap;
 use rgb::bytemuck;
@@ -499,7 +500,7 @@ pub struct WGPURenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
 
-    shader_module: Rc<wgpu::ShaderModule>,
+    shader_modules: Rc<ShaderModules>,
 
     screen_view: [f32; 2],
 
@@ -658,18 +659,7 @@ impl WGPURenderer {
 
     /// Creates a new renderer for the device.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        let module = wgpu::ShaderModuleDescriptor {
-            label: Some("femtovg"),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("wgpu/shader.wgsl"),
-                    "\n",
-                    include_str!("wgpu/filters.wgsl")
-                )
-                .into(),
-            ),
-        };
-        let shader_module = Rc::new(device.create_shader_module(module));
+        let shader_modules = Rc::new(ShaderModules::new(&device));
 
         let texture_descriptor = wgpu::TextureDescriptor {
             size: wgpu::Extent3d::default(),
@@ -747,7 +737,7 @@ impl WGPURenderer {
             device,
             queue,
 
-            shader_module,
+            shader_modules,
 
             screen_view: [0.0, 0.0],
 
@@ -1294,7 +1284,7 @@ impl Renderer for WGPURenderer {
             self.empty_texture_view.clone(),
             self.sampler_cache.clone(),
             self.uniform_buffer.clone(),
-            self.shader_module.clone(),
+            self.shader_modules.clone(),
             self.draw_layouts.clone(),
             self.pipeline_cache.clone(),
             self.flush_count,
@@ -2888,9 +2878,77 @@ fn clip_guard(active: bool) -> StencilTest {
     }
 }
 
+/// The shader module for ordinary paints (fills, strokes, text, images,
+/// gradients, stencils) and the lazily created shader module for image filter
+/// and blur passes.
+///
+/// Keeping filter code out of the ordinary-paint module ensures Naga and
+/// downstream GPU compilers do not compile the multi-tap filter sampling loops
+/// (`blurAt`, `renderMorphology`, `renderTurbulence`, etc.) into basic paint
+/// pipelines.
+#[derive(Debug)]
+struct ShaderModules {
+    main: wgpu::ShaderModule,
+    filters: OnceLock<wgpu::ShaderModule>,
+}
+
+impl ShaderModules {
+    fn new(device: &wgpu::Device) -> Self {
+        let main = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("femtovg"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("wgpu/shader.wgsl").into()),
+        });
+        Self {
+            main,
+            filters: OnceLock::new(),
+        }
+    }
+
+    fn filters(&self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+        self.filters.get_or_init(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("femtovg filters"),
+                source: wgpu::ShaderSource::Wgsl(
+                    concat!(
+                        include_str!("wgpu/shader.wgsl"),
+                        "\n",
+                        include_str!("wgpu/filters.wgsl")
+                    )
+                    .into(),
+                ),
+            })
+        })
+    }
+}
+
+fn uses_filter_shader(shader_type: ShaderType) -> bool {
+    match shader_type {
+        ShaderType::FillColor
+        | ShaderType::FillColorUnclipped
+        | ShaderType::FillImage
+        | ShaderType::TextureCopyUnclipped
+        | ShaderType::Stencil
+        | ShaderType::FillGradient
+        | ShaderType::FillImageGradient
+        | ShaderType::FillGradientConic
+        | ShaderType::FillImageGradientConic
+        | ShaderType::FillGradientTwoPointRadial
+        | ShaderType::FillImageGradientTwoPointRadial => false,
+        ShaderType::FilterImage
+        | ShaderType::FilterImageColorMatrix
+        | ShaderType::FilterImageTurbulence
+        | ShaderType::FilterImageTransfer
+        | ShaderType::FilterImageBlend
+        | ShaderType::FilterImageMorphology
+        | ShaderType::FilterImageOffset
+        | ShaderType::FillBlur => true,
+    }
+}
+
 // Only what materialize() reads belongs in the key; anything else would split the cache for nothing.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct PipelineState {
+    image_effects: bool,
     render_to_texture: bool,
     color_target_state: wgpu::ColorTargetState,
     primitive_topology: wgpu::PrimitiveTopology,
@@ -2940,6 +2998,7 @@ impl PipelineState {
             ),
         };
         Self {
+            image_effects: false,
             render_to_texture,
             color_target_state,
             primitive_topology,
@@ -2955,10 +3014,11 @@ impl PipelineState {
         &self,
         device: &wgpu::Device,
         pipeline_layout: &wgpu::PipelineLayout,
-        shader_module: &wgpu::ShaderModule,
+        shader_modules: &ShaderModules,
     ) -> wgpu::RenderPipeline {
         // Exhaustively bind the key so adding a field or leaving one unused here is a compile error.
         let Self {
+            image_effects,
             render_to_texture,
             color_target_state,
             primitive_topology,
@@ -2972,18 +3032,29 @@ impl PipelineState {
         } else {
             "vs_main"
         };
-        let fragment_entry_point = match (*clip_shape, *clip_mask) {
-            (false, false) => "fs_main",
-            (true, false) => "fs_main_clip",
-            (false, true) => "fs_main_mask",
-            (true, true) => "fs_main_clip_mask",
+        let (fragment_module, fragment_entry_point) = if *image_effects {
+            let entry = match (*clip_shape, *clip_mask) {
+                (false, false) => "fs_filter",
+                (true, false) => "fs_filter_clip",
+                (false, true) => "fs_filter_mask",
+                (true, true) => "fs_filter_clip_mask",
+            };
+            (shader_modules.filters(device), entry)
+        } else {
+            let entry = match (*clip_shape, *clip_mask) {
+                (false, false) => "fs_main",
+                (true, false) => "fs_main_clip",
+                (false, true) => "fs_main_mask",
+                (true, true) => "fs_main_clip_mask",
+            };
+            (&shader_modules.main, entry)
         };
 
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: None,
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
-                module: shader_module,
+                module: &shader_modules.main,
                 entry_point: Some(vertex_entry_point),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
@@ -2993,7 +3064,7 @@ impl PipelineState {
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: shader_module,
+                module: fragment_module,
                 entry_point: Some(fragment_entry_point),
                 compilation_options: Default::default(),
                 targets: &[Some(color_target_state.clone())],
@@ -3925,7 +3996,7 @@ struct CommandToPipelineAndBindGroupMapper {
     sampler_cache: SamplerCache,
     uniform_buffer: wgpu::Buffer,
     current_uniforms: Option<UniformArray>,
-    shader_module: Rc<wgpu::ShaderModule>,
+    shader_modules: Rc<ShaderModules>,
 
     current_bind_group_state: Option<BindGroupState>,
     current_bind_group: Option<wgpu::BindGroup>,
@@ -3947,7 +4018,7 @@ impl CommandToPipelineAndBindGroupMapper {
         empty_texture_view: wgpu::TextureView,
         sampler_cache: SamplerCache,
         uniform_buffer: wgpu::Buffer,
-        shader_module: Rc<wgpu::ShaderModule>,
+        shader_modules: Rc<ShaderModules>,
         draw_layouts: [DrawLayout; 2],
         pipeline_cache: Rc<RefCell<HashMap<PipelineState, CachedPipeline>>>,
         flush_count: u64,
@@ -3958,7 +4029,7 @@ impl CommandToPipelineAndBindGroupMapper {
             sampler_cache,
             uniform_buffer,
             current_uniforms: None,
-            shader_module,
+            shader_modules,
             current_bind_group_state: None,
             current_bind_group: None,
             bind_groups: FnvHashMap::default(),
@@ -4072,13 +4143,16 @@ impl CommandToPipelineAndBindGroupMapper {
         // to hash, by 1.3 % of the time 600 unclipped fills take to encode.
         pipeline_state.clip_shape = params.clip.is_some();
         pipeline_state.clip_mask = params.clip_mask.is_some();
+        // Share one ordinary-paint module across text, images, gradients and stencil draws;
+        // image filters and blurs lazily compile their own shader module on first use.
+        pipeline_state.image_effects = uses_filter_shader(params.shader_type);
 
         // An unchanged pipeline was looked up, and stamped with this flush, when it was bound.
         if render_pass_builder.current_pipeline_state.as_ref() != Some(&pipeline_state) {
             let mut pipeline_cache = self.pipeline_cache.borrow_mut();
             let render_pipeline = pipeline_cache.entry(pipeline_state.clone()).or_insert_with(|| {
                 let layout = &self.draw_layouts[usize::from(pipeline_state.clip_mask)].pipeline;
-                let pipeline = pipeline_state.materialize(&self.device, layout, &self.shader_module);
+                let pipeline = pipeline_state.materialize(&self.device, layout, &self.shader_modules);
                 CachedPipeline {
                     pipeline,
                     last_used: self.flush_count,
@@ -4119,5 +4193,114 @@ fn blend_factor(factor: BlendFactor) -> wgpu::BlendFactor {
         BlendFactor::DstAlpha => wgpu::BlendFactor::DstAlpha,
         BlendFactor::OneMinusDstAlpha => wgpu::BlendFactor::OneMinusDstAlpha,
         BlendFactor::SrcAlphaSaturate => wgpu::BlendFactor::SrcAlphaSaturated,
+    }
+}
+
+#[cfg(test)]
+mod filter_shader_module_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_paint_wgsl_excludes_filter_implementations() {
+        let main_wgsl = include_str!("wgpu/shader.wgsl");
+        for symbol in [
+            "fn blurTap(",
+            "fn blurAt(",
+            "fn renderFilteredImage(",
+            "fn renderFillBlur(",
+            "fn renderColorMatrix(",
+            "fn renderTurbulence(",
+            "fn renderTransfer(",
+            "fn renderBlend(",
+            "fn renderMorphology(",
+            "fn renderOffset(",
+        ] {
+            assert!(
+                !main_wgsl.contains(symbol),
+                "ordinary paint shader.wgsl must not contain filter function `{symbol}`"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_shader_module_is_lazily_initialized_only_on_filter_draw() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("filter shader laziness test target"),
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+
+        let mut canvas = crate::Canvas::new(WGPURenderer::new(device.clone(), queue.clone())).expect("canvas");
+        canvas.set_size(32, 32, 1.0);
+        assert!(
+            canvas.renderer().shader_modules.filters.get().is_none(),
+            "filter shader module must not be compiled at WGPURenderer::new"
+        );
+
+        let mut rect = crate::Path::new();
+        rect.rect(4.0, 4.0, 24.0, 24.0);
+        let red = crate::Paint::color(crate::Color::rgb(255, 0, 0));
+        canvas.fill_path(&rect, &red);
+        let cmd = canvas.flush_to_output(&target).expect("flush");
+        queue.submit([cmd]);
+        assert!(
+            canvas.renderer().shader_modules.filters.get().is_none(),
+            "ordinary paints must not initialize the filter shader module"
+        );
+
+        assert!(canvas.begin_layer(
+            &crate::LayerEffects::new().with_filters(&[crate::ImageFilter::GaussianBlur {
+                sigma_x: 2.0,
+                sigma_y: 2.0,
+            }])
+        ));
+        canvas.fill_path(&rect, &red);
+        canvas.end_layer();
+        let cmd = canvas.flush_to_output(&target).expect("filter flush");
+        queue.submit([cmd]);
+        let filter_mod = canvas
+            .renderer()
+            .shader_modules
+            .filters
+            .get()
+            .expect("first filter draw must lazily compile the filter shader module")
+            .clone();
+
+        assert!(canvas.begin_layer(
+            &crate::LayerEffects::new().with_filters(&[crate::ImageFilter::GaussianBlur {
+                sigma_x: 1.5,
+                sigma_y: 1.5,
+            }])
+        ));
+        canvas.fill_path(&rect, &red);
+        canvas.end_layer();
+        let cmd = canvas.flush_to_output(&target).expect("second filter flush");
+        queue.submit([cmd]);
+        assert_eq!(
+            canvas.renderer().shader_modules.filters.get(),
+            Some(&filter_mod),
+            "subsequent filter draws must reuse the same filter shader module"
+        );
     }
 }

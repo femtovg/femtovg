@@ -153,7 +153,7 @@ fn shade(vertex: VertexOutput, clip: f32) -> vec4<f32> {
     let shader_type_int: i32 = i32(params.shader_type);
 
     var strokeAlpha: f32 = 1.0;
-    if (shader_type_int != SHADER_TYPE_TextureCopyUnclipped && shader_type_int != SHADER_TYPE_FillColorUnclipped && shader_type_int != SHADER_TYPE_FilterImage) {
+    if (shader_type_int != SHADER_TYPE_TextureCopyUnclipped && shader_type_int != SHADER_TYPE_FillColorUnclipped) {
         strokeAlpha = strokeMask(vertex, params);
         if (strokeAlpha < params.stroke_thr) {
             discard;
@@ -185,10 +185,6 @@ fn shade(vertex: VertexOutput, clip: f32) -> vec4<f32> {
             // Stencil fill
             result = vec4<f32>(1,1,1,1);
         }
-        case SHADER_TYPE_FilterImage: {
-            // Filter Image
-            return renderFilteredImage(vertex, params);
-        }
         case SHADER_TYPE_FillColorUnclipped: {
             // Plain color fill
             return params.inner_col;
@@ -205,33 +201,12 @@ fn shade(vertex: VertexOutput, clip: f32) -> vec4<f32> {
             let d = conicAngleFraction(vertex, params);
             result = ditherGradient(textureSample(image_texture, image_sampler, lutCoord(d)), vertex.position.xy);
         }
-        case SHADER_TYPE_FilterImageColorMatrix: {
-            return renderColorMatrix(vertex, params);
-        }
         case SHADER_TYPE_FillGradientTwoPointRadial: {
             // Set `result` and fall through to the scissor + stroke-AA multiply.
             result = renderGradientTwoPointRadial(vertex, params);
         }
         case SHADER_TYPE_FillImageGradientTwoPointRadial: {
             result = renderImageGradientTwoPointRadial(vertex, params);
-        }
-        case SHADER_TYPE_FilterImageTurbulence: {
-            return renderTurbulence(vertex, params);
-        }
-        case SHADER_TYPE_FilterImageTransfer: {
-            return renderTransfer(vertex, params);
-        }
-        case SHADER_TYPE_FilterImageBlend: {
-            return renderBlend(vertex, params);
-        }
-        case SHADER_TYPE_FilterImageMorphology: {
-            return renderMorphology(vertex, params);
-        }
-        case SHADER_TYPE_FilterImageOffset: {
-            return renderOffset(vertex, params);
-        }
-        case SHADER_TYPE_FillBlur: {
-            result = renderFillBlur(vertex, params);
         }
         default: {
             result = vec4<f32>(0.0, 0.0, 1.0, 1.0);
@@ -254,7 +229,7 @@ fn shade(vertex: VertexOutput, clip: f32) -> vec4<f32> {
 
         mask *= scissor;
         result *= mask;
-    } else if (shader_type_int != SHADER_TYPE_Stencil && shader_type_int != SHADER_TYPE_FilterImage) {
+    } else if (shader_type_int != SHADER_TYPE_Stencil) {
         // Not stencil fill
         // Combine alpha
         result *= strokeAlpha * scissor;
@@ -530,72 +505,4 @@ fn renderImage(vertex: VertexOutput, params: Params) -> vec4<f32> {
 
 fn renderPlainTextureCopy(vertex: VertexOutput, params: Params) -> vec4<f32> {
     return paintTexel(textureSampleBias(image_texture, image_sampler, vertex.ftcoord, -0.5), params);
-}
-
-// A blur tap, premultiplied: a straight-alpha source is converted per tap,
-// so the sum is a sum of premultiplied colors as the blur's definition
-// wants (converting the sum afterwards squared any alpha the taps lost). A
-// tap beyond the image reads transparent, as a filter's input is beyond its
-// edge in SVG and Canvas 2D, instead of the edge texel clamped outward; its
-// weight stays in the sum, so an edge fades. A blur's own draws clamp to the
-// edge instead: their reach and a fill's fringe pass the source's edges.
-// With `radius` set, the tap reads the source's alpha alone, (0, 0, 0, a):
-// an alpha-only color matrix fused into the filter's first draw.
-fn blurTap(pos: vec2<f32>, params: Params) -> vec4<f32> {
-    let uv = pos / params.extent;
-    let inside = (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) || i32(params.shader_type) == SHADER_TYPE_FillBlur;
-    var color: vec4<f32> = textureSample(image_texture, image_sampler, uv);
-    if (params.tex_type == 1) { color = vec4<f32>(color.xyz * color.w, color.w); }
-    if (params.radius > 0.5) { color = vec4<f32>(0.0, 0.0, 0.0, color.w); }
-    return color * select(0.0, 1.0, inside);
-}
-
-// The Gaussian along image_blur_filter_direction, centered on `center` in
-// source pixels.
-fn blurAt(center: vec2<f32>, params: Params) -> vec4<f32> {
-    let sampleCount: f32 = ceil(3.0 * params.image_blur_filter_sigma);
-
-    var gaussian_coeff: vec3<f32> = params.image_blur_filter_coeff;
-
-    var color_sum: vec4<f32> = blurTap(center, params) * gaussian_coeff.x;
-    var coefficient_sum: f32 = gaussian_coeff.x;
-    gaussian_coeff.x *= gaussian_coeff.y;
-    gaussian_coeff.y *= gaussian_coeff.z;
-
-    for (var i: f32 = 1.0; i <= 24.0; i += 1.) {
-        // Work around GLES 2.0 limitation of only allowing constant loop indices by
-        // breaking here. Each pass's sigma is bounded to 8 on the Rust side (a larger
-        // blur is split into passes that compose to it) and the kernel reaches
-        // +/-3*sigma, so the tap count never exceeds this 24-iteration bound.
-        if (i >= sampleCount) {
-            break;
-        }
-        color_sum += blurTap(center - i * params.image_blur_filter_direction, params) * gaussian_coeff.x;
-        color_sum += blurTap(center + i * params.image_blur_filter_direction, params) * gaussian_coeff.x;
-        coefficient_sum += 2.0 * gaussian_coeff.x;
-
-        // Compute the coefficients incrementally:
-        // https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-40-incremental-computation-gaussian
-        gaussian_coeff.x *= gaussian_coeff.y;
-        gaussian_coeff.y *= gaussian_coeff.z;
-    }
-
-    return color_sum / coefficient_sum;
-}
-
-fn renderFilteredImage(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    // The quad's texture coordinates say where in the source it samples.
-    var color: vec4<f32> = blurAt(vertex.ftcoord, params);
-
-    // A color matrix fused into this second draw.
-    if (params.feather > 0.5) { color = colorMatrixOn(color, params); }
-    if (params.tex_type == 2) { color = vec4<f32>(color.x); }
-
-    return color;
-}
-
-// A blur's draw as a fill: its texture coordinates carry the fill's fringe,
-// so paint_mat maps the fragment to where it samples.
-fn renderFillBlur(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    return blurAt((params.paint_mat * vec3<f32>(vertex.fpos, 1.0)).xy, params) * params.inner_col.a;
 }
