@@ -2473,11 +2473,11 @@ fn over_budget_effects_degrade_and_are_counted() {
     );
 
     // No room even for the capture: the content passes through, unless it
-    // composites at zero alpha and loses nothing.
+    // composites at zero alpha, is suppressed and loses nothing.
     canvas.set_transient_image_budget(0);
     assert!(!canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
     canvas.end_layer();
-    canvas.begin_layer(&LayerEffects::new().with_opacity(0.0));
+    assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.0)));
     canvas.end_layer();
     canvas.flush_to_output(());
     assert_eq!(canvas.degraded_effects().layers_passed_through, 1);
