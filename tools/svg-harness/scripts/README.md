@@ -119,6 +119,8 @@ A pixel differs when a channel is more than 20/255 off; a frame's metric is the 
   shared target directory cargo can link a library built from another tree, and checks that the tree's wgpu
   shaders are in the binary.
 - Results and kept frames are tagged with the binary's rev and mtime; after a rebuild, `run.py` drops the old rows.
+- Rebuild both harness binaries before using `timing.py`. The `time` command now reports `cpu.mean_ms`
+  as mean CPU time per frame over frames 2 through N. The whole-run `user_s` and `sys_s` include frame 1.
 - `timing.py` alternates the builds and reports frame 1 apart from the steady state. It warns when the load
   average is high; background work shifts a median by a few percent. For small differences, `timing.py instr`
   counts instructions instead.
