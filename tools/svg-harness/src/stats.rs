@@ -42,9 +42,9 @@ impl JsonLine {
         self
     }
 
-    pub fn ms(&mut self, key: &str, value: f64) -> &mut Self {
+    pub fn number(&mut self, key: &str, value: f64) -> &mut Self {
         self.key(key);
-        let _ = write!(self.0, "{value:.3}");
+        let _ = write!(self.0, "{value}");
         self
     }
 
@@ -102,9 +102,9 @@ pub fn summary(samples: &[f64]) -> JsonLine {
         } else {
             (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2.0
         };
-        json.ms("median_ms", median)
-            .ms("p95_ms", rank(0.95))
-            .ms("min_ms", *first);
+        json.number("median_ms", median)
+            .number("p95_ms", rank(0.95))
+            .number("min_ms", *first);
     }
     json
 }
@@ -264,4 +264,16 @@ pub mod mem {
     pub use imp::reset;
     /// Starts the sampler thread, once.
     pub use imp::start;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserve_precision_before_comparing_runs() {
+        let mut json = JsonLine::new();
+        json.number("user_s", 0.000019).number("median_ms", 0.0204);
+        assert_eq!(json.finish(), r#"{"user_s":0.000019,"median_ms":0.0204}"#);
+    }
 }
