@@ -35,6 +35,7 @@ Commands:
            time (pipeline compiles and atlas creation included), then the median, 95th percentile and
            minimum over frames 2..N of the encode time (scene walk and flush) and the wall time (to
            GPU completion), and the run's user and system CPU seconds.
+           cpu.mean_ms averages CPU time over frames 2..N. user_s and sys_s include frame 1.
   ladder   Draws one frame per zoom on one persistent canvas, as a zoom gesture does, and writes
            OUTPREFIX.00.png, OUTPREFIX.01.png, ...
   soak     Draws every SVG listed in LIST.txt (one path per line) at each zoom (default 1,2,4) for
@@ -268,8 +269,8 @@ fn render(args: &Args) -> Result<(), String> {
     if args.stats {
         let mut timing = JsonLine::new();
         timing
-            .ms("encode_ms", time.encode.as_secs_f64() * 1e3)
-            .ms("wall_ms", time.wall.as_secs_f64() * 1e3);
+            .number("encode_ms", time.encode.as_secs_f64() * 1e3)
+            .number("wall_ms", time.wall.as_secs_f64() * 1e3);
         print_stats(&session, 1, timing, baseline);
     }
     Ok(())
@@ -286,6 +287,7 @@ fn time(args: &Args) -> Result<(), String> {
     let baseline = start_sampling(args.stats);
     let cpu_before = stats::rusage();
     let first = session.draw(&tree, args.zoom);
+    let steady = stats::rusage();
     let (mut encode, mut wall) = (Vec::new(), Vec::new());
     for _ in 1..args.frames {
         let t = session.draw(&tree, args.zoom);
@@ -293,17 +295,21 @@ fn time(args: &Args) -> Result<(), String> {
         wall.push(t.wall.as_secs_f64() * 1e3);
     }
     let cpu = stats::rusage();
+    let mut cpu_time = JsonLine::new();
+    let cpu_s = (cpu.user_s - steady.user_s) + (cpu.sys_s - steady.sys_s);
+    cpu_time.number("mean_ms", cpu_s * 1e3 / wall.len() as f64);
     let mut json = JsonLine::new();
     json.int("frames", args.frames as u64)
-        .ms("first_ms", first.wall.as_secs_f64() * 1e3)
+        .number("first_ms", first.wall.as_secs_f64() * 1e3)
+        .object("cpu", cpu_time)
         .object("encode", stats::summary(&encode))
         .object("wall", stats::summary(&wall))
-        .ms("user_s", cpu.user_s - cpu_before.user_s)
-        .ms("sys_s", cpu.sys_s - cpu_before.sys_s);
+        .number("user_s", cpu.user_s - cpu_before.user_s)
+        .number("sys_s", cpu.sys_s - cpu_before.sys_s);
     println!("{}", json.finish());
     if args.stats {
         let mut timing = JsonLine::new();
-        timing.ms("first_ms", first.wall.as_secs_f64() * 1e3);
+        timing.number("first_ms", first.wall.as_secs_f64() * 1e3);
         print_stats(&session, args.frames, timing, baseline);
     }
     Ok(())
@@ -375,7 +381,7 @@ fn soak(args: &Args) -> Result<(), String> {
                     .file_stem()
                     .map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
                 csv.push_str(&format!(
-                    "{pass},{short},{zoom},{:.3},{cpu_ms:.3},{},{},{},{},{},{},{passes},{command_buffers}\n",
+                    "{pass},{short},{zoom},{},{cpu_ms},{},{},{},{},{},{},{passes},{command_buffers}\n",
                     t.wall.as_secs_f64() * 1e3,
                     session.transient_bytes,
                     after.maxrss,

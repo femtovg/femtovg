@@ -1321,6 +1321,9 @@ where
         anti_alias: bool,
         fill_rule: FillRule,
     ) {
+        if paint_flavor.image_transform_is_singular() {
+            return;
+        }
         self.reconcile_current_clip_plane();
         let mut paint_flavor = paint_flavor.clone();
         let paint_transform = self.state().transform;
@@ -1597,6 +1600,9 @@ where
         anti_alias: bool,
         stroke: &StrokeSettings,
     ) {
+        if paint_flavor.image_transform_is_singular() {
+            return;
+        }
         self.reconcile_current_clip_plane();
         let mut paint_flavor = paint_flavor.clone();
         let paint_transform = self.state().transform;
@@ -1816,17 +1822,19 @@ where
             params.paint_mat[9],
         ]));
 
-        let (s0, t0) = to_texture_space_transform.transform_point(target_rect.x, target_rect.y);
-        let (s1, t1) =
-            to_texture_space_transform.transform_point(target_rect.x + target_rect.w, target_rect.y + target_rect.h);
-
+        // Every corner through the mapping: under a sheared or rotated paint matrix the
+        // other two are not the first two's coordinates paired the other way.
+        let corner = |x, y| {
+            let (s, t) = to_texture_space_transform.transform_point(x, y);
+            Vertex::new(x, y, s, t)
+        };
         let verts = [
-            Vertex::new(p0, p1, s0, t0),
-            Vertex::new(p4, p5, s1, t1),
-            Vertex::new(p2, p3, s1, t0),
-            Vertex::new(p0, p1, s0, t0),
-            Vertex::new(p6, p7, s0, t1),
-            Vertex::new(p4, p5, s1, t1),
+            corner(p0, p1),
+            corner(p4, p5),
+            corner(p2, p3),
+            corner(p0, p1),
+            corner(p6, p7),
+            corner(p4, p5),
         ];
 
         if let &PaintFlavor::Image { id, .. } = paint_flavor {
