@@ -155,10 +155,11 @@ impl LayerEffects {
     /// `(x, y, width, height)`, given in the coordinate system current at
     /// [`begin_layer`](Canvas::begin_layer), as a scissor's is: Skia's
     /// `saveLayer` bounds. The layer's store then spans the rect and what
-    /// its filters reach around it, where that is smaller than the scissor
-    /// or the target the store would otherwise span, so a small group under
-    /// a large clip - an SVG filter region as large as the canvas - costs
-    /// the memory and filter work of its own size. The pixels are those of
+    /// its filters reach around it, rounded up to one of a few sizes so that
+    /// layers of about the same size share a pooled store, where that is
+    /// smaller than the scissor or the target the store would otherwise
+    /// span: a small group under a large clip - an SVG filter region as
+    /// large as the canvas - costs the memory and filter work of its size. The pixels are those of
     /// the uncropped store, but for the rounding of filter samples, which
     /// depends on the store's size.
     ///
