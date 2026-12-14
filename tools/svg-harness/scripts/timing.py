@@ -54,6 +54,13 @@ def run_time(build, path, framing, frames):
         die(f'{build} time {path}: {r.stderr.strip()[-300:]}')
 
 
+def cpu_change(before, after):
+    # getrusage can return zero when CPU time is unavailable or below timer resolution.
+    if any(r['cpu']['mean_ms'] <= 0 for r in before + after):
+        return '-', '-'
+    return change_cells([b['cpu']['mean_ms'] / a['cpu']['mean_ms'] for a, b in zip(before, after)])
+
+
 def paired(a, b, opts, paths):
     pairs, frames = int(opts.get('pairs', 14)), int(opts.get('frames', 200))
     framing = framing_list([opts.get('framing', 'hd')])[0]
@@ -65,12 +72,11 @@ def paired(a, b, opts, paths):
             for build in ((a, b) if i % 2 == 0 else (b, a)):
                 runs[build].append(run_time(build, f['path'], framing, frames))
         get = lambda build, k: [r[k]['median_ms'] for r in runs[build]]
-        cpu = lambda build: [1e3 * (r['user_s'] + r['sys_s']) / r['frames'] for r in runs[build]]
         ratios = lambda xs, ys: [y / x for x, y in zip(xs, ys) if x > 0]
         wa, wb, ea, eb = get(a, 'wall'), get(b, 'wall'), get(a, 'encode'), get(b, 'encode')
         rows.append((f['key'], f'{statistics.median(wa):.3f}', f'{statistics.median(wb):.3f}', *change_cells(ratios(wa, wb)),
                      f'{statistics.median(ea):.3f}', f'{statistics.median(eb):.3f}', *change_cells(ratios(ea, eb)),
-                     *change_cells(ratios(cpu(a), cpu(b))),
+                     *cpu_change(runs[a], runs[b]),
                      f'{statistics.median(r["first_ms"] for r in runs[a]):.1f} / {statistics.median(r["first_ms"] for r in runs[b]):.1f}'))
     la, lb = build_info(a)['label'], build_info(b)['label']
     print(f'## {lb} against {la}: {pairs} pairs of {frames} frames at {framing}\n')
