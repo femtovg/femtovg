@@ -545,10 +545,11 @@ impl Painter {
             merge.as_ref().is_some_and(|m| !m.to_merge_space.is_empty()),
         );
         // What the group's children paint, which bounds the layer they are drawn into: a noise image fills the
-        // filter region instead. The group's own layer receives that, or the result of a chain run inside it.
+        // filter region instead. The group's own layer receives that, or the result of a chain run inside it. A
+        // group drawn without a layer walks no subtree for it.
         let drawn = match plan {
-            Some(_) => Extent::Anywhere,
-            None => self.extent(canvas, group.children()),
+            None if effects.is_some() || inner.is_some() => self.extent(canvas, group.children()),
+            _ => Extent::Anywhere,
         };
         let received = if shadow.is_some() || inner.is_some() {
             extent::spread(group, filters, self.scale).map_or(Extent::Anywhere, |reach| drawn.grown(reach))
