@@ -2903,6 +2903,8 @@ struct PipelineState {
     clip_shape: bool,
     /// The draw is under a coverage mask, which only its fragment entry point reads.
     clip_mask: bool,
+    /// The draw is a composite pass, which has a fragment entry point of its own.
+    composite: bool,
 }
 
 impl PipelineState {
@@ -2950,6 +2952,7 @@ impl PipelineState {
             stencil_state: has_stencil_buffer.then_some(stencil_state),
             clip_shape: false,
             clip_mask: false,
+            composite: false,
         }
     }
 
@@ -2969,6 +2972,7 @@ impl PipelineState {
             stencil_state,
             clip_shape,
             clip_mask,
+            composite,
         } = self;
         let vertex_entry_point = if *render_to_texture {
             "vs_main_texture"
@@ -2976,6 +2980,8 @@ impl PipelineState {
             "vs_main"
         };
         let fragment_entry_point = match (*clip_shape, *clip_mask) {
+            // A filter pass draws under no clip.
+            _ if *composite => "fs_composite",
             (false, false) => "fs_main",
             (true, false) => "fs_main_clip",
             (false, true) => "fs_main_mask",
@@ -4075,6 +4081,7 @@ impl CommandToPipelineAndBindGroupMapper {
         // to hash, by 1.3 % of the time 600 unclipped fills take to encode.
         pipeline_state.clip_shape = params.clip.is_some();
         pipeline_state.clip_mask = params.clip_mask.is_some();
+        pipeline_state.composite = params.shader_type == ShaderType::FilterImageComposite;
 
         // An unchanged pipeline was looked up, and stamped with this flush, when it was bound.
         if render_pass_builder.current_pipeline_state.as_ref() != Some(&pipeline_state) {
