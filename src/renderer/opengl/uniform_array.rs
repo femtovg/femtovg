@@ -1,6 +1,6 @@
 use crate::clip::{ClipCoverage, MaskCoverage};
 use crate::paint::Transfer;
-use crate::renderer::Params;
+use crate::renderer::{Params, ShaderType};
 
 const UNIFORMARRAY_SIZE: usize = 16;
 
@@ -131,6 +131,18 @@ impl UniformArray {
             self.0[crate::renderer::params::GRADIENT_PREMULTIPLIED_INDEX] = 1.0;
         }
     }
+
+    /// See [`DITHER_ORIGIN_INDICES`](crate::renderer::params::DITHER_ORIGIN_INDICES).
+    /// Out of line: only the draws in a cropped layer have an origin.
+    #[cold]
+    #[inline(never)]
+    pub fn set_dither_origin(&mut self, shader_type: ShaderType, origin: [f32; 2]) {
+        if shader_type.dithers() {
+            for (index, value) in crate::renderer::params::DITHER_ORIGIN_INDICES.into_iter().zip(origin) {
+                self.0[index] = value;
+            }
+        }
+    }
 }
 
 impl From<&Params> for UniformArray {
@@ -160,6 +172,9 @@ impl From<&Params> for UniformArray {
         arr.set_clip_mask(params.clip_mask.as_ref());
         arr.set_image_transfer(params.image_transfer);
         arr.set_gradient_premultiplied(params.gradient_premultiplied);
+        if params.dither_origin != [0.0; 2] {
+            arr.set_dither_origin(params.shader_type, params.dither_origin);
+        }
 
         arr
     }

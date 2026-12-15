@@ -420,6 +420,11 @@ pub struct Canvas<T: Renderer> {
     // Glyph atlas used for direct rendering of color glyphs, dropped after flush()
     ephemeral_glyph_atlas: Option<Rc<GlyphAtlas>>,
     current_render_target: RenderTarget,
+    // What the current target's gradients add to their dither position, see
+    // `LayerRecord::dither_origin`.
+    dither_origin: [f32; 2],
+    // The current target's place in its uncropped store, if it is a layer's.
+    target_frame: Option<layers::StoreFrame>,
     state_stack: Vec<State>,
     // Saves (false) and layers (true) taken past MAX_STATE_DEPTH, innermost
     // last, so their restores and end_layers still pair; while any exist the
@@ -536,6 +541,8 @@ where
             glyph_atlas,
             ephemeral_glyph_atlas: None,
             current_render_target: RenderTarget::Screen,
+            dither_origin: [0.0; 2],
+            target_frame: None,
             state_stack: Vec::new(),
             overflow: Vec::new(),
             overflow_state: State::default(),
@@ -585,6 +592,8 @@ where
             glyph_atlas,
             ephemeral_glyph_atlas: None,
             current_render_target: RenderTarget::Screen,
+            dither_origin: [0.0; 2],
+            target_frame: None,
             state_stack: Vec::new(),
             overflow: Vec::new(),
             overflow_state: State::default(),
@@ -645,6 +654,8 @@ where
         // follows, or a later set_render_target(Image) is skipped as a no-op.
         self.append_cmd(Command::new(CommandType::SetRenderTarget(RenderTarget::Screen)));
         self.current_render_target = RenderTarget::Screen;
+        self.dither_origin = [0.0; 2];
+        self.target_frame = None;
 
         if resized {
             if let Some(plane) = self.clip_planes.get_mut(&RenderTarget::Screen) {
@@ -902,6 +913,12 @@ where
         if self.current_render_target != target {
             self.append_cmd(Command::new(CommandType::SetRenderTarget(target)));
             self.current_render_target = target;
+            let layer = match target {
+                RenderTarget::Image(id) => self.layers.iter().rev().find(|layer| layer.image == Some(id)),
+                RenderTarget::Screen => None,
+            };
+            (self.dither_origin, self.target_frame) =
+                layer.map_or(([0.0; 2], None), |layer| (layer.dither_origin, layer.frame));
         }
     }
 
@@ -933,6 +950,13 @@ where
             }
         }
         self.commands.push(cmd);
+        // On the pushed command: borrowing `cmd` for it would copy the whole
+        // command for every draw.
+        if self.dither_origin != [0.0; 2] {
+            if let Some(cmd) = self.commands.last_mut() {
+                cmd.set_dither_origin(self.dither_origin);
+            }
+        }
     }
 
     fn commands_suppressed(&self) -> bool {

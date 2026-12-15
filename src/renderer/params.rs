@@ -38,6 +38,9 @@ pub struct Params {
     /// Whether a two-stop gradient's endpoints are premultiplied (see
     /// [`set_two_stop_colors`](Self::set_two_stop_colors)).
     pub(crate) gradient_premultiplied: bool,
+    /// What a gradient's dither adds to the fragment position, see
+    /// [`DITHER_ORIGIN_INDICES`].
+    pub(crate) dither_origin: [f32; 2],
 }
 
 /// Where both backends' uniform arrays keep [`Params::gradient_premultiplied`]:
@@ -45,6 +48,12 @@ pub struct Params {
 /// in WGSL), which no gradient paint reads. A color-matrix filter keeps its
 /// own values there, so the flag is written only when set.
 pub(crate) const GRADIENT_PREMULTIPLIED_INDEX: usize = 19;
+
+/// Where both backends' uniform arrays keep [`Params::dither_origin`]: the paint
+/// matrix's first and third columns' w (`frag[3].w` and `frag[5].w` in GLSL,
+/// `paint_mat[0].w` and `paint_mat[2].w` in WGSL). The first is an image
+/// paint's transfer, which no gradient has; written only for a gradient.
+pub(crate) const DITHER_ORIGIN_INDICES: [usize; 2] = [15, 23];
 
 impl Params {
     /// Uploads a two-stop gradient's endpoints for the shader to mix.

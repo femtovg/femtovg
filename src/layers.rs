@@ -44,6 +44,15 @@ pub(crate) struct MaskImages {
     pub(crate) converted: Option<ImageId>,
 }
 
+/// Where a cropped store's pixels sit in the store it would be if no layer
+/// were cropped: the offset of its origin, rows counted down, and that
+/// store's size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StoreFrame {
+    pub(crate) offset: (f32, f32),
+    pub(crate) size: (f32, f32),
+}
+
 /// The transients a filter chain draws through: its result and the
 /// scratches its passes run through.
 #[derive(Clone, Debug)]
@@ -248,6 +257,14 @@ pub(crate) struct LayerRecord {
     // target unchanged and carries that target's root origin along. A mask
     // rect is root device space, so it is placed against this, not `origin`.
     pub(crate) root_origin: (f32, f32),
+    // Where the store sits in the one it would be if no layer were cropped.
+    // A pass-through layer carries its target's.
+    pub(crate) frame: Option<StoreFrame>,
+    // What gradients drawn into the store add to their dither position, so
+    // that they dither as in the uncropped store: a crop's placement depends
+    // on the pool, and dithering where it lands would make the pixels depend
+    // on what was drawn before.
+    pub(crate) dither_origin: [f32; 2],
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) effects: LayerEffects,
@@ -425,6 +442,8 @@ where
                 previous_target: self.current_render_target,
                 origin: (0.0, 0.0),
                 root_origin: root,
+                frame: self.target_frame,
+                dither_origin: self.dither_origin,
                 width: void,
                 height: void,
                 effects: effects.clone(),
@@ -452,21 +471,31 @@ where
         // the canvas and the scissor applies once, at the composite, after
         // the filters - SVG's clip-path over a filtered group and Canvas 2D's
         // clip under `ctx.filter` both clip the result, not the input.
-        let rect = state
-            .scissor
-            .device_bounds(canvas_w, canvas_h)
-            .unwrap_or_else(|| Rect::new(0.0, 0.0, canvas_w, canvas_h));
-        // The true reach can push a full-width store past the backend's
-        // texture limit (2048 px on a VideoCore IV); bound the pad so the
-        // layer still captures with its reach truncated at the store edge,
-        // instead of passing through with every effect dropped.
+        // The store's span on a target of `size` whose device space is the
+        // current target's shifted by `shift`.
         let limit = self.renderer.max_texture_size();
-        let pad = [
-            bounded_pad(pad[0], rect.w, limit, transient::LAYER_GRANULARITY),
-            bounded_pad(pad[1], rect.h, limit, transient::LAYER_GRANULARITY),
-        ];
-        let span =
-            StoreSpan::padded(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, pad).clamped(canvas_w, canvas_h, pad);
+        let span_on = |(width, height): (f32, f32), (dx, dy): (f32, f32)| {
+            let rect = state
+                .scissor
+                .extent
+                .and(state.scissor.device_bounds(width, height))
+                .map_or_else(
+                    || Rect::new(0.0, 0.0, width, height),
+                    |r| Rect::new(r.x + dx, r.y + dy, r.w, r.h),
+                );
+            // The true reach can push a full-width store past the backend's
+            // texture limit (2048 px on a VideoCore IV); bound the pad so the
+            // layer still captures with its reach truncated at the store edge,
+            // instead of passing through with every effect dropped.
+            let pad = [
+                bounded_pad(pad[0], rect.w, limit, transient::LAYER_GRANULARITY),
+                bounded_pad(pad[1], rect.h, limit, transient::LAYER_GRANULARITY),
+            ];
+            let span =
+                StoreSpan::padded(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, pad).clamped(width, height, pad);
+            (span, pad)
+        };
+        let (span, pad) = span_on((canvas_w, canvas_h), (0.0, 0.0));
         // What the caller promised the content stays within, with the same
         // pad around it: the store need not span more.
         let content = effects
@@ -507,11 +536,10 @@ where
         // shadow of content the scissor leaves out would be missing. The
         // reach takes what the texture limit leaves after the visible
         // capture, so a store that fit without it keeps fitting.
-        let mut plan = if state.shadow_color.a > 0.0 {
-            crop(
-                span.with_shadow_reach(state.shadow_offset, state.shadow_blur * 1.5, limit)
-                    .store(transient::LAYER_GRANULARITY),
-            )
+        let reach = |span: StoreSpan| span.with_shadow_reach(state.shadow_offset, state.shadow_blur * 1.5, limit);
+        let mut reached = state.shadow_color.a > 0.0;
+        let mut plan = if reached {
+            crop(reach(span).store(transient::LAYER_GRANULARITY))
         } else {
             visible
         };
@@ -526,7 +554,7 @@ where
         if image.is_none() && plan != visible {
             // The reach did not fit the transient budget; the visible
             // capture alone may, and it is what the layer had before.
-            plan = visible;
+            (plan, reached) = (visible, false);
             image = plan
                 .fits(limit)
                 .then(|| self.acquire_transient_image(plan.width, plan.height, flags).ok())
@@ -552,6 +580,8 @@ where
             previous_target: self.current_render_target,
             origin: (minx, miny),
             root_origin: root,
+            frame: self.target_frame,
+            dither_origin: self.dither_origin,
             width,
             height,
             effects: effects.clone(),
@@ -562,6 +592,24 @@ where
             // Its capture and its composite.
             self.charge_passes(2);
             record.root_origin = (root.0 + minx, root.1 + miny);
+            // The store the layer would take if no layer were cropped, laid
+            // out as on the uncropped store of the current target, and where
+            // this one sits in it.
+            let frame = self.target_frame.unwrap_or(StoreFrame {
+                offset: (0.0, 0.0),
+                size: (canvas_w, canvas_h),
+            });
+            let (span, _) = span_on(frame.size, frame.offset);
+            let uncropped = if reached { reach(span) } else { span }.store(transient::LAYER_GRANULARITY);
+            let offset = (
+                minx + frame.offset.0 - uncropped.origin.0,
+                miny + frame.offset.1 - uncropped.origin.1,
+            );
+            let size = (uncropped.width as f32, uncropped.height as f32);
+            record.frame = Some(StoreFrame { offset, size });
+            // Stores hold their rows bottom up, so a row's place counts from
+            // the bottom edge.
+            record.dither_origin = [offset.0, size.1 - offset.1 - height as f32];
             let headroom = self
                 .images
                 .info(image)
