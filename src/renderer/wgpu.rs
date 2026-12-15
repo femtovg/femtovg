@@ -79,14 +79,35 @@ const UNIFORM_SLOTS_PER_COMMAND: u64 = 2;
 const METAL_PASS_BYTES: u64 = 3 << 20;
 
 /// Vulkan's per-pass memory, which the canvas charges instead (see
-/// `Renderer::retained_pass_cost`): 0.10 to 0.40 MiB measured (Adreno 540,
-/// Mali-G52, Adreno 740), kept in the command pool of the encoder that
-/// recorded it. wgpu-hal resets pools without releasing their memory, so each
-/// pooled encoder keeps the most it ever recorded, and slicing a frame spread
-/// that over more encoders: a 1,465-pass frame went from 0.61 to 1.65 GB on an
-/// Adreno 740 when sliced, and ran 5.7 times slower in the kernel's GPU
-/// address allocator. So Vulkan frames are not sliced.
-const VULKAN_PASS_BYTES: usize = 1 << 19;
+/// `Renderer::retained_pass_cost`), kept in the command pool of the encoder
+/// that recorded it. wgpu-hal resets pools without releasing their memory, so
+/// each pooled encoder keeps the most it ever recorded, and slicing a frame
+/// spread that over more encoders: a 1,465-pass frame went from 0.61 to
+/// 1.65 GB on an Adreno 740 when sliced, and ran 5.7 times slower in the
+/// kernel's GPU address allocator. So Vulkan frames are not sliced.
+///
+/// Measured: 0.14 MiB a pass on a Mali-G52, 0.10 on an Adreno 540, 0.40 on an
+/// Adreno 740; charged a little above, and 0.5 MiB on any other GPU.
+fn vulkan_pass_bytes(info: &wgpu::AdapterInfo) -> usize {
+    const KIB: usize = 1 << 10;
+    let name = info.name.to_ascii_lowercase();
+    if name.contains("mali") {
+        return 160 * KIB;
+    }
+    if let Some(model) = name.split("adreno").nth(1) {
+        let digits: String = model
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        match digits.as_bytes() {
+            [b'5', _, _] => return 128 * KIB,
+            [b'7', _, _] => return 448 * KIB,
+            _ => {}
+        }
+    }
+    512 * KIB
+}
 
 /// Submits each frame in slices of render passes instead of one command
 /// buffer holding every pass; see [`WGPURenderer::set_submission_slicing`].
@@ -762,7 +783,7 @@ impl WGPURenderer {
             mapped_at_creation: false,
         });
 
-        let device_backend = device.adapter_info().backend;
+        let pass_memory = PassMemory::for_adapter(&device.adapter_info(), crate::budgets::DEFAULT_PASS_MEMORY_BUDGET);
         Self {
             memoryless_stencil: device.adapter_info().transient_saves_memory == Some(true),
             staging_belt: wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES),
@@ -789,7 +810,7 @@ impl WGPURenderer {
             pipeline_cache: Default::default(),
             slicing: None,
             last_frame_slices: Vec::new(),
-            pass_memory: PassMemory::for_backend(device_backend, crate::budgets::DEFAULT_PASS_MEMORY_BUDGET),
+            pass_memory,
             last_frame_waits: 0,
             mipmaps: None,
             flush_count: 0,
@@ -1759,11 +1780,7 @@ impl Renderer for WGPURenderer {
     }
 
     fn retained_pass_cost(&self) -> usize {
-        if self.pass_memory.backend == wgpu::Backend::Vulkan {
-            VULKAN_PASS_BYTES
-        } else {
-            0
-        }
+        self.pass_memory.retained
     }
 
     fn persistent_clip_cost(&self, info: crate::ImageInfo) -> usize {
@@ -1820,22 +1837,47 @@ mod transient_cost_tests {
 /// `per_pass` below.
 #[derive(Clone, Copy, Debug)]
 struct PassMemory {
-    backend: wgpu::Backend,
+    /// Charged per pass by the renderer, which slices the frame past the budget.
     per_pass: u64,
+    /// Charged per pass by the canvas, which leaves filters out past it.
+    retained: usize,
     budget: u64,
 }
 
 impl PassMemory {
-    fn for_backend(backend: wgpu::Backend, budget: usize) -> Self {
-        let per_pass = match backend {
-            wgpu::Backend::Vulkan => 0,
-            _ => METAL_PASS_BYTES,
+    fn for_adapter(info: &wgpu::AdapterInfo, budget: usize) -> Self {
+        let (per_pass, retained) = match info.backend {
+            wgpu::Backend::Vulkan => (0, vulkan_pass_bytes(info)),
+            _ => (METAL_PASS_BYTES, 0),
         };
         Self {
-            backend,
             per_pass,
+            retained,
             budget: budget as u64,
         }
+    }
+}
+
+#[test]
+fn vulkan_pass_costs_follow_the_measured_gpus() {
+    let cost = |name: &str| {
+        vulkan_pass_bytes(&wgpu::AdapterInfo {
+            name: name.into(),
+            backend: wgpu::Backend::Vulkan,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Vulkan)
+        })
+    };
+    assert_eq!(cost("Mali-G52 MC2"), 160 << 10);
+    assert_eq!(cost("Adreno (TM) 540"), 128 << 10);
+    assert_eq!(cost("Adreno (TM) 740"), 448 << 10);
+    for other in [
+        "Adreno (TM) 650",
+        "Adreno (TM) 8 Gen 3",
+        "PowerVR B-Series",
+        "llvmpipe",
+        "",
+    ] {
+        assert_eq!(cost(other), 512 << 10, "{other}");
     }
 }
 

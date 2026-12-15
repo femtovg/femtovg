@@ -195,9 +195,9 @@ impl StorePlan {
 
 /// The default pass memory budget ([`Canvas::set_pass_memory_budget`]). An
 /// iPhone 12 was jetsammed near 2.1 GB of footprint, at 2.8 MiB a Metal pass;
-/// sliced past this, a frame holds at most twice it in passes. At 0.5 MiB a
-/// Vulkan pass it is 768 passes a frame, more than any frame of the corpus
-/// but the BuseyBench portraits draws.
+/// sliced past this, a frame holds at most twice it in passes. Vulkan passes
+/// are charged 0.125 to 0.5 MiB (see the wgpu renderer): 768 to 3,072 passes
+/// a frame, more than any corpus frame but the BuseyBench portraits draws.
 pub(crate) const DEFAULT_PASS_MEMORY_BUDGET: usize = 384 << 20;
 
 /// The smallest side a cropped store takes. Crops of small shapes then share
