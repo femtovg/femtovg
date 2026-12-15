@@ -2365,8 +2365,6 @@ where
             return Err(ErrorKind::NoFontFound);
         };
 
-        let font_face = font.face_ref_with_normalized_coords(normalized_coords);
-
         // The color that color glyph layers marked "use the text's color" are drawn in. Only a
         // plain color paint has one.
         let foreground = match paint.flavor {
@@ -2385,7 +2383,7 @@ where
             .filter(|glyph| {
                 // Drawn as outlines, a glyph of color layers would show only its own outline, which
                 // is usually empty. So it is drawn as an image like a bitmap glyph.
-                if font.is_bitmap_glyph(&font_face, glyph.glyph_id, normalized_coords)
+                if font.is_bitmap_glyph(glyph.glyph_id, normalized_coords)
                     || (need_direct_rendering && font.has_color_layers(glyph.glyph_id))
                 {
                     color_glyphs.push(glyph.clone());
@@ -2413,7 +2411,7 @@ where
                     .iter()
                     .chain(&color_glyphs)
                     .filter_map(|glyph| {
-                        let glyph_data = font.glyph(&font_face, glyph.glyph_id, normalized_coords)?;
+                        let glyph_data = font.glyph(glyph.glyph_id, normalized_coords)?;
                         let metrics = &glyph_data.metrics;
                         let x0 = glyph.x + metrics.bearing_x * scale - margin;
                         let y0 = glyph.y - metrics.bearing_y * scale - margin;
@@ -2474,7 +2472,6 @@ where
                 self,
                 font_id,
                 font,
-                &font_face,
                 non_color_glyphs.iter().map(to_device),
                 effective_font_size,
                 stroke.line_width,
@@ -2507,7 +2504,6 @@ where
                         self,
                         font_id,
                         font,
-                        &font_face,
                         color_glyphs.into_iter().map(whole_pixel),
                         paint.text.font_size,
                         stroke.line_width,
@@ -2520,7 +2516,6 @@ where
                         self,
                         font_id,
                         font,
-                        &font_face,
                         color_glyphs.iter().map(to_device).map(whole_pixel),
                         effective_font_size,
                         stroke.line_width,

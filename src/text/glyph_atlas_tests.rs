@@ -535,7 +535,6 @@ fn swash_fill_at_negative_x_uses_the_mask_for_its_subpixel_offset() {
     let text_context = canvas.text_context.clone();
     let text_context = RefCell::borrow(&text_context);
     let font = text_context.font(font_id).unwrap();
-    let font_face = font.face_ref_with_normalized_coords(&[]);
 
     // Each entry is (x, pixel, quarters). x rounded to a quarter of a pixel is
     // `pixel + quarters / 4`, where `pixel` is a whole number. -0.1 rounds to 0.0.
@@ -554,7 +553,6 @@ fn swash_fill_at_negative_x_uses_the_mask_for_its_subpixel_offset() {
                 &mut canvas,
                 font_id,
                 font,
-                &font_face,
                 [glyph].into_iter(),
                 FONT_SIZE,
                 0.0,

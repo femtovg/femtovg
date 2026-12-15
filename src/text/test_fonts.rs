@@ -323,3 +323,36 @@ pub(crate) fn font_without_tables(data: &[u8], drop_tags: &[&[u8; 4]]) -> Vec<u8
     }
     font_from_tables([data[0], data[1], data[2], data[3]], kept)
 }
+
+/// The Roboto Flex asset with an `avar` that is not the identity: wght 0.5
+/// (weight 700) maps to 0.25 (weight 550 without it), slnt to itself.
+#[cfg(feature = "textlayout")]
+pub(crate) fn roboto_flex_with_avar() -> Vec<u8> {
+    let data: &[u8] = include_bytes!("../../examples/assets/RobotoFlex-VariableFont.ttf");
+    let mut avar = Vec::new();
+    // majorVersion, minorVersion, reserved, axisCount (wght and slnt, in fvar order).
+    for field in [1, 0, 0, 2] {
+        push_u16(&mut avar, field);
+    }
+    let wght: &[(i16, i16)] = &[(-16384, -16384), (0, 0), (8192, 4096), (16384, 16384)];
+    let slnt: &[(i16, i16)] = &[(-16384, -16384), (0, 0), (16384, 16384)];
+    for map in [wght, slnt] {
+        push_u16(&mut avar, map.len() as u16);
+        for &(from, to) in map {
+            push_i16(&mut avar, from);
+            push_i16(&mut avar, to);
+        }
+    }
+    let read_u16 = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]) as usize;
+    let read_u32 = |at: usize| u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..read_u16(4))
+        .map(|i| 12 + i * 16)
+        .map(|rec| {
+            let tag = [data[rec], data[rec + 1], data[rec + 2], data[rec + 3]];
+            (tag, data[read_u32(rec + 8)..][..read_u32(rec + 12)].to_vec())
+        })
+        .filter(|(tag, _)| tag != b"avar")
+        .collect();
+    tables.push((*b"avar", avar));
+    font_from_tables([data[0], data[1], data[2], data[3]], tables)
+}

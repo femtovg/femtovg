@@ -573,7 +573,6 @@ impl GlyphAtlas {
         canvas: &mut Canvas<T>,
         font_id: FontId,
         font: &Font,
-        font_face: &font::FontFaceRef<'_>,
         mut glyphs: impl Iterator<Item = PositionedGlyph>,
         font_size: f32,
         line_width: f32,
@@ -627,7 +626,6 @@ impl GlyphAtlas {
                         line_width,
                         mode,
                         font,
-                        font_face,
                         glyph.glyph_id,
                         f32::from(subpixel_location) / f32::from(SUBPIXEL_STEPS),
                         normalized_coords,
@@ -711,14 +709,13 @@ impl GlyphAtlas {
         line_width: f32,
         mode: RenderMode,
         font: &'a Font,
-        font_face: &font::FontFaceRef<'_>,
         glyph_id: u16,
         subpixel_x: f32,
         normalized_coords: &[i16],
         _foreground: Option<[u8; 3]>,
     ) -> Result<Option<(RenderedGlyph, Option<PendingMask<'a>>)>, ErrorKind> {
         let (bitmap_glyph, maybe_glyph_metrics) = font
-            .glyph(font_face, glyph_id, normalized_coords)
+            .glyph(glyph_id, normalized_coords)
             .map_or((false, None), |g| (g.path.is_none(), Some(g.metrics.clone())));
 
         // If a bitmap glyph doesn't fit the atlas at font_size, rasterize a smaller copy of it,
@@ -763,7 +760,7 @@ impl GlyphAtlas {
             };
 
             if let (Some(glyph_representation), Some(glyph_metrics)) = (
-                font.glyph_rendering_representation(font_face, glyph_id, pixels_per_em, normalized_coords),
+                font.glyph_rendering_representation(glyph_id, pixels_per_em, normalized_coords),
                 maybe_glyph_metrics,
             ) {
                 (glyph_representation, glyph_metrics, scale)
@@ -1161,14 +1158,12 @@ pub fn render_direct<T: Renderer>(
     mode: RenderMode,
     normalized_coords: &[i16],
 ) -> Result<(), ErrorKind> {
-    let face = font.face_ref_with_normalized_coords(normalized_coords);
-
     for glyph in glyphs {
         let (glyph_rendering, scale) = {
             let scale = font.scale(font_size);
 
             let Some(glyph_rendering) =
-                font.glyph_rendering_representation(&face, glyph.glyph_id, font_size as u16, normalized_coords)
+                font.glyph_rendering_representation(glyph.glyph_id, font_size as u16, normalized_coords)
             else {
                 continue;
             };

@@ -667,29 +667,6 @@ impl Font {
         self.face_ref()
     }
 
-    #[cfg(feature = "textlayout")]
-    pub(crate) fn face_ref_with_normalized_coords(&self, coords: &[i16]) -> FontFaceRef<'_> {
-        let mut face = self.face_ref();
-        // Round-trip: convert normalized coords back to design-space values
-        // so ttf-parser can re-normalize them (including avar remapping).
-        // Coords are zipped with axes in order — the i-th coord maps to the i-th axis.
-        for (axis, coord) in face.0.variation_axes().into_iter().zip(coords.iter()) {
-            let value = *coord as f32 / 16384.0;
-            let design_value = if value >= 0.0 {
-                axis.def_value + value * (axis.max_value - axis.def_value)
-            } else {
-                axis.def_value + value * (axis.def_value - axis.min_value)
-            };
-            face.0.set_variation(axis.tag, design_value);
-        }
-        face
-    }
-
-    #[cfg(not(feature = "textlayout"))]
-    pub(crate) fn face_ref_with_normalized_coords(&self, _coords: &[i16]) -> FontFaceRef<'_> {
-        self.face_ref()
-    }
-
     pub fn metrics(&self, size: f32) -> FontMetrics {
         let mut metrics = self.metrics;
 
@@ -813,22 +790,19 @@ impl Font {
         hasher.finish()
     }
 
+    /// The glyph's outline, or its largest PNG strike, at `normalized_coords`: what the cache
+    /// holds under them, whichever caller asks first.
     #[cfg(feature = "textlayout")]
-    pub(crate) fn glyph(
-        &self,
-        face: &FontFaceRef<'_>,
-        codepoint: u16,
-        normalized_coords: &[i16],
-    ) -> Option<Ref<'_, Glyph>> {
+    pub(crate) fn glyph(&self, codepoint: u16, normalized_coords: &[i16]) -> Option<Ref<'_, Glyph>> {
         let cache_key: GlyphCacheKey = (codepoint, Self::hash_normalized_coords(normalized_coords));
 
         if let Entry::Vacant(entry) = self.glyphs.borrow_mut().entry(cache_key) {
             let mut path = Path::new();
 
             let id = GlyphId(codepoint);
+            let face = self.data.borrow_dependent();
 
             let maybe_glyph = if let Some(image) = face
-                .0
                 .glyph_raster_image(id, u16::MAX)
                 .filter(|img| img.format == ttf_parser::RasterImageFormat::PNG)
             {
@@ -847,7 +821,7 @@ impl Font {
                     },
                 })
             } else {
-                face.0.outline_glyph(id, &mut path).map(|bbox| Glyph {
+                outline_at(face, id, normalized_coords, &mut path).map(|bbox| Glyph {
                     path: Some(path),
                     metrics: GlyphMetrics {
                         width: bbox.width() as f32,
@@ -867,22 +841,12 @@ impl Font {
     }
 
     #[cfg(not(any(feature = "textlayout", feature = "swash")))]
-    pub(crate) fn glyph(
-        &self,
-        _face: &FontFaceRef<'_>,
-        _codepoint: u16,
-        _normalized_coords: &[i16],
-    ) -> Option<Ref<'_, Glyph>> {
+    pub(crate) fn glyph(&self, _codepoint: u16, _normalized_coords: &[i16]) -> Option<Ref<'_, Glyph>> {
         None
     }
 
     #[cfg(all(feature = "swash", not(feature = "textlayout")))]
-    pub(crate) fn glyph(
-        &self,
-        _face: &FontFaceRef<'_>,
-        codepoint: u16,
-        normalized_coords: &[i16],
-    ) -> Option<Ref<'_, Glyph>> {
+    pub(crate) fn glyph(&self, codepoint: u16, normalized_coords: &[i16]) -> Option<Ref<'_, Glyph>> {
         let cache_key: GlyphCacheKey = (codepoint, Self::hash_normalized_coords(normalized_coords));
         if let Entry::Vacant(entry) = self.glyphs.borrow_mut().entry(cache_key) {
             let font_ref = self.swash_font_ref()?;
@@ -1019,35 +983,35 @@ impl Font {
     }
 
     /// Returns true if the glyph has no path, so that the atlas draws it as an image (e.g., a PNG color emoji).
-    pub(crate) fn is_bitmap_glyph(&self, face: &FontFaceRef<'_>, codepoint: u16, normalized_coords: &[i16]) -> bool {
+    pub(crate) fn is_bitmap_glyph(&self, codepoint: u16, normalized_coords: &[i16]) -> bool {
         #[cfg(all(feature = "swash", not(feature = "textlayout")))]
         if !self.has_color_strikes {
             return false;
         }
-        self.glyph(face, codepoint, normalized_coords)
+        self.glyph(codepoint, normalized_coords)
             .is_some_and(|glyph| glyph.path.is_none())
     }
 
     #[cfg(feature = "textlayout")]
     pub(crate) fn glyph_rendering_representation(
         &self,
-        face: &FontFaceRef<'_>,
         codepoint: u16,
         #[allow(unused_variables)] pixels_per_em: u16,
         normalized_coords: &[i16],
     ) -> Option<GlyphRendering<'_>> {
         #[cfg(feature = "image-loading")]
-        if let Some(image) =
-            face.0
-                .glyph_raster_image(GlyphId(codepoint), pixels_per_em)
-                .and_then(|raster_glyph_image| {
-                    image::load_from_memory_with_format(raster_glyph_image.data, image::ImageFormat::Png).ok()
-                })
+        if let Some(image) = self
+            .data
+            .borrow_dependent()
+            .glyph_raster_image(GlyphId(codepoint), pixels_per_em)
+            .and_then(|raster_glyph_image| {
+                image::load_from_memory_with_format(raster_glyph_image.data, image::ImageFormat::Png).ok()
+            })
         {
             return Some(GlyphRendering::RenderAsImage(image));
         }
 
-        self.glyph(face, codepoint, normalized_coords).and_then(|glyph| {
+        self.glyph(codepoint, normalized_coords).and_then(|glyph| {
             Ref::filter_map(glyph, |glyph| glyph.path.as_ref())
                 .ok()
                 .map(GlyphRendering::RenderAsPath)
@@ -1057,16 +1021,42 @@ impl Font {
     #[cfg(not(feature = "textlayout"))]
     pub(crate) fn glyph_rendering_representation(
         &self,
-        _face: &FontFaceRef<'_>,
         codepoint: u16,
         #[allow(unused_variables)] _pixels_per_em: u16,
         normalized_coords: &[i16],
     ) -> Option<GlyphRendering<'_>> {
-        self.glyph(_face, codepoint, normalized_coords).and_then(|glyph| {
+        self.glyph(codepoint, normalized_coords).and_then(|glyph| {
             Ref::filter_map(glyph, |glyph| glyph.path.as_ref())
                 .ok()
                 .map(GlyphRendering::RenderAsPath)
         })
+    }
+}
+
+/// Outlines glyph `id` at `normalized_coords` as given - already through `avar`, the coordinates
+/// shapers report and FreeType, HarfBuzz and Skia take - one per `fvar` axis, missing ones at
+/// the default. `Face::outline_glyph` reads the coordinates `Face::set_variation` stores, and that
+/// takes only design-space values, which it maps through `avar` itself.
+#[cfg(feature = "textlayout")]
+fn outline_at(
+    face: &TtfFont<'_>,
+    id: GlyphId,
+    normalized_coords: &[i16],
+    builder: &mut dyn ttf_parser::OutlineBuilder,
+) -> Option<ttf_parser::Rect> {
+    let tables = face.tables();
+    // The tables in the order `outline_glyph` tries them; only gvar and CFF2 vary.
+    let varies = tables.gvar.is_some() || (tables.glyf.is_none() && tables.cff.is_none() && tables.cff2.is_some());
+    if !varies || normalized_coords.iter().all(|&coord| coord == 0) {
+        return face.outline_glyph(id, builder);
+    }
+    let coords: Vec<ttf_parser::NormalizedCoordinate> = (0..face.variation_coordinates().len())
+        .map(|axis| normalized_coords.get(axis).copied().unwrap_or(0).into())
+        .collect();
+    match (tables.gvar, tables.cff2) {
+        (Some(gvar), _) => gvar.outline(tables.glyf?, &coords, id, builder),
+        (None, Some(cff2)) => cff2.outline(&coords, id, builder).ok(),
+        (None, None) => None,
     }
 }
 
@@ -1158,5 +1148,38 @@ mod tests {
         let key = font.swash_font_ref().unwrap().key;
         assert_eq!(key, font.swash_font_ref().unwrap().key);
         assert_ne!(key, other.swash_font_ref().unwrap().key);
+    }
+
+    /// A glyph is outlined at the normalized coordinates it is asked for, as
+    /// swash, which takes them as FreeType and HarfBuzz do, outlines it: with a
+    /// non-identity `avar` too, which they have already been mapped through.
+    #[cfg(all(feature = "textlayout", feature = "swash"))]
+    #[test]
+    fn outlines_match_swash_at_normalized_coords_under_avar() {
+        let data = crate::text::test_fonts::roboto_flex_with_avar();
+        let font = parse_font(data.clone());
+        let swash_font = swash::FontRef::from_index(&data, 0).unwrap();
+        let mut context = swash::scale::ScaleContext::new();
+        let gid = swash_font.charmap().map('H');
+        for coords in [[0i16, 0], [4096, 0], [8192, 0], [16384, 0], [-8192, 0], [4096, -8192]] {
+            let ours = font.glyph(gid, &coords).unwrap().metrics.clone();
+            let theirs = context
+                .builder(swash_font)
+                .size(f32::from(font.units_per_em))
+                .normalized_coords(coords)
+                .build()
+                .scale_outline(gid)
+                .unwrap()
+                .bounds();
+            let pairs = [
+                (ours.bearing_x, theirs.min.x),
+                (ours.bearing_y, theirs.max.y),
+                (ours.width, theirs.width()),
+                (ours.height, theirs.height()),
+            ];
+            for (a, b) in pairs {
+                assert!((a - b).abs() <= 1.0, "coords {coords:?}: {pairs:?}");
+            }
+        }
     }
 }
