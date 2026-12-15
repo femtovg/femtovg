@@ -444,6 +444,10 @@ pub struct Canvas<T: Renderer> {
     transients: TransientPool,
     filter_work: u64,
     filter_work_budget: u64,
+    /// The driver memory charged for the frame's passes so far (see
+    /// `Renderer::retained_pass_cost`), and its budget.
+    pass_memory: usize,
+    pass_memory_budget: usize,
     degraded: DegradedEffects,
     // Open layers from begin_layer(), innermost last.
     layers: Vec<LayerRecord>,
@@ -547,6 +551,8 @@ where
             transients: TransientPool::new(transient::DEFAULT_BUDGET),
             filter_work: 0,
             filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
+            pass_memory: 0,
+            pass_memory_budget: crate::budgets::DEFAULT_PASS_MEMORY_BUDGET,
             degraded: DegradedEffects::default(),
             layers: Vec::new(),
             offscreen_passes: 0,
@@ -594,6 +600,8 @@ where
             transients: TransientPool::new(transient::DEFAULT_BUDGET),
             filter_work: 0,
             filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
+            pass_memory: 0,
+            pass_memory_budget: crate::budgets::DEFAULT_PASS_MEMORY_BUDGET,
             degraded: DegradedEffects::default(),
             layers: Vec::new(),
             offscreen_passes: 0,
@@ -743,6 +751,7 @@ where
             .release_old_gradients(&mut self.images, &mut self.renderer);
         self.release_transient_images();
         self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
+        self.pass_memory = 0;
         if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
             atlas.clear(self);
         }
@@ -2661,6 +2670,7 @@ where
             .release_old_gradients(&mut self.images, &mut self.renderer);
         self.release_transient_images();
         self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
+        self.pass_memory = 0;
         if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
             atlas.clear(self);
         }
@@ -2715,6 +2725,8 @@ pub struct RecordingRenderer {
     /// When true, each image stores the pixels of every RGBA `update_image` call it
     /// receives.
     pub retain_image_updates: bool,
+    /// What [`Renderer::retained_pass_cost`] reports: a Vulkan-like backend.
+    pub retained_pass_cost: usize,
 }
 
 #[cfg(test)]
@@ -2798,6 +2810,10 @@ impl Renderer for RecordingRenderer {
         } else {
             self.max_texture_size
         }
+    }
+
+    fn retained_pass_cost(&self) -> usize {
+        self.retained_pass_cost
     }
 }
 

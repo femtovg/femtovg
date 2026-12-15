@@ -193,6 +193,13 @@ impl StorePlan {
     }
 }
 
+/// The default pass memory budget ([`Canvas::set_pass_memory_budget`]). An
+/// iPhone 12 was jetsammed near 2.1 GB of footprint, at 2.8 MiB a Metal pass;
+/// sliced past this, a frame holds at most twice it in passes. At 0.5 MiB a
+/// Vulkan pass it is 768 passes a frame, more than any frame of the corpus
+/// but the BuseyBench portraits draws.
+pub(crate) const DEFAULT_PASS_MEMORY_BUDGET: usize = 384 << 20;
+
 /// The smallest side a cropped store takes. Crops of small shapes then share
 /// a few sizes, and with them their filter images, instead of each taking a
 /// set of its own; on qwen4-max at 1080p, 64 px left 77 allocations a frame
@@ -393,6 +400,36 @@ where
     #[cfg(test)]
     pub(crate) fn purge_transients(&mut self) {
         self.transients.purge(&mut self.images, &mut self.renderer);
+    }
+
+    /// Caps the driver memory a frame's render passes may hold. The default
+    /// is 384 MiB. On Metal the wgpu renderer submits a frame past it in
+    /// slices, waiting for the GPU between them; on Vulkan, whose drivers
+    /// keep a pass's memory until the frame has finished, a layer whose
+    /// filters would pass it composites unfiltered, counted in
+    /// [`DegradedEffects::filters_omitted_for_memory`]. On OpenGL it has no
+    /// effect: the transient image budget bounds the passes there.
+    pub fn set_pass_memory_budget(&mut self, bytes: usize) {
+        self.pass_memory_budget = bytes;
+        self.renderer.set_pass_memory_budget(bytes);
+    }
+
+    /// Charges `passes` render passes that draw whatever the budget: a
+    /// layer's capture and composite.
+    pub(crate) fn charge_passes(&mut self, passes: usize) {
+        let bytes = passes.saturating_mul(self.renderer.retained_pass_cost());
+        self.pass_memory = self.pass_memory.saturating_add(bytes);
+    }
+
+    /// Charges `passes` render passes against the pass memory budget, or
+    /// returns `false`, charging nothing, when they would pass it.
+    pub(crate) fn reserve_passes(&mut self, passes: usize) -> bool {
+        let bytes = passes.saturating_mul(self.renderer.retained_pass_cost());
+        if bytes > 0 && self.pass_memory.saturating_add(bytes) > self.pass_memory_budget {
+            return false;
+        }
+        self.pass_memory = self.pass_memory.saturating_add(bytes);
+        true
     }
 
     /// What layers and shadows have left out so far for the transient image

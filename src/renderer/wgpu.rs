@@ -71,20 +71,22 @@ const UNIFORM_BYTES: u64 = (UNIFORMARRAY_SIZE * 4 * 4) as u64;
 const UNIFORM_SLOTS_PER_COMMAND: u64 = 2;
 
 /// Driver memory a render pass holds until its submission completes, charged
-/// against the transient image budget (see `PassMemory`). Measured as the
-/// growth of the process's graphics memory with a frame's passes, 71 to 1,465
+/// against the pass memory budget (see `PassMemory`). Measured as the growth
+/// of the process's graphics memory with a frame's passes, 71 to 1,465
 /// passes of blurred layers at 1080p: 2.4 MiB a pass on an M4 Max and 2.8 MiB
 /// on an iPhone 12 (A14), released when the submission completes. A backend
 /// not measured is charged as Metal is.
-///
-/// Vulkan is not bounded this way. Its drivers keep 0.10 to 0.40 MiB a pass
-/// (Adreno 540, Mali-G52, Adreno 740) in the command pool of the encoder that
-/// recorded it, and wgpu-hal resets pools without releasing their memory, so
-/// each pooled encoder keeps the most it ever recorded: slicing a frame
-/// spread that over more encoders. A 1,465-pass frame went from 0.61 to
-/// 1.65 GB on an Adreno 740 when sliced, and ran 5.7 times slower in the
-/// kernel's GPU address allocator.
 const METAL_PASS_BYTES: u64 = 3 << 20;
+
+/// Vulkan's per-pass memory, which the canvas charges instead (see
+/// `Renderer::retained_pass_cost`): 0.10 to 0.40 MiB measured (Adreno 540,
+/// Mali-G52, Adreno 740), kept in the command pool of the encoder that
+/// recorded it. wgpu-hal resets pools without releasing their memory, so each
+/// pooled encoder keeps the most it ever recorded, and slicing a frame spread
+/// that over more encoders: a 1,465-pass frame went from 0.61 to 1.65 GB on an
+/// Adreno 740 when sliced, and ran 5.7 times slower in the kernel's GPU
+/// address allocator. So Vulkan frames are not sliced.
+const VULKAN_PASS_BYTES: usize = 1 << 19;
 
 /// Submits each frame in slices of render passes instead of one command
 /// buffer holding every pass; see [`WGPURenderer::set_submission_slicing`].
@@ -787,7 +789,7 @@ impl WGPURenderer {
             pipeline_cache: Default::default(),
             slicing: None,
             last_frame_slices: Vec::new(),
-            pass_memory: PassMemory::for_backend(device_backend, crate::transient::DEFAULT_BUDGET),
+            pass_memory: PassMemory::for_backend(device_backend, crate::budgets::DEFAULT_PASS_MEMORY_BUDGET),
             last_frame_waits: 0,
             mipmaps: None,
             flush_count: 0,
@@ -1067,12 +1069,12 @@ impl WGPURenderer {
     }
 
     /// How many times the last frame waited for the GPU because the render
-    /// passes it had queued passed the transient image budget; see
-    /// [`Canvas::set_transient_image_budget`](crate::Canvas::set_transient_image_budget).
-    /// Such a frame is submitted in slices, half the budget's worth of passes
-    /// each, and [`Self::last_frame_slices`] lists them; it waits for a
-    /// slice before submitting the next, so a frame within twice the half
-    /// does not wait. 0 for any frame within the budget.
+    /// passes it had queued passed the pass memory budget; see
+    /// [`Canvas::set_pass_memory_budget`](crate::Canvas::set_pass_memory_budget).
+    /// On Metal such a frame is submitted in slices, the budget's worth of
+    /// passes each, and [`Self::last_frame_slices`] lists them; it waits for
+    /// a slice before submitting the next, so a frame within twice the budget
+    /// does not wait. 0 for any frame within the budget, and on Vulkan.
     pub fn last_frame_waits(&self) -> u32 {
         self.last_frame_waits
     }
@@ -1752,8 +1754,16 @@ impl Renderer for WGPURenderer {
         wgpu_transient_image_cost(info, self.memoryless_stencil)
     }
 
-    fn set_transient_image_budget(&mut self, bytes: usize) {
+    fn set_pass_memory_budget(&mut self, bytes: usize) {
         self.pass_memory.budget = bytes as u64;
+    }
+
+    fn retained_pass_cost(&self) -> usize {
+        if self.pass_memory.backend == wgpu::Backend::Vulkan {
+            VULKAN_PASS_BYTES
+        } else {
+            0
+        }
     }
 
     fn persistent_clip_cost(&self, info: crate::ImageInfo) -> usize {
@@ -1804,12 +1814,13 @@ mod transient_cost_tests {
 
 /// The memory the driver keeps for each render pass of a submission until
 /// the GPU has finished it, and how much of it a frame may queue before the
-/// renderer submits and waits: the transient image budget, as on OpenGL. On
+/// renderer submits and waits: the pass memory budget. On
 /// Metal wgpu opens a command buffer for every pass (gfx-rs/wgpu#5738), and
 /// without a wait a frame of many passes holds them all: measured in
 /// `per_pass` below.
 #[derive(Clone, Copy, Debug)]
 struct PassMemory {
+    backend: wgpu::Backend,
     per_pass: u64,
     budget: u64,
 }
@@ -1821,6 +1832,7 @@ impl PassMemory {
             _ => METAL_PASS_BYTES,
         };
         Self {
+            backend,
             per_pass,
             budget: budget as u64,
         }
@@ -1873,7 +1885,7 @@ impl FrameEncoder<'_> {
     /// no open pass; with slicing on, an encoder that already holds the
     /// configured passes is submitted first.
     fn begin_pass(&mut self) {
-        if self.queued > 0 && self.queued.saturating_add(self.pass_memory.per_pass) > self.pass_memory.budget / 2 {
+        if self.queued > 0 && self.queued.saturating_add(self.pass_memory.per_pass) > self.pass_memory.budget {
             self.submit_bounded();
         } else if let Some(slicing) = self.slicing {
             if self.passes >= slicing.passes.max(1) {
@@ -1884,8 +1896,8 @@ impl FrameEncoder<'_> {
         self.queued = self.queued.saturating_add(self.pass_memory.per_pass);
     }
 
-    /// Submits what is recorded, half the budget's worth of passes, once the
-    /// GPU has finished the slice submitted before: the driver lets go of a
+    /// Submits what is recorded, the budget's worth of passes, once the GPU
+    /// has finished the slice submitted before: the driver lets go of a
     /// slice's memory when it completes, so the frame holds at most two
     /// slices' worth, and the GPU runs one while the next is recorded. The
     /// frame goes on in slices, its uniform slots uploaded through the queue

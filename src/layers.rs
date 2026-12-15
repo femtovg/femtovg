@@ -559,6 +559,8 @@ where
             state_depth: self.state_stack.len() + 1,
         };
         if let Some(image) = image {
+            // Its capture and its composite.
+            self.charge_passes(2);
             record.root_origin = (root.0 + minx, root.1 + miny);
             let headroom = self
                 .images
@@ -597,7 +599,16 @@ where
                 let mut for_work = true;
                 if let Some(passes) = filter_passes(&effects.filters) {
                     let work = filter_work(&passes, width, height);
-                    if self.reserve_filter_work(work) {
+                    // A two-draw filter is two render passes, and the layer's
+                    // target is begun again after the chain.
+                    let render_passes = passes
+                        .iter()
+                        .map(|pass| if pass.filter.two_pass() { 2 } else { 1 })
+                        .sum::<usize>()
+                        + 1;
+                    if !self.reserve_passes(render_passes) {
+                        for_work = false;
+                    } else if self.reserve_filter_work(work) {
                         for_work = false;
                         if let Some(images) = self.reserve_filter_images(width, height, &effects.filters, headroom) {
                             if self.prepare_turbulence_lattices(&passes).is_ok() {
@@ -2612,4 +2623,38 @@ fn transients_are_kept_across_frames_and_retired_when_unused() {
     canvas.flush_to_output(());
     assert!(canvas.degraded_effects().is_empty(), "{:?}", canvas.degraded_effects());
     assert!(canvas.transient_image_bytes() <= kept);
+}
+
+/// On a backend that keeps each render pass's memory until the frame has
+/// finished (wgpu on Vulkan), a layer whose filter chain would take the
+/// frame's passes past the pass memory budget composites its content
+/// unfiltered, as the work budget degrades, and the canvas counts it; the
+/// layers before keep their filters, and the next frame starts afresh.
+#[test]
+fn filters_past_the_pass_memory_budget_are_left_out_and_counted() {
+    use crate::ImageFilter;
+    let renderer = RecordingRenderer {
+        retained_pass_cost: 1 << 20,
+        ..Default::default()
+    };
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(256, 256, 1.0);
+    // A layer is two passes (its capture and composite), a blur two more and
+    // one to begin the layer's target again: 5 MiB a blurred layer.
+    canvas.set_pass_memory_budget(10 << 20);
+    let blur = LayerEffects::new().with_filters(&[ImageFilter::gaussian_blur(4.0)]);
+    let mut filtered = Vec::new();
+    for _ in 0..3 {
+        assert!(canvas.begin_layer(&blur));
+        let record = canvas.layers.last().unwrap();
+        assert!(record.image.is_some() && !record.discard, "the content still draws");
+        filtered.push(record.filter_images.is_some());
+        canvas.end_layer();
+    }
+    assert_eq!(filtered, [true, true, false]);
+    assert_eq!(canvas.degraded_effects().filters_omitted_for_memory, 1);
+    canvas.flush_to_output(());
+    assert!(canvas.begin_layer(&blur));
+    assert!(canvas.layers.last().unwrap().filter_images.is_some(), "a new frame");
+    canvas.end_layer();
 }

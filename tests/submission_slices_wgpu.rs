@@ -44,7 +44,7 @@ fn render(
     // The slices counted here are the configured ones, not the transient
     // budget's (see pass_memory_wgpu.rs).
     let draw = |c: &mut C| {
-        c.set_transient_image_budget(usize::MAX);
+        c.set_pass_memory_budget(usize::MAX);
         draw(c)
     };
     let (pixels, canvas) = render_rgba_on(device, queue, width, height, Color::white(), renderer, draw);

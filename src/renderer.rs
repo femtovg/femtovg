@@ -418,6 +418,19 @@ pub trait Renderer {
     /// in images the canvas allocates.
     fn set_transient_image_budget(&mut self, _bytes: usize) {}
 
+    /// Tells the backend the canvas's pass memory budget
+    /// ([`Canvas::set_pass_memory_budget`](crate::Canvas::set_pass_memory_budget)):
+    /// how much the driver may hold for the render passes of a frame.
+    fn set_pass_memory_budget(&mut self, _bytes: usize) {}
+
+    /// Driver memory each render pass keeps until the frame has finished
+    /// that the backend cannot give back mid-frame, which the canvas charges
+    /// against the pass memory budget, leaving out filters past it. 0 for a
+    /// backend that bounds its passes itself or keeps nothing per pass.
+    fn retained_pass_cost(&self) -> usize {
+        0
+    }
+
     /// Backend allocation charged when the transient pool creates `info`.
     /// Renderers override this for attachments or scratch reserved alongside
     /// pooled images.
