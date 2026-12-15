@@ -195,10 +195,11 @@ impl StorePlan {
 
 /// The default pass memory budget ([`Canvas::set_pass_memory_budget`]). An
 /// iPhone 12 was jetsammed near 2.1 GB of footprint, at 2.8 MiB a Metal pass;
-/// sliced past this, a frame holds at most twice it in passes. Vulkan passes
-/// are charged 0.125 to 0.5 MiB (see the wgpu renderer): 768 to 3,072 passes
-/// a frame, more than any corpus frame but the BuseyBench portraits draws.
-pub(crate) const DEFAULT_PASS_MEMORY_BUDGET: usize = 384 << 20;
+/// sliced past this, 85 passes a slice, a frame holds at most twice it in
+/// passes. Vulkan passes are charged 0.125 to 0.5 MiB (see the wgpu renderer):
+/// 512 to 2,048 passes a frame: more than any corpus frame but the BuseyBench
+/// portraits draws.
+pub(crate) const DEFAULT_PASS_MEMORY_BUDGET: usize = 256 << 20;
 
 /// The smallest side a cropped store takes. Crops of small shapes then share
 /// a few sizes, and with them their filter images, instead of each taking a
@@ -404,7 +405,7 @@ where
     }
 
     /// Caps the driver memory a frame's render passes may hold. The default
-    /// is 384 MiB. On Metal the wgpu renderer submits a frame past it in
+    /// is 256 MiB. On Metal the wgpu renderer submits a frame past it in
     /// slices, waiting for the GPU between them; on Vulkan, whose drivers
     /// keep a pass's memory until the frame has finished, a layer whose
     /// filters would pass it composites unfiltered, counted in

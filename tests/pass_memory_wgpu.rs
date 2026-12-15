@@ -82,13 +82,13 @@ fn a_frame_past_the_pass_budget_is_submitted_in_slices_and_draws_the_same() {
     assert_eq!(worst, 0, "the bounded frame differs by {worst}/255");
 }
 
-/// A frame of a few dozen layers stays within the default budget: one
-/// submission, no wait.
+/// A frame of a dozen blurred layers, as a busy UI draws, stays within the
+/// default budget: one submission, no wait.
 #[test]
 fn an_ordinary_frame_never_waits() {
     let Some((device, queue)) = headless_device() else {
         return;
     };
-    let (_, slices, waits) = blurred_squares(&device, &queue, 25, 384 << 20);
+    let (_, slices, waits) = blurred_squares(&device, &queue, 12, 256 << 20);
     assert_eq!((slices.len(), waits), (1, 0), "slices {slices:?}");
 }

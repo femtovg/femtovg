@@ -49,7 +49,7 @@ All notable changes to this project will be documented in this file.
 - OpenGL: a frame of many layers no longer holds a store's worth of driver memory
   for every layer on deferred (tiled) GPUs. The renderer finishes the queued
   passes once their targets pass the transient image budget: 100 blurred layers
-  at 1080p held 0.7 GB on a Mali-G52. `Canvas::set_pass_memory_budget` (384 MiB by
+  at 1080p held 0.7 GB on a Mali-G52. `Canvas::set_pass_memory_budget` (256 MiB by
   default) bounds what the driver keeps for a frame's render passes on wgpu:
   on Metal (about 2.4 MiB a pass) a frame past it is submitted in slices, each
   once the GPU has finished the one before, and 1,465 passes that held 4 GB on
