@@ -179,16 +179,9 @@ fn shared_resources_reuses_layouts_and_pipelines_across_renderers() {
     };
     let baseline_pl = device.get_internal_counters().hal.pipeline_layouts.read();
 
-    let shared = WGPUSharedResources::new(&device);
-    let mut canvas_a = Canvas::new(WGPURenderer::new_with_shared_resources(
-        device.clone(),
-        queue.clone(),
-        &shared,
-    ))
-    .expect("canvas_a");
+    let shared = WGPUSharedResources::new(device.clone(), queue.clone());
+    let mut canvas_a = Canvas::new(WGPURenderer::new_with_shared_resources(&shared)).expect("canvas_a");
     let mut canvas_b = Canvas::new(WGPURenderer::new_with_shared_resources(
-        device.clone(),
-        queue.clone(),
         &canvas_a.renderer().shared_resources(),
     ))
     .expect("canvas_b");
@@ -247,31 +240,5 @@ fn unshared_renderers_keep_independent_layouts_and_pipelines() {
         after_b,
         2 * after_a,
         "two unshared renderers should keep independent pipeline caches"
-    );
-}
-
-/// Passing a [`WGPUSharedResources`] handle created for one device into a
-/// renderer for another device panics immediately with a clear message.
-#[test]
-fn shared_resources_rejects_mismatched_device() {
-    let Some((device_a, _queue_a)) = headless_device() else {
-        return;
-    };
-    let Some((device_b, queue_b)) = headless_device() else {
-        return;
-    };
-    let shared_a = WGPUSharedResources::new(&device_a);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _ = WGPURenderer::new_with_shared_resources(device_b, queue_b, &shared_a);
-    }));
-    let err = result.expect_err("expected panic when pairing WGPUSharedResources with a different device");
-    let msg = err
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| err.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("");
-    assert!(
-        msg.contains("different wgpu::Device"),
-        "unexpected panic message: {msg}"
     );
 }

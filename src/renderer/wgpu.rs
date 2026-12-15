@@ -496,11 +496,12 @@ mod pipeline_eviction_tests {
 }
 
 /// Opaque handle to device-level WGPU resources shared across [`WGPURenderer`]
-/// instances created for the same [`wgpu::Device`].
+/// instances created for the same [`wgpu::Device`] and [`wgpu::Queue`].
 ///
-/// Holds the compiled shader module, viewport and draw bind group layouts,
-/// pipeline layouts, and render pipeline cache. Cloning is cheap (reference
-/// counted) and the handle can be shared across threads.
+/// Holds the [`wgpu::Device`], [`wgpu::Queue`], compiled shader module,
+/// viewport and draw bind group layouts, pipeline layouts, and render pipeline
+/// cache. Cloning is cheap (reference counted) and the handle can be shared
+/// across threads.
 ///
 /// Create one up front with [`WGPUSharedResources::new`] or obtain one from an
 /// existing renderer via [`WGPURenderer::shared_resources`], then pass it to
@@ -509,15 +510,17 @@ mod pipeline_eviction_tests {
 pub struct WGPUSharedResources(Arc<DevicePipelines>);
 
 impl WGPUSharedResources {
-    /// Creates a new set of shareable renderer resources for `device`.
-    pub fn new(device: &wgpu::Device) -> Self {
-        Self(Arc::new(DevicePipelines::new(device)))
+    /// Creates a new set of shareable renderer resources for `device` and
+    /// `queue`.
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        Self(Arc::new(DevicePipelines::new(device, queue)))
     }
 }
 
 #[derive(Debug)]
 struct DevicePipelines {
     device: wgpu::Device,
+    queue: wgpu::Queue,
     shader: wgpu::ShaderModule,
     viewport: wgpu::BindGroupLayout,
     layouts: [DrawLayout; 2],
@@ -526,7 +529,7 @@ struct DevicePipelines {
 }
 
 impl DevicePipelines {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let module = wgpu::ShaderModuleDescriptor {
             label: Some("femtovg"),
             source: wgpu::ShaderSource::Wgsl(
@@ -553,9 +556,10 @@ impl DevicePipelines {
             }],
         });
 
-        let layouts = [false, true].map(|mask| DrawLayout::new(device, &viewport, mask));
+        let layouts = [false, true].map(|mask| DrawLayout::new(&device, &viewport, mask));
         Self {
-            device: device.clone(),
+            device,
+            queue,
             shader,
             viewport,
             layouts,
@@ -731,23 +735,17 @@ impl WGPURenderer {
     /// To share those resources across multiple renderers on the same device,
     /// use [`Self::new_with_shared_resources`].
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        let shared = WGPUSharedResources::new(&device);
-        Self::new_with_shared_resources(device, queue, &shared)
+        let shared = WGPUSharedResources::new(device, queue);
+        Self::new_with_shared_resources(&shared)
     }
 
-    /// Creates a new renderer for `device` sharing the compiled shader module,
-    /// bind group and pipeline layouts, and render pipeline cache from `shared`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `shared` was created for a different [`wgpu::Device`] than
-    /// `device`.
-    pub fn new_with_shared_resources(device: wgpu::Device, queue: wgpu::Queue, shared: &WGPUSharedResources) -> Self {
-        assert_eq!(
-            shared.0.device, device,
-            "WGPUSharedResources was created for a different wgpu::Device"
-        );
+    /// Creates a new renderer sharing the device, queue, compiled shader
+    /// module, bind group and pipeline layouts, and render pipeline cache from
+    /// `shared`.
+    pub fn new_with_shared_resources(shared: &WGPUSharedResources) -> Self {
         let shared = Arc::clone(&shared.0);
+        let device = shared.device.clone();
+        let queue = shared.queue.clone();
 
         let texture_descriptor = wgpu::TextureDescriptor {
             size: wgpu::Extent3d::default(),
@@ -4209,9 +4207,9 @@ mod shared_resources_tests {
             return;
         };
 
-        let shared = WGPUSharedResources::new(&device);
-        let r1 = WGPURenderer::new_with_shared_resources(device.clone(), queue.clone(), &shared);
-        let r2 = WGPURenderer::new_with_shared_resources(device.clone(), queue.clone(), &r1.shared_resources());
+        let shared = WGPUSharedResources::new(device.clone(), queue.clone());
+        let r1 = WGPURenderer::new_with_shared_resources(&shared);
+        let r2 = WGPURenderer::new_with_shared_resources(&r1.shared_resources());
         let r3 = WGPURenderer::new(device, queue);
 
         assert!(Arc::ptr_eq(&r1.shared, &shared.0));
