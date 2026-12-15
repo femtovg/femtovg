@@ -17,7 +17,7 @@ soak     `svg-harness soak` of every file in LIST (one path per line; default: t
 
 Bold marks a change beyond 3 % whose spread stays on one side of zero, and memory changes of 10 % or more.
 """
-import json, math, os, platform, re, statistics, subprocess, sys
+import csv, json, math, os, platform, re, statistics, subprocess, sys
 from typing import NamedTuple, Optional
 
 import numpy as np
@@ -194,16 +194,10 @@ def instr(a, b, opts, paths):
 
 
 def read_soak(path):
-    """Soak CSV rows; a file name may hold commas, so the eleven numeric fields are taken from the right."""
-    with open(path) as stream:
-        lines = stream.read().splitlines()
-    if len(lines) < 2:
+    with open(path, encoding='utf-8', newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    if not rows:
         raise ValueError(f'{path}: no soak frames')
-    header = lines[0].split(',')
-    rows = []
-    for line in lines[1:]:
-        parts = line.split(',')
-        rows.append(dict(zip(header, [parts[0], ','.join(parts[1:-11])] + parts[-11:])))
     return rows
 
 
@@ -245,7 +239,8 @@ def soak(a, b, opts, rest):
         listing = rest[0]
     else:
         listing = os.path.join(OUT, 'soak', 'list.txt')
-        open(listing, 'w').write(''.join(f['path'] + '\n' for f in select(opts)))
+        with open(listing, 'w', encoding='utf-8') as stream:
+            stream.writelines(f['path'] + '\n' for f in select(opts))
     args = FRAMINGS[framing].args()
     i = args.index('--zoom')
     del args[i:i + 2]
