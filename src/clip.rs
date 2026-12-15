@@ -706,8 +706,19 @@ where
         if let Some((current, current_coverage)) = in_force {
             if let Some(both) = current.intersection(&shape, self.fringe_width) {
                 if both == current {
-                    // The shape in force already clips to less.
-                    (shape, coverage) = (current, current_coverage);
+                    // The shape in force already clips to less. Where the
+                    // two are one box, each corner is the nearer of two
+                    // outlines, which strays no further than either.
+                    let strays = if shape == current {
+                        coverage.strays.min(current_coverage.strays)
+                    } else {
+                        current_coverage.strays
+                    };
+                    (shape, coverage) = (current, current_coverage.straying(strays));
+                } else if both == shape {
+                    // The new shape lies within the one in force: its own
+                    // corners, or nearer ones where the two meet, bound what
+                    // the two leave, as far as it strays itself.
                 } else {
                     let Some(both_coverage) = both.coverage(self.fringe_width) else {
                         return false;
@@ -754,7 +765,7 @@ where
                 return false;
             }
         }
-        if cut.is_none() && in_force.is_some_and(|(current, _)| current == shape) {
+        if cut.is_none() && in_force == Some((shape, coverage)) {
             return true;
         }
         self.clip_stack.push(ClipEntry {

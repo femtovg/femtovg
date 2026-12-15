@@ -45,6 +45,11 @@ All notable changes to this project will be documented in this file.
   renderer does. A translucent clear stored the straight color, which drew too
   bright when the target was composited (rgba(128, 128, 128, 0.5) over white
   gave 255 instead of 191).
+- Nested rounded clips no longer draw a fill unclipped at the corners where
+  the stricter of them alone would clip it. A clip nested in one of the same
+  box, or inside a larger one, took the looser clip's allowance for how far
+  its outline strays from its box (quadratic corners stray ten times as far
+  as cubic ones).
 
 ## [0.29.1] - 2026-12-05
 
