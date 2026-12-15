@@ -101,11 +101,15 @@ pub(crate) struct DrawClip {
 
 /// The boxes a draw meets: the clip shape - with the scissor, where the two
 /// make one box - and the scissor left beside it, as the scissor it is and
-/// as a box of its own. Worked out for a scissor and a shape, and kept for
-/// the draws that follow under the same two.
+/// as a box of its own. Worked out for a scissor, a shape and the cut, and
+/// kept for the draws that follow under the same three. The shape is keyed by
+/// its box and by how far its outline strays from it, the one input of its
+/// coverage the box does not give (a new fringe width drops the memo): two
+/// clips that fit one box can stray by different amounts, which decides
+/// whether a draw at a round corner is held.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ClipBoxes {
-    of: (Scissor, Option<RoundedBox>, Option<RoundedBox>),
+    of: (Scissor, Option<(RoundedBox, u32)>, Option<RoundedBox>),
     shape: Option<(RoundedBox, ClipCoverage)>,
     scissor: Scissor,
     scissor_box: Option<(RoundedBox, ClipCoverage)>,
@@ -795,7 +799,11 @@ where
     fn clip_boxes(&mut self, shape: Option<(RoundedBox, ClipCoverage)>) -> ClipBoxes {
         let scissor = self.state().scissor;
         let cut = self.clip_cut();
-        let of = (scissor, shape.map(|(shape, _)| shape), cut);
+        let of = (
+            scissor,
+            shape.map(|(shape, coverage)| (shape, coverage.strays.to_bits())),
+            cut,
+        );
         if let Some(last) = self.last_clip_boxes.as_ref().filter(|last| last.of == of) {
             return *last;
         }
