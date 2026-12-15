@@ -2930,12 +2930,27 @@ struct PipelineState {
     primitive_topology: wgpu::PrimitiveTopology,
     cull_mode: Option<wgpu::Face>,
     stencil_state: Option<wgpu::StencilState>,
-    /// The draw is under a clip shape, which only its fragment entry point evaluates.
-    clip_shape: bool,
-    /// The draw is under a coverage mask, which only its fragment entry point reads.
-    clip_mask: bool,
-    /// The draw is a composite pass, which has a fragment entry point of its own.
-    composite: bool,
+    /// The fragment entry point: one byte, as the key is hashed at every
+    /// pipeline change.
+    fragment: FragmentEntry,
+}
+
+/// A draw under a clip shape or a coverage mask has an entry point that
+/// evaluates or reads it, which no other draw does, and a composite pass has
+/// one of its own in another module.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum FragmentEntry {
+    Main,
+    Clip,
+    Mask,
+    ClipMask,
+    Composite,
+}
+
+impl FragmentEntry {
+    fn reads_clip_mask(self) -> bool {
+        matches!(self, Self::Mask | Self::ClipMask)
+    }
 }
 
 impl PipelineState {
@@ -2981,9 +2996,7 @@ impl PipelineState {
             primitive_topology,
             cull_mode,
             stencil_state: has_stencil_buffer.then_some(stencil_state),
-            clip_shape: false,
-            clip_mask: false,
-            composite: false,
+            fragment: FragmentEntry::Main,
         }
     }
 
@@ -3001,22 +3014,19 @@ impl PipelineState {
             primitive_topology,
             cull_mode,
             stencil_state,
-            clip_shape,
-            clip_mask,
-            composite,
+            fragment,
         } = self;
         let vertex_entry_point = if *render_to_texture {
             "vs_main_texture"
         } else {
             "vs_main"
         };
-        let fragment_entry_point = match (*clip_shape, *clip_mask) {
-            // A filter pass draws under no clip.
-            _ if *composite => "fs_composite",
-            (false, false) => "fs_main",
-            (true, false) => "fs_main_clip",
-            (false, true) => "fs_main_mask",
-            (true, true) => "fs_main_clip_mask",
+        let fragment_entry_point = match fragment {
+            FragmentEntry::Main => "fs_main",
+            FragmentEntry::Clip => "fs_main_clip",
+            FragmentEntry::Mask => "fs_main_mask",
+            FragmentEntry::ClipMask => "fs_main_clip_mask",
+            FragmentEntry::Composite => "fs_composite",
         };
 
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -4110,16 +4120,21 @@ impl CommandToPipelineAndBindGroupMapper {
         );
         // Set in place: a copy of the state with the flags changed was slower
         // to hash, by 1.3 % of the time 600 unclipped fills take to encode.
-        pipeline_state.clip_shape = params.clip.is_some();
-        pipeline_state.clip_mask = params.clip_mask.is_some();
-        pipeline_state.composite = params.shader_type == ShaderType::FilterImageComposite;
+        pipeline_state.fragment = match (params.clip.is_some(), params.clip_mask.is_some()) {
+            // A filter pass draws under no clip.
+            _ if params.shader_type == ShaderType::FilterImageComposite => FragmentEntry::Composite,
+            (false, false) => FragmentEntry::Main,
+            (true, false) => FragmentEntry::Clip,
+            (false, true) => FragmentEntry::Mask,
+            (true, true) => FragmentEntry::ClipMask,
+        };
 
         // An unchanged pipeline was looked up, and stamped with this flush, when it was bound.
         if render_pass_builder.current_pipeline_state.as_ref() != Some(&pipeline_state) {
             let mut pipeline_cache = self.pipeline_cache.borrow_mut();
             let render_pipeline = pipeline_cache.entry(pipeline_state.clone()).or_insert_with(|| {
-                let layout = &self.draw_layouts[usize::from(pipeline_state.clip_mask)].pipeline;
-                let module = if pipeline_state.composite {
+                let layout = &self.draw_layouts[usize::from(pipeline_state.fragment.reads_clip_mask())].pipeline;
+                let module = if pipeline_state.fragment == FragmentEntry::Composite {
                     self.shader_modules.composite(&self.device)
                 } else {
                     &self.shader_modules.main
