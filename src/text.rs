@@ -109,9 +109,36 @@ pub struct RenderedGlyphId {
     line_width: u32,
     render_mode: RenderMode,
     subpixel_location: i8,
-    variation_hash: u64,
+    // A hash of the run's variation coordinates and the canvas's device pixel ratio, which sets the
+    // flattening tolerances and fringe width a path glyph's mask is drawn with.
+    run_hash: u64,
     // The text's color, for a glyph with a color layer that takes it (COLR palette index 0xFFFF).
     foreground: Option<[u8; 3]>,
+}
+
+/// The part of a glyph's key that is the same for the whole run, hashed once for the run.
+fn run_hash(normalized_coords: &[i16], device_px_ratio: f32) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = fnv::FnvHasher::default();
+    normalized_coords.hash(&mut hasher);
+    device_px_ratio.to_bits().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The atlas keys glyph sizes and stroke widths in 64ths of a pixel, the 26.6 fixed point that
+/// FreeType takes char sizes in: a glyph is drawn at most 1/128 px from its size, and the atlas,
+/// which never evicts, holds at most 64 sizes of a glyph per pixel of size.
+const ATLAS_STEPS_PER_PX: f32 = 64.0;
+
+/// A glyph size or stroke width as the atlas keys it: in steps of 1/ATLAS_STEPS_PER_PX px,
+/// rounded. NaN, negative and -0 values are 0.
+fn atlas_steps(value: f32) -> u32 {
+    let steps = (value * ATLAS_STEPS_PER_PX).round();
+    if steps > 0.0 {
+        steps as u32
+    } else {
+        0
+    }
 }
 
 impl RenderedGlyphId {
@@ -119,24 +146,21 @@ impl RenderedGlyphId {
     fn new(
         glyph_index: u16,
         font_id: FontId,
-        font_size: f32,
-        line_width: f32,
+        size: u32,
+        line_width: u32,
         mode: RenderMode,
         subpixel_location: i8,
-        normalized_coords: &[i16],
+        run_hash: u64,
         foreground: Option<[u8; 3]>,
     ) -> Self {
-        use std::hash::Hasher;
-        let mut hasher = fnv::FnvHasher::default();
-        normalized_coords.hash(&mut hasher);
         Self {
             glyph_index,
             font_id,
-            size: (font_size * 10.0).trunc() as u32,
-            line_width: (line_width * 10.0).trunc() as u32,
+            size,
+            line_width,
             render_mode: mode,
             subpixel_location,
-            variation_hash: hasher.finish(),
+            run_hash,
             foreground,
         }
     }
@@ -553,8 +577,8 @@ struct PendingMask<'a> {
     image_id: ImageId,
     // Arguments for clear_rect(): x, y, width, height.
     cell: (u32, u32, u32, u32),
-    // Translation to the glyph's origin in the atlas texture.
-    origin: Transform2D,
+    // The glyph's origin relative to the cell's corner (x, y).
+    origin: (f32, f32),
     scale: f32,
     // Stroke width in font units.
     line_width: f32,
@@ -567,10 +591,17 @@ impl PendingMask<'_> {
     fn draw<T: Renderer>(&self, canvas: &mut Canvas<T>, mode: RenderMode) {
         // clear_rect() records the current composite operation, which the previous mask left
         // additive. Reset the state so the clear is queued with the default one.
-        canvas.enter_offscreen_state(self.origin);
+        canvas.enter_offscreen_state(Transform2D::identity());
         let (x, y, width, height) = self.cell;
         canvas.clear_rect(x, y, width, height, Color::black());
         canvas.global_composite_blend_func(crate::BlendFactor::SrcAlpha, crate::BlendFactor::One);
+
+        // The path is tessellated relative to the cell and moved to it afterwards. Tessellated
+        // where the cell is, its vertices round to the f32 steps of their distance from the
+        // texture's corner, which change at each power of two: a cell elsewhere in the atlas got
+        // vertices up to 1/256 px apart, and a sample on an edge could flip.
+        let first_vertex = canvas.verts.len();
+        let origin = Transform2D::translation(self.origin.0, self.origin.1);
 
         let factor = 1.0 / 8.0;
 
@@ -597,7 +628,7 @@ impl PendingMask<'_> {
         ];
 
         for point in &points {
-            canvas.state_mut().transform = self.origin;
+            canvas.state_mut().transform = origin;
             canvas.translate(point.0, point.1);
             canvas.scale(self.scale, self.scale);
 
@@ -621,6 +652,15 @@ impl PendingMask<'_> {
                     FillRule::NonZero,
                 );
             }
+        }
+
+        // Snapped to 1/256 px, the GPU's subpixel step, a cell-local coordinate plus the cell's
+        // whole-pixel corner is exact in f32 below 2^15, as is its clip-space position: the mask
+        // is the same image wherever its cell is.
+        let corner = (x as f32, y as f32);
+        for vertex in &mut canvas.verts[first_vertex..] {
+            vertex.x = (vertex.x * 256.0).round() / 256.0 + corner.0;
+            vertex.y = (vertex.y * 256.0).round() / 256.0 + corner.1;
         }
     }
 }
@@ -681,6 +721,23 @@ impl GlyphAtlas {
         normalized_coords: &[i16],
         foreground: Option<[u8; 3]>,
     ) -> Result<GlyphDrawCommands, ErrorKind> {
+        // The atlas never evicts, so it keys sizes and widths in steps. Every glyph is rasterized
+        // and placed at the size and width of its key: a key then stands for one image, whichever
+        // size in its step was drawn first. A fill ignores the width.
+        let size_key = atlas_steps(font_size);
+        let width_key = if mode == RenderMode::Stroke {
+            atlas_steps(line_width)
+        } else {
+            0
+        };
+        // Under half a step a glyph covers less than 1/255 of a pixel.
+        if size_key == 0 {
+            return Ok(GlyphDrawCommands::default());
+        }
+        let font_size = size_key as f32 / ATLAS_STEPS_PER_PX;
+        let line_width = width_key as f32 / ATLAS_STEPS_PER_PX;
+        let run_hash = run_hash(normalized_coords, canvas.device_px_ratio);
+
         let mut alpha_cmd_map = FnvHashMap::default();
         let mut color_cmd_map = FnvHashMap::default();
 
@@ -708,11 +765,11 @@ impl GlyphAtlas {
             let id = RenderedGlyphId::new(
                 glyph.glyph_id,
                 font_id,
-                font_size,
-                line_width,
+                size_key,
+                width_key,
                 mode,
                 subpixel_location,
-                normalized_coords,
+                run_hash,
                 foreground,
             );
 
@@ -971,7 +1028,10 @@ impl GlyphAtlas {
                 path,
                 image_id: dst_image_id,
                 cell: (dst_x as u32, TEXTURE_SIZE as u32 - dst_y as u32 - height, width, height),
-                origin: Transform2D::translation(x + shift, y),
+                origin: (
+                    x + shift - dst_x as f32,
+                    y - (TEXTURE_SIZE as u32 - dst_y as u32 - height) as f32,
+                ),
                 scale,
                 line_width: line_width / scale,
             }),

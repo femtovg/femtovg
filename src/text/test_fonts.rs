@@ -166,6 +166,21 @@ pub(crate) fn two_strike_png_glyph_font() -> Vec<u8> {
     font_with_png_glyph(&[(512, &png(600, 600)), (1024, &png(1024, 1024))], (0, 0), Vec::new())
 }
 
+/// Builds a font whose only glyph has a PNG in four `sbix` strikes, at 16, 20, 24 and 32 ppem,
+/// each an em square of its own color, so a draw shows which strike it took.
+// Used by tests/glyph_cache_key_wgpu.rs, which includes this file.
+#[allow(dead_code)]
+pub(crate) fn multi_strike_png_glyph_font() -> Vec<u8> {
+    let pngs = [
+        (16, png_with_color(16, 16, [255, 0, 64, 255])),
+        (20, png_with_color(20, 20, [0, 160, 64, 255])),
+        (24, png_with_color(24, 24, [0, 64, 255, 255])),
+        (32, png_with_color(32, 32, [255, 160, 0, 255])),
+    ];
+    let strikes: Vec<(u16, &[u8])> = pngs.iter().map(|(ppem, png)| (*ppem, png.as_slice())).collect();
+    font_with_png_glyph(&strikes, (0, 0), Vec::new())
+}
+
 /// Builds a font whose only glyph is a 24 by 24 PNG bitmap of half-transparent color
 /// (255, 0, 64, 128) in an `sbix` strike at 24 ppem.
 #[cfg(feature = "swash")]
