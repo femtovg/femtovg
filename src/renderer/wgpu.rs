@@ -783,7 +783,7 @@ impl WGPURenderer {
             mapped_at_creation: false,
         });
 
-        let pass_memory = PassMemory::for_adapter(&device.adapter_info(), crate::budgets::DEFAULT_PASS_MEMORY_BUDGET);
+        let pass_memory = PassMemory::for_adapter(&device.adapter_info());
         Self {
             memoryless_stencil: device.adapter_info().transient_saves_memory == Some(true),
             staging_belt: wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES),
@@ -1783,6 +1783,10 @@ impl Renderer for WGPURenderer {
         self.pass_memory.retained
     }
 
+    fn default_pass_memory_budget(&self) -> usize {
+        self.pass_memory.default_budget
+    }
+
     fn persistent_clip_cost(&self, info: crate::ImageInfo) -> usize {
         if self.memoryless_stencil {
             info.width().saturating_mul(info.height())
@@ -1842,18 +1846,29 @@ struct PassMemory {
     /// Charged per pass by the canvas, which leaves filters out past it.
     retained: usize,
     budget: u64,
+    default_budget: usize,
 }
 
 impl PassMemory {
-    fn for_adapter(info: &wgpu::AdapterInfo, budget: usize) -> Self {
+    fn for_adapter(info: &wgpu::AdapterInfo) -> Self {
         let (per_pass, retained) = match info.backend {
             wgpu::Backend::Vulkan => (0, vulkan_pass_bytes(info)),
             _ => (METAL_PASS_BYTES, 0),
         };
+        // A Mali under Vulkan (Redmi 9, 4 GB) held more than master at the
+        // larger budget on 800 blurred layers; it draws every portrait filter
+        // at 256 MiB.
+        let mali = info.backend == wgpu::Backend::Vulkan && info.name.to_ascii_lowercase().contains("mali");
+        let default_budget = if mali {
+            256 << 20
+        } else {
+            crate::budgets::DEFAULT_PASS_MEMORY_BUDGET
+        };
         Self {
             per_pass,
             retained,
-            budget: budget as u64,
+            budget: default_budget as u64,
+            default_budget,
         }
     }
 }
@@ -1879,6 +1894,16 @@ fn vulkan_pass_costs_follow_the_measured_gpus() {
     ] {
         assert_eq!(cost(other), 512 << 10, "{other}");
     }
+    let budget = |name: &str, backend| {
+        PassMemory::for_adapter(&wgpu::AdapterInfo {
+            name: name.into(),
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, backend)
+        })
+        .default_budget
+    };
+    assert_eq!(budget("Mali-G52 MC2", wgpu::Backend::Vulkan), 256 << 20);
+    assert_eq!(budget("Adreno (TM) 740", wgpu::Backend::Vulkan), 384 << 20);
+    assert_eq!(budget("Apple A14 GPU", wgpu::Backend::Metal), 384 << 20);
 }
 
 /// The render-loop state an image-filter pass draws through: the images,

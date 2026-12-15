@@ -445,9 +445,10 @@ pub struct Canvas<T: Renderer> {
     filter_work: u64,
     filter_work_budget: u64,
     /// The driver memory charged for the frame's passes so far (see
-    /// `Renderer::retained_pass_cost`), and its budget.
+    /// `Renderer::retained_pass_cost`), and its budget: `None` until set,
+    /// the renderer's default for its GPU.
     pass_memory: usize,
-    pass_memory_budget: usize,
+    pass_memory_budget: Option<usize>,
     degraded: DegradedEffects,
     // Open layers from begin_layer(), innermost last.
     layers: Vec<LayerRecord>,
@@ -552,7 +553,7 @@ where
             filter_work: 0,
             filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
             pass_memory: 0,
-            pass_memory_budget: crate::budgets::DEFAULT_PASS_MEMORY_BUDGET,
+            pass_memory_budget: None,
             degraded: DegradedEffects::default(),
             layers: Vec::new(),
             offscreen_passes: 0,
@@ -601,7 +602,7 @@ where
             filter_work: 0,
             filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
             pass_memory: 0,
-            pass_memory_budget: crate::budgets::DEFAULT_PASS_MEMORY_BUDGET,
+            pass_memory_budget: None,
             degraded: DegradedEffects::default(),
             layers: Vec::new(),
             offscreen_passes: 0,

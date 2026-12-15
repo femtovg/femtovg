@@ -405,15 +405,18 @@ where
         self.transients.purge(&mut self.images, &mut self.renderer);
     }
 
-    /// Caps the driver memory a frame's render passes may hold. The default
-    /// is 384 MiB. On Metal the wgpu renderer submits a frame past it in
-    /// slices, waiting for the GPU between them; on Vulkan, whose drivers
-    /// keep a pass's memory until the frame has finished, a layer whose
-    /// filters would pass it composites unfiltered, counted in
-    /// [`DegradedEffects::filters_omitted_for_memory`]. On OpenGL it has no
-    /// effect: the transient image budget bounds the passes there.
+    /// Caps the driver memory a frame's render passes may hold. On Metal the
+    /// wgpu renderer submits a frame past it in slices, waiting for the GPU
+    /// between them; on Vulkan, whose drivers keep a pass's memory until the
+    /// frame has finished, a layer whose filters would pass it composites
+    /// unfiltered, counted in [`DegradedEffects::filters_omitted_for_memory`].
+    /// On OpenGL it has no effect: the transient image budget bounds the
+    /// passes there.
+    ///
+    /// The default, 384 MiB, leaves every filter of the BuseyBench portraits
+    /// in; Mali GPUs under Vulkan get 256 MiB, where a 4 GB phone peaked lower.
     pub fn set_pass_memory_budget(&mut self, bytes: usize) {
-        self.pass_memory_budget = bytes;
+        self.pass_memory_budget = Some(bytes);
         self.renderer.set_pass_memory_budget(bytes);
     }
 
@@ -428,7 +431,10 @@ where
     /// returns `false`, charging nothing, when they would pass it.
     pub(crate) fn reserve_passes(&mut self, passes: usize) -> bool {
         let bytes = passes.saturating_mul(self.renderer.retained_pass_cost());
-        if bytes > 0 && self.pass_memory.saturating_add(bytes) > self.pass_memory_budget {
+        let budget = self
+            .pass_memory_budget
+            .unwrap_or_else(|| self.renderer.default_pass_memory_budget());
+        if bytes > 0 && self.pass_memory.saturating_add(bytes) > budget {
             return false;
         }
         self.pass_memory = self.pass_memory.saturating_add(bytes);

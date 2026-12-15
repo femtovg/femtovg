@@ -423,6 +423,11 @@ pub trait Renderer {
     /// how much the driver may hold for the render passes of a frame.
     fn set_pass_memory_budget(&mut self, _bytes: usize) {}
 
+    /// The pass memory budget for this GPU until the canvas is given one.
+    fn default_pass_memory_budget(&self) -> usize {
+        crate::budgets::DEFAULT_PASS_MEMORY_BUDGET
+    }
+
     /// Driver memory each render pass keeps until the frame has finished
     /// that the backend cannot give back mid-frame, which the canvas charges
     /// against the pass memory budget, leaving out filters past it. 0 for a
