@@ -17,13 +17,16 @@ soak     `svg-harness soak` of every file in LIST (one path per line; default: t
 
 Bold marks a change beyond 3 % whose spread stays on one side of zero, and memory changes of 10 % or more.
 """
-import json, os, platform, re, statistics, subprocess, sys
+import csv, json, math, os, platform, re, statistics, subprocess, sys
+from typing import NamedTuple, Optional
+
+import numpy as np
 
 from common import (FRAMINGS, MAJOR_MEMORY_PCT, MAJOR_TIMING_PCT, OUT, bold, build_binary, build_info, cli, die,
                     framing_list, table)
 from corpus import resolve, select
 
-MiB = 1048576.0
+MiB = 1024 * 1024
 
 
 def warn_if_loaded():
@@ -33,25 +36,95 @@ def warn_if_loaded():
               f'`timing.py instr`', file=sys.stderr)
 
 
-def change(ratios):
-    """(median change %, lowest %, highest %, major?)"""
-    pcts = [100 * (r - 1) for r in ratios]
-    med, lo, hi = statistics.median(pcts), min(pcts), max(pcts)
-    return med, lo, hi, abs(med) > MAJOR_TIMING_PCT and (lo > 0 or hi < 0)
+def milliseconds(value):
+    ms = float(value)
+    if not math.isfinite(ms) or ms < 0:
+        raise ValueError(f'invalid duration in milliseconds: {value!r}')
+    return ms
 
 
-def change_cells(ratios):
-    med, lo, hi, major = change(ratios)
-    return bold(f'{med:+.1f}', major), f'{lo:+.1f} .. {hi:+.1f}'
+class Timing(NamedTuple):
+    wall_ms: float
+    encode_ms: float
+    cpu_ms: float
+    first_ms: float
+
+    @classmethod
+    def from_json(cls, output):
+        data = json.loads(output)
+        return cls(data['wall']['median_ms'], data['encode']['median_ms'],
+                   data['cpu']['mean_ms'], data['first_ms'])
 
 
-def run_time(build, path, framing, frames):
-    r = subprocess.run([build_binary(build), 'time', *FRAMINGS[framing].args(), '--frames', str(frames), path],
-                       capture_output=True, text=True, timeout=3600)
+class Counters(NamedTuple):
+    instructions: int
+    cycles: Optional[int]
+
+
+class Comparison(NamedTuple):
+    before: float
+    after: float
+    change_pct: float
+    min_pct: float
+    max_pct: float
+
+
+def paired_runs(a, b, count, measure):
+    """Alternate execution order and yield (A, B) even when the builds have the same name."""
+    if count < 1:
+        raise ValueError('expected at least one pair')
+    for i in range(count):
+        if i % 2:
+            right = measure(b, 'B', i)
+            left = measure(a, 'A', i)
+        else:
+            left = measure(a, 'A', i)
+            right = measure(b, 'B', i)
+        yield left, right
+
+
+def comparison(pairs) -> Optional[Comparison]:
+    samples = np.asarray(pairs, dtype=np.float64)
+    if samples.ndim != 2 or samples.shape[1] != 2 or len(samples) == 0:
+        raise ValueError('expected one (before, after) row per pair')
+    # getrusage can return zero when CPU time is unavailable or below timer resolution.
+    # NumPy converts missing cycle counts to NaN.
+    if not np.isfinite(samples).all() or (samples <= 0).any():
+        return None
+    before, after = samples.T
+    with np.errstate(divide='raise', invalid='raise', over='raise'):
+        changes = 100 * (after / before - 1)
+    a, b = np.median(samples, axis=0)
+    return Comparison(a, b, np.median(changes), changes.min(), changes.max())
+
+
+def change_cells(result: Optional[Comparison]):
+    if result is None:
+        return '-', '-'
+    major = abs(result.change_pct) > MAJOR_TIMING_PCT and (result.min_pct > 0 or result.max_pct < 0)
+    return bold(f'{result.change_pct:+.1f}', major), f'{result.min_pct:+.1f} .. {result.max_pct:+.1f}'
+
+
+def comparison_cells(result: Optional[Comparison], scale=1):
+    if result is None:
+        return '-', '-', '-', '-'
+    return f'{result.before / scale:.3f}', f'{result.after / scale:.3f}', *change_cells(result)
+
+
+def checked_run(cmd, timeout=None):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True)
+
+
+def time_command(build, path, framing, frames):
+    return [build_binary(build), 'time', *FRAMINGS[framing].args(), '--frames', str(frames), path]
+
+
+def run_time(build, path, framing, frames) -> Timing:
+    r = checked_run(time_command(build, path, framing, frames), timeout=3600)
     try:
-        return json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        die(f'{build} time {path}: {r.stderr.strip()[-300:]}')
+        return Timing.from_json(r.stdout)
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(f'{build} time {path}: invalid output ({error})') from error
 
 
 def paired(a, b, opts, paths):
@@ -60,18 +133,16 @@ def paired(a, b, opts, paths):
     warn_if_loaded()
     rows = []
     for f in paths:
-        runs = {a: [], b: []}
-        for i in range(pairs):
-            for build in ((a, b) if i % 2 == 0 else (b, a)):
-                runs[build].append(run_time(build, f['path'], framing, frames))
-        get = lambda build, k: [r[k]['median_ms'] for r in runs[build]]
-        cpu = lambda build: [1e3 * (r['user_s'] + r['sys_s']) / r['frames'] for r in runs[build]]
-        ratios = lambda xs, ys: [y / x for x, y in zip(xs, ys) if x > 0]
-        wa, wb, ea, eb = get(a, 'wall'), get(b, 'wall'), get(a, 'encode'), get(b, 'encode')
-        rows.append((f['key'], f'{statistics.median(wa):.3f}', f'{statistics.median(wb):.3f}', *change_cells(ratios(wa, wb)),
-                     f'{statistics.median(ea):.3f}', f'{statistics.median(eb):.3f}', *change_cells(ratios(ea, eb)),
-                     *change_cells(ratios(cpu(a), cpu(b))),
-                     f'{statistics.median(r["first_ms"] for r in runs[a]):.1f} / {statistics.median(r["first_ms"] for r in runs[b]):.1f}'))
+        def measure(build, _arm, _i):
+            return run_time(build, f['path'], framing, frames)
+
+        runs = list(paired_runs(a, b, pairs, measure))
+        first_a, first_b = (statistics.median(t.first_ms for t in side) for side in zip(*runs))
+        wall = comparison([(x.wall_ms, y.wall_ms) for x, y in runs])
+        encode = comparison([(x.encode_ms, y.encode_ms) for x, y in runs])
+        cpu = comparison([(x.cpu_ms, y.cpu_ms) for x, y in runs])
+        rows.append((f['key'], *comparison_cells(wall), *comparison_cells(encode), *change_cells(cpu),
+                     f'{first_a:.1f} / {first_b:.1f}'))
     la, lb = build_info(a)['label'], build_info(b)['label']
     print(f'## {lb} against {la}: {pairs} pairs of {frames} frames at {framing}\n')
     print(table(['file', f'wall A (ms)', f'wall B (ms)', 'wall change (%)', 'wall spread (%)', 'encode A (ms)',
@@ -80,41 +151,42 @@ def paired(a, b, opts, paths):
     print(f'\nA = {la}, B = {lb}; medians over frames 2..{frames}, CPU = user + system time per frame.')
 
 
-def counters(build, path, framing, frames):
-    cmd = [build_binary(build), 'time', *FRAMINGS[framing].args(), '--frames', str(frames), path]
+def counters(build, path, framing, frames) -> Counters:
+    cmd = time_command(build, path, framing, frames)
     if platform.system() == 'Darwin':
-        r = subprocess.run(['/usr/bin/time', '-l', *cmd], capture_output=True, text=True)
-        g = lambda name: int(re.search(r'(\d+)\s+' + name, r.stderr).group(1))
-        try:
-            return g('instructions retired'), g('cycles elapsed')
-        except AttributeError:
-            die(f'/usr/bin/time -l reported no instruction counts: {r.stderr.strip()[-300:]}')
-    r = subprocess.run(['perf', 'stat', '-x,', '-e', 'instructions,cycles', '--', *cmd], capture_output=True, text=True)
-    found = {}
-    for line in r.stderr.splitlines():
-        parts = line.split(',')
-        if len(parts) > 2 and parts[0].strip().isdigit():
-            found[parts[2].split(':')[0]] = int(parts[0])
-    if 'instructions' not in found:
-        die(f'perf stat reported no instruction counts: {r.stderr.strip()[-300:]}')
-    return found['instructions'], found.get('cycles', 0)
+        r = checked_run(['/usr/bin/time', '-l', *cmd])
+        counts = re.findall(r'(\d+)\s+(instructions retired|cycles elapsed)', r.stderr)
+        found = {name.split()[0]: int(value) for value, name in counts}
+    else:
+        r = checked_run(['perf', 'stat', '-x,', '-e', 'instructions,cycles', '--', *cmd])
+        found = {}
+        for line in r.stderr.splitlines():
+            parts = line.split(',')
+            if len(parts) > 2 and parts[0].strip().isdigit():
+                found[parts[2].split(':')[0]] = int(parts[0])
+    if not found.get('instructions'):
+        raise ValueError(f'no instruction counts for {build} on {path}: {r.stderr.strip()[-300:]}')
+    return Counters(found['instructions'], found.get('cycles') or None)
 
 
 def instr(a, b, opts, paths):
     lo, hi, repeats = int(opts.get('lo', 200)), int(opts.get('hi', 1200)), int(opts.get('repeats', 3))
     framing = framing_list([opts.get('framing', 'hd')])[0]
+    if lo >= hi:
+        raise ValueError('lo must be less than hi')
     rows = []
     for f in paths:
-        per = {a: [], b: []}
-        for i in range(repeats):
-            for build in ((a, b) if i % 2 == 0 else (b, a)):
-                (i0, c0), (i1, c1) = counters(build, f['path'], framing, lo), counters(build, f['path'], framing, hi)
-                per[build].append(((i1 - i0) / (hi - lo), (c1 - c0) / (hi - lo)))
-        med = lambda build, j: statistics.median(x[j] for x in per[build])
-        ri = [y[0] / x[0] for x, y in zip(per[a], per[b])]
-        rc = [y[1] / x[1] for x, y in zip(per[a], per[b]) if x[1]]
-        rows.append((f['key'], f'{med(a, 0) / 1e6:.3f}', f'{med(b, 0) / 1e6:.3f}', *change_cells(ri),
-                     f'{med(a, 1) / 1e6:.3f}', f'{med(b, 1) / 1e6:.3f}', *(change_cells(rc) if rc else ('-', '-'))))
+        def measure(build, _arm, _i):
+            short = counters(build, f['path'], framing, lo)
+            long = counters(build, f['path'], framing, hi)
+            cycles = None if short.cycles is None or long.cycles is None else long.cycles - short.cycles
+            return Counters(long.instructions - short.instructions, cycles)
+
+        runs = list(paired_runs(a, b, repeats, measure))
+        instructions = comparison([(x.instructions, y.instructions) for x, y in runs])
+        cycles = comparison([(x.cycles, y.cycles) for x, y in runs])
+        scale = (hi - lo) * 1e6
+        rows.append((f['key'], *comparison_cells(instructions, scale), *comparison_cells(cycles, scale)))
     la, lb = build_info(a)['label'], build_info(b)['label']
     print(f'## {lb} against {la}: per frame, {hi} frames minus {lo}, {repeats} repeats at {framing}\n')
     print(table(['file', 'instructions A (M)', 'instructions B (M)', 'change (%)', 'spread (%)', 'cycles A (M)',
@@ -122,14 +194,42 @@ def instr(a, b, opts, paths):
 
 
 def read_soak(path):
-    """Soak CSV rows; a file name may hold commas, so the eleven numeric fields are taken from the right."""
-    lines = open(path).read().splitlines()
-    header = lines[0].split(',')
-    rows = []
-    for line in lines[1:]:
-        parts = line.split(',')
-        rows.append(dict(zip(header, [parts[0], ','.join(parts[1:-11])] + parts[-11:])))
+    with open(path, encoding='utf-8', newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    if not rows:
+        raise ValueError(f'{path}: no soak frames')
     return rows
+
+
+def soak_percentiles(before, after):
+    """Match Rust's median and nearest-rank upper percentiles for each build."""
+    samples = np.stack((before, after), axis=1)
+    p50 = np.median(samples, axis=0)
+    p95, p99 = np.percentile(samples, [95, 99], axis=0, method='inverted_cdf')
+    return ('p50', p50), ('p95', p95), ('p99', p99)
+
+
+def soak_memory(rows, name) -> Optional[float]:
+    """Peak over all frames or the final frame's footprint, in MiB."""
+    if name == 'footprint_after':
+        rows = rows[-1:]
+    if any(row.get(name) in (None, '') for row in rows):
+        return None
+    unit = 1024 if name == 'maxrss' and platform.system() != 'Darwin' else 1
+    return max(int(row[name]) for row in rows) * unit / MiB
+
+
+def pass_medians(before, after, name):
+    def grouped(rows):
+        by_pass = {}
+        for row in rows:
+            by_pass.setdefault(row['pass'], []).append(row[name])
+        return by_pass
+
+    a, b = grouped(before), grouped(after)
+    if a.keys() != b.keys() or any(len(a[key]) != len(b[key]) for key in a):
+        raise ValueError('mismatched soak passes')
+    return [(np.median(a[key]), np.median(b[key])) for key in a]
 
 
 def soak(a, b, opts, rest):
@@ -139,61 +239,57 @@ def soak(a, b, opts, rest):
         listing = rest[0]
     else:
         listing = os.path.join(OUT, 'soak', 'list.txt')
-        open(listing, 'w').write(''.join(f['path'] + '\n' for f in select(opts)))
+        with open(listing, 'w', encoding='utf-8') as stream:
+            stream.writelines(f['path'] + '\n' for f in select(opts))
     args = FRAMINGS[framing].args()
     i = args.index('--zoom')
     del args[i:i + 2]
     warn_if_loaded()
     # Runs in the order A B B A ...: drift and background load fall on both builds alike.
     runs = int(opts.get('runs', 2))
-    data = {a: [], b: []}
-    for i in range(runs):
-        for build in ((a, b) if i % 2 == 0 else (b, a)):
-            out = os.path.join(OUT, 'soak', f'{build}.{i}.csv')
-            r = subprocess.run([build_binary(build), 'soak', *args, '--passes', opts.get('passes', '3'), '--zooms',
-                                opts.get('zooms', '1,2,4'), listing, out], capture_output=True, text=True)
-            if r.returncode != 0:
-                die(f'{build} soak: {r.stderr.strip()[-300:]}')
-            data[build] += [{**row, 'pass': f'{i}.{row["pass"]}'} for row in read_soak(out)]
 
-    def pctl(values, q):
-        s = sorted(values)
-        return s[min(len(s) - 1, int(q * len(s)))]
+    def measure(build, arm, i):
+        out = os.path.join(OUT, 'soak', f'{build}.{arm}.{i}.csv')
+        checked_run([build_binary(build), 'soak', *args, '--passes', opts.get('passes', '3'), '--zooms',
+                     opts.get('zooms', '1,2,4'), listing, out])
+        frames = read_soak(out)
+        for row in frames:
+            row['pass'] = (i, row['pass'])
+            row['cpu_ms'] = milliseconds(row['cpu_ms'])
+            row['wall_ms'] = milliseconds(row['wall_ms'])
+        return frames
 
-    def col(build, name, scale=1.0):
-        return [float(r[name]) / scale for r in data[build] if r.get(name) not in (None, '')]
-
-    def pass_medians(build, name):
-        by = {}
-        for r in data[build]:
-            by.setdefault(r['pass'], []).append(float(r[name]))
-        return [statistics.median(v) for _, v in sorted(by.items())]
+    before, after = [], []
+    for left, right in paired_runs(a, b, runs, measure):
+        before.extend(left)
+        after.extend(right)
 
     rows = []
     for name, label in (('cpu_ms', 'CPU'), ('wall_ms', 'wall')):
-        for q, ql in ((0.5, 'p50'), (0.95, 'p95'), (0.99, 'p99')):
-            va, vb = pctl(col(a, name), q), pctl(col(b, name), q)
+        medians = pass_medians(before, after, name)
+        percentiles = soak_percentiles([r[name] for r in before], [r[name] for r in after])
+        for ql, (va, vb) in percentiles:
             if ql == 'p50':
-                cell, spread = change_cells([y / x for x, y in zip(pass_medians(a, name), pass_medians(b, name)) if x])
+                cell, spread = change_cells(comparison(medians))
             else:
-                cell, spread = f'{100 * (vb / va - 1):+.1f}' if va else '-', '-'
+                cell, spread = f'{100 * (vb / va - 1):+.1f}' if va and vb else '-', '-'
             rows.append((f'{label} per frame {ql} (ms)', f'{va:.3f}', f'{vb:.3f}', cell, spread))
     for name, label in (('peak_footprint', 'peak footprint'), ('peak_graphics', 'peak graphics memory'),
                         ('maxrss', 'resident high-water mark'), ('footprint_after', 'held after the last frame')):
-        va, vb = col(a, name, MiB), col(b, name, MiB)
-        if not va or not vb:
+        xa, xb = soak_memory(before, name), soak_memory(after, name)
+        if xa is None or xb is None:
             continue
-        if name == 'maxrss' and platform.system() != 'Darwin':
-            va, vb = [v * 1024 for v in va], [v * 1024 for v in vb]  # KiB there
-        xa, xb = (va[-1], vb[-1]) if name == 'footprint_after' else (max(va), max(vb))
-        ch = 100 * (xb / xa - 1) if xa else 0.0
-        rows.append((f'{label} (MiB)', f'{xa:.1f}', f'{xb:.1f}', bold(f'{ch:+.1f}', abs(ch) >= MAJOR_MEMORY_PCT), '-'))
+        change = '-'
+        if xa > 0:
+            ch = 100 * (xb / xa - 1)
+            change = bold(f'{ch:+.1f}', abs(ch) >= MAJOR_MEMORY_PCT)
+        rows.append((f'{label} (MiB)', f'{xa:.1f}', f'{xb:.1f}', change, '-'))
     la, lb = build_info(a)['label'], build_info(b)['label']
-    print(f'## Soak: {len(data[a])} frames per build over {runs} runs ({listing}), {la} -> {lb}\n')
+    print(f'## Soak: {len(before)} frames per build over {runs} runs ({listing}), {la} -> {lb}\n')
     print(table(['measure', 'A', 'B', 'change (%)', 'spread over runs and passes (%)'], rows))
 
 
-def main():
+def run():
     argv = sys.argv[1:]
     mode = argv[0] if argv and argv[0] in ('instr', 'soak') else 'paired'
     if mode != 'paired':
@@ -207,6 +303,15 @@ def main():
         soak(a, b, opts, rest)
     else:
         (paired if mode == 'paired' else instr)(a, b, opts, [resolve(p) for p in rest])
+
+
+def main():
+    try:
+        run()
+    except subprocess.CalledProcessError as error:
+        die(f'{error}\n{error.stderr.strip()}')
+    except (ValueError, OSError, subprocess.TimeoutExpired, FloatingPointError) as error:
+        die(str(error))
 
 
 if __name__ == '__main__':
