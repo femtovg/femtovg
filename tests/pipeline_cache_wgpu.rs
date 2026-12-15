@@ -6,7 +6,7 @@
 #![cfg(feature = "wgpu")]
 
 use femtovg::{
-    renderer::{WGPURenderer, WGPUSharedResources},
+    renderer::{WGPUDeviceContext, WGPURenderer},
     BlendFactor, Canvas, Color, DrawCommand, FillRule, GlyphDrawCommands, ImageFilter, ImageFlags, LayerEffects, Paint,
     Path, PixelFormat, Quad,
 };
@@ -170,19 +170,19 @@ fn alternating_flushes_reuse_their_pipelines_after_the_first_round() {
     );
 }
 
-/// Two renderers sharing a [`WGPUSharedResources`] handle reuse the same
+/// Two renderers sharing a [`WGPUDeviceContext`] handle reuse the same
 /// pipeline layouts and cached render pipelines.
 #[test]
-fn shared_resources_reuses_layouts_and_pipelines_across_renderers() {
+fn device_context_reuses_layouts_and_pipelines_across_renderers() {
     let Some((device, queue)) = headless_device() else {
         return;
     };
     let baseline_pl = device.get_internal_counters().hal.pipeline_layouts.read();
 
-    let shared = WGPUSharedResources::new(device.clone(), queue.clone());
-    let mut canvas_a = Canvas::new(WGPURenderer::new_with_shared_resources(&shared)).expect("canvas_a");
-    let mut canvas_b = Canvas::new(WGPURenderer::new_with_shared_resources(
-        &canvas_a.renderer().shared_resources(),
+    let context = WGPUDeviceContext::new(device.clone(), queue.clone());
+    let mut canvas_a = Canvas::new(WGPURenderer::new_with_device_context(&context)).expect("canvas_a");
+    let mut canvas_b = Canvas::new(WGPURenderer::new_with_device_context(
+        &canvas_a.renderer().device_context(),
     ))
     .expect("canvas_b");
 
@@ -204,7 +204,7 @@ fn shared_resources_reuses_layouts_and_pipelines_across_renderers() {
     let after_b = live_pipelines_after_flush(&device, &queue, &mut canvas_b, &target);
     assert_eq!(
         after_b, after_a,
-        "second renderer sharing WGPUSharedResources should reuse all {after_a} cached pipelines"
+        "second renderer sharing WGPUDeviceContext should reuse all {after_a} cached pipelines"
     );
 }
 

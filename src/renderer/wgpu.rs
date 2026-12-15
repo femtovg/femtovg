@@ -503,22 +503,21 @@ mod pipeline_eviction_tests {
 /// cache. Cloning is cheap (reference counted) and the handle can be shared
 /// across threads.
 ///
-/// Create one up front with [`WGPUSharedResources::new`] or obtain one from an
-/// existing renderer via [`WGPURenderer::shared_resources`], then pass it to
-/// [`WGPURenderer::new_with_shared_resources`].
+/// Create one up front with [`WGPUDeviceContext::new`] or obtain one from an
+/// existing renderer via [`WGPURenderer::device_context`], then pass it to
+/// [`WGPURenderer::new_with_device_context`].
 #[derive(Clone, Debug)]
-pub struct WGPUSharedResources(Arc<DevicePipelines>);
+pub struct WGPUDeviceContext(Arc<DeviceContextInner>);
 
-impl WGPUSharedResources {
-    /// Creates a new set of shareable renderer resources for `device` and
-    /// `queue`.
+impl WGPUDeviceContext {
+    /// Creates a new device context for `device` and `queue`.
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        Self(Arc::new(DevicePipelines::new(device, queue)))
+        Self(Arc::new(DeviceContextInner::new(device, queue)))
     }
 }
 
 #[derive(Debug)]
-struct DevicePipelines {
+struct DeviceContextInner {
     device: wgpu::Device,
     queue: wgpu::Queue,
     shader: wgpu::ShaderModule,
@@ -528,7 +527,7 @@ struct DevicePipelines {
     epoch: AtomicU64,
 }
 
-impl DevicePipelines {
+impl DeviceContextInner {
     fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let module = wgpu::ShaderModuleDescriptor {
             label: Some("femtovg"),
@@ -572,10 +571,7 @@ impl DevicePipelines {
 /// WGPU renderer.
 #[derive(Debug)]
 pub struct WGPURenderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-
-    shared: Arc<DevicePipelines>,
+    context: Arc<DeviceContextInner>,
 
     screen_view: [f32; 2],
 
@@ -666,7 +662,7 @@ impl WGPURenderer {
             // would then land over it for good. So the queue copies it into a
             // texture of its own, and the next frame's command buffer copies
             // that into the image after the uploads staged before it.
-            let staging = self.device.create_texture(&wgpu::TextureDescriptor {
+            let staging = self.context.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("femtovg image source"),
                 size: extent,
                 mip_level_count: 1,
@@ -680,7 +676,7 @@ impl WGPURenderer {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
-            self.queue.copy_external_image_to_texture(
+            self.context.queue.copy_external_image_to_texture(
                 &wgpu::CopyExternalImageSourceInfo {
                     source,
                     origin: wgpu::Origin2d::ZERO,
@@ -705,7 +701,7 @@ impl WGPURenderer {
             return Ok(());
         }
         self.submit_pending_copies_of(texture);
-        self.queue.copy_external_image_to_texture(
+        self.context.queue.copy_external_image_to_texture(
             &wgpu::CopyExternalImageSourceInfo {
                 source,
                 origin: wgpu::Origin2d::ZERO,
@@ -733,19 +729,19 @@ impl WGPURenderer {
     /// module, bind group layouts, and render pipeline cache.
     ///
     /// To share those resources across multiple renderers on the same device,
-    /// use [`Self::new_with_shared_resources`].
+    /// use [`Self::new_with_device_context`].
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        let shared = WGPUSharedResources::new(device, queue);
-        Self::new_with_shared_resources(&shared)
+        let context = WGPUDeviceContext::new(device, queue);
+        Self::new_with_device_context(&context)
     }
 
     /// Creates a new renderer sharing the device, queue, compiled shader
     /// module, bind group and pipeline layouts, and render pipeline cache from
-    /// `shared`.
-    pub fn new_with_shared_resources(shared: &WGPUSharedResources) -> Self {
-        let shared = Arc::clone(&shared.0);
-        let device = shared.device.clone();
-        let queue = shared.queue.clone();
+    /// `context`.
+    pub fn new_with_device_context(context: &WGPUDeviceContext) -> Self {
+        let context = Arc::clone(&context.0);
+        let device = &context.device;
+        let queue = &context.queue;
 
         let texture_descriptor = wgpu::TextureDescriptor {
             size: wgpu::Extent3d::default(),
@@ -800,14 +796,12 @@ impl WGPURenderer {
             mapped_at_creation: false,
         });
 
-        Self {
-            memoryless_stencil: device.adapter_info().transient_saves_memory == Some(true),
-            staging_belt: wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES),
-            pending_copies: Vec::new(),
-            device,
-            queue,
+        let memoryless_stencil = device.adapter_info().transient_saves_memory == Some(true);
+        let staging_belt = wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES);
+        let viewport_bind_groups = ViewportBindGroups::new(context.viewport.clone());
 
-            shared: shared.clone(),
+        Self {
+            context,
 
             screen_view: [0.0, 0.0],
 
@@ -818,10 +812,13 @@ impl WGPURenderer {
             vertex_buffer,
             fan_indices: FanIndices::default(),
             fan_index_buffer,
+            staging_belt,
+            pending_copies: Vec::new(),
+            memoryless_stencil,
             screen_stencil: TargetStencil::default(),
             stencil_buffer_for_textures: HashMap::new(),
             shared_stencils: SharedStencils::default(),
-            viewport_bind_groups: ViewportBindGroups::new(shared.viewport.clone()),
+            viewport_bind_groups,
             slicing: None,
             last_frame_slices: Vec::new(),
             mipmaps: None,
@@ -830,12 +827,11 @@ impl WGPURenderer {
         }
     }
 
-    /// Returns an opaque handle to this renderer's device-level shared
-    /// resources, which can be passed to [`Self::new_with_shared_resources`] to
-    /// share compiled shaders, layouts, and cached pipelines with another
-    /// renderer on the same device.
-    pub fn shared_resources(&self) -> WGPUSharedResources {
-        WGPUSharedResources(Arc::clone(&self.shared))
+    /// Returns an opaque handle to this renderer's device context, which can be
+    /// passed to [`Self::new_with_device_context`] to share compiled shaders,
+    /// layouts, and cached pipelines with another renderer on the same device.
+    pub fn device_context(&self) -> WGPUDeviceContext {
+        WGPUDeviceContext(Arc::clone(&self.context))
     }
 
     /// Whether an upload to `image` waits for the next frame's command buffer
@@ -860,11 +856,12 @@ impl WGPURenderer {
     /// Submits every upload staged since the last frame on its own.
     fn submit_pending_copies(&mut self) {
         let mut encoder = self
+            .context
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         self.encode_pending_copies(&mut encoder);
         self.staging_belt.finish_and_recall_on_submit(&encoder);
-        self.queue.submit(Some(encoder.finish()));
+        self.context.queue.submit(Some(encoder.finish()));
     }
 
     /// Copies the uploads staged since the last frame into their images, in
@@ -917,7 +914,7 @@ impl WGPURenderer {
         if texture.mip_level_count() < 2 || !texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
             return;
         }
-        let (device, queue) = (&self.device, &self.queue);
+        let (device, queue) = (&self.context.device, &self.context.queue);
         self.mipmaps
             .get_or_insert_with(|| MipmapGenerator::new(device))
             .generate(device, queue, texture);
@@ -1231,12 +1228,12 @@ impl Renderer for WGPURenderer {
             return None;
         }
         self.flush_count += 1;
-        let epoch = self.shared.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let epoch = self.context.epoch.fetch_add(1, Ordering::Relaxed) + 1;
 
         // The bind groups recorded below hold this buffer, so it cannot grow mid-frame.
         let needed_slots = commands.len() as u64 * UNIFORM_SLOTS_PER_COMMAND;
         grow_buffer(
-            &self.device,
+            &self.context.device,
             &mut self.uniform_buffer,
             needed_slots * self.uniform_stride,
             UNIFORM_BUFFER_LABEL,
@@ -1254,7 +1251,7 @@ impl Renderer for WGPURenderer {
         let vertex_needed =
             (vertex_bytes.len() as u64).div_ceil(wgpu::COPY_BUFFER_ALIGNMENT) * wgpu::COPY_BUFFER_ALIGNMENT;
         grow_buffer(
-            &self.device,
+            &self.context.device,
             &mut self.vertex_buffer,
             vertex_needed,
             VERTEX_BUFFER_LABEL,
@@ -1264,12 +1261,13 @@ impl Renderer for WGPURenderer {
         // before it is submitted cannot overwrite what that one draws with. Sliced, the frame is submitted during
         // the flush and uploads through the queue, ahead of its first slice (see `SubmissionSlicing`).
         let mut encoder = self
+            .context
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         self.encode_pending_copies(&mut encoder);
         if self.slicing.is_some() {
             if !vertex_bytes.is_empty() {
-                self.queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
+                self.context.queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
             }
         } else if let Some(size) = wgpu::BufferSize::new(vertex_bytes.len() as u64) {
             self.staging_belt
@@ -1280,7 +1278,7 @@ impl Renderer for WGPURenderer {
         self.fan_indices.build(&commands);
         let fan_index_bytes: &[u8] = bytemuck::cast_slice(self.fan_indices.indices());
         grow_buffer(
-            &self.device,
+            &self.context.device,
             &mut self.fan_index_buffer,
             fan_index_bytes.len() as u64,
             FAN_INDEX_LABEL,
@@ -1288,7 +1286,9 @@ impl Renderer for WGPURenderer {
         );
         if self.slicing.is_some() {
             if !fan_index_bytes.is_empty() {
-                self.queue.write_buffer(&self.fan_index_buffer, 0, fan_index_bytes);
+                self.context
+                    .queue
+                    .write_buffer(&self.fan_index_buffer, 0, fan_index_bytes);
             }
         } else if let Some(size) = wgpu::BufferSize::new(fan_index_bytes.len() as u64) {
             self.staging_belt
@@ -1326,8 +1326,8 @@ impl Renderer for WGPURenderer {
             },
         };
         let frame = FrameEncoder {
-            device: self.device.clone(),
-            queue: self.queue.clone(),
+            device: self.context.device.clone(),
+            queue: self.context.queue.clone(),
             encoder,
             staging_belt: &mut self.staging_belt,
             uniform_buffer: self.uniform_buffer.clone(),
@@ -1338,7 +1338,7 @@ impl Renderer for WGPURenderer {
             passes: 0,
         };
         let mut render_pass_builder = RenderPassBuilder::new(
-            self.device.clone(),
+            self.context.device.clone(),
             frame,
             output.format,
             self.screen_view,
@@ -1357,11 +1357,10 @@ impl Renderer for WGPURenderer {
         render_pass_builder.set_render_target_screen();
 
         let mut pipeline_and_bindgroup_mapper = CommandToPipelineAndBindGroupMapper::new(
-            self.device.clone(),
             self.empty_texture_view.clone(),
             self.sampler_cache.clone(),
             self.uniform_buffer.clone(),
-            Arc::clone(&self.shared),
+            Arc::clone(&self.context),
             epoch,
         );
 
@@ -1563,7 +1562,7 @@ impl Renderer for WGPURenderer {
         self.viewport_bind_groups.evict(self.flush_count);
         self.shared_stencils.evict(self.flush_count);
         evict_least_recently_used(
-            &mut self.shared.cache.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut self.context.cache.lock().unwrap_or_else(|e| e.into_inner()),
             epoch,
             PIPELINE_CACHE_CAPACITY,
             PIPELINE_RECENT_FLUSHES,
@@ -1575,7 +1574,7 @@ impl Renderer for WGPURenderer {
 
     fn alloc_image(&mut self, info: crate::ImageInfo) -> Result<Self::Image, crate::ErrorKind> {
         Ok(Image {
-            texture: Texture::Internal(self.device.create_texture(&wgpu::TextureDescriptor {
+            texture: Texture::Internal(self.context.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
                     width: info.width() as u32,
@@ -1713,7 +1712,7 @@ impl Renderer for WGPURenderer {
                 let (buffer, offset) = match staged {
                     Some(staged) => staged,
                     None => {
-                        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        let buffer = self.context.device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("femtovg image upload"),
                             size: total,
                             usage: wgpu::BufferUsages::COPY_SRC,
@@ -1744,7 +1743,7 @@ impl Renderer for WGPURenderer {
             target.origin.x = x as _;
             target.origin.y = y as _;
 
-            self.queue.write_texture(
+            self.context.queue.write_texture(
                 target,
                 bytes,
                 wgpu::TexelCopyBufferLayout {
@@ -1771,7 +1770,7 @@ impl Renderer for WGPURenderer {
     }
 
     fn max_texture_size(&self) -> usize {
-        self.device.limits().max_texture_dimension_2d as usize
+        self.context.device.limits().max_texture_dimension_2d as usize
     }
 
     fn transient_image_cost(&self, info: crate::ImageInfo) -> usize {
@@ -3985,12 +3984,11 @@ impl<'a> RenderPassBuilder<'a> {
 }
 
 struct CommandToPipelineAndBindGroupMapper {
-    device: wgpu::Device,
     empty_texture_view: wgpu::TextureView,
     sampler_cache: SamplerCache,
     uniform_buffer: wgpu::Buffer,
     current_uniforms: Option<UniformArray>,
-    shared: Arc<DevicePipelines>,
+    context: Arc<DeviceContextInner>,
 
     current_bind_group_state: Option<BindGroupState>,
     current_bind_group: Option<wgpu::BindGroup>,
@@ -4005,20 +4003,18 @@ struct CommandToPipelineAndBindGroupMapper {
 
 impl CommandToPipelineAndBindGroupMapper {
     fn new(
-        device: wgpu::Device,
         empty_texture_view: wgpu::TextureView,
         sampler_cache: SamplerCache,
         uniform_buffer: wgpu::Buffer,
-        shared: Arc<DevicePipelines>,
+        context: Arc<DeviceContextInner>,
         flush_count: u64,
     ) -> Self {
         Self {
-            device: device.clone(),
             empty_texture_view,
             sampler_cache,
             uniform_buffer,
             current_uniforms: None,
-            shared,
+            context,
             current_bind_group_state: None,
             current_bind_group: None,
             bind_groups: FnvHashMap::default(),
@@ -4091,9 +4087,9 @@ impl CommandToPipelineAndBindGroupMapper {
         if bind_group_changed {
             let bind_group = self.bind_groups.entry(bind_group_state.clone()).or_insert_with(|| {
                 bind_group_state.materialize(
-                    &self.device,
+                    &self.context.device,
                     images,
-                    &self.shared.layouts[usize::from(bind_group_state.clip_mask.is_some())].bind_group,
+                    &self.context.layouts[usize::from(bind_group_state.clip_mask.is_some())].bind_group,
                     &self.empty_texture_view,
                     &self.sampler_cache,
                     &self.uniform_buffer,
@@ -4134,10 +4130,10 @@ impl CommandToPipelineAndBindGroupMapper {
         // An unchanged pipeline was looked up, and stamped with this flush, when it was bound.
         if render_pass_builder.current_pipeline_state.as_ref() != Some(&pipeline_state) {
             let pipeline = {
-                let mut pipeline_cache = self.shared.cache.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pipeline_cache = self.context.cache.lock().unwrap_or_else(|e| e.into_inner());
                 let render_pipeline = pipeline_cache.entry(pipeline_state.clone()).or_insert_with(|| {
-                    let layout = &self.shared.layouts[usize::from(pipeline_state.clip_mask)].pipeline;
-                    let pipeline = pipeline_state.materialize(&self.device, layout, &self.shared.shader);
+                    let layout = &self.context.layouts[usize::from(pipeline_state.clip_mask)].pipeline;
+                    let pipeline = pipeline_state.materialize(&self.context.device, layout, &self.context.shader);
                     CachedPipeline {
                         pipeline,
                         last_used: self.flush_count,
@@ -4184,18 +4180,18 @@ fn blend_factor(factor: BlendFactor) -> wgpu::BlendFactor {
 }
 
 #[cfg(test)]
-mod shared_resources_tests {
+mod device_context_tests {
     use super::*;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn shared_resources_is_send_and_sync() {
+    fn device_context_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<WGPUSharedResources>();
+        assert_send_sync::<WGPUDeviceContext>();
     }
 
     #[test]
-    fn shared_resources_identity_matches_api_intent() {
+    fn device_context_identity_matches_api_intent() {
         let instance = wgpu::Instance::default();
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             return;
@@ -4207,13 +4203,13 @@ mod shared_resources_tests {
             return;
         };
 
-        let shared = WGPUSharedResources::new(device.clone(), queue.clone());
-        let r1 = WGPURenderer::new_with_shared_resources(&shared);
-        let r2 = WGPURenderer::new_with_shared_resources(&r1.shared_resources());
+        let context = WGPUDeviceContext::new(device.clone(), queue.clone());
+        let r1 = WGPURenderer::new_with_device_context(&context);
+        let r2 = WGPURenderer::new_with_device_context(&r1.device_context());
         let r3 = WGPURenderer::new(device, queue);
 
-        assert!(Arc::ptr_eq(&r1.shared, &shared.0));
-        assert!(Arc::ptr_eq(&r1.shared, &r2.shared));
-        assert!(!Arc::ptr_eq(&r1.shared, &r3.shared));
+        assert!(Arc::ptr_eq(&r1.context, &context.0));
+        assert!(Arc::ptr_eq(&r1.context, &r2.context));
+        assert!(!Arc::ptr_eq(&r1.context, &r3.context));
     }
 }
