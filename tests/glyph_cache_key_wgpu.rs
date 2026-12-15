@@ -1,0 +1,296 @@
+//! A glyph from the atlas does not depend on what the canvas drew before. The atlas keys sizes
+//! and stroke widths in tenths of a pixel, so every size in a tenth has to be drawn as the same
+//! image: a draw must match the same draw on a fresh canvas, bit for bit.
+#![cfg(all(feature = "wgpu", feature = "textlayout"))]
+
+use femtovg::{renderer::WGPURenderer, Canvas, Color, FontId, Paint, PositionedGlyph};
+
+mod common;
+use common::{headless_device, render_frames};
+
+#[allow(dead_code)]
+#[path = "../src/text/test_fonts.rs"]
+mod test_fonts;
+
+const W: u32 = 240;
+const H: u32 = 64;
+const ROBOTO: &[u8] = include_bytes!("../examples/assets/RobotoFlex-VariableFont.ttf");
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Face {
+    /// Outlines, from a variable font.
+    Roboto,
+    /// A PNG glyph with strikes at 16, 20, 24 and 32 ppem.
+    Strikes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Fill,
+    Stroke(f32),
+}
+
+/// One glyph run, drawn under `scale` and `rotation`. `size` and `x` are in device pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Draw {
+    face: Face,
+    size: f32,
+    mode: Mode,
+    x: f32,
+    scale: f32,
+    rotation: f32,
+    /// Roboto Flex at its default weight, or at a heavier one.
+    heavy: bool,
+}
+
+struct Fonts {
+    roboto: FontId,
+    strikes: FontId,
+    /// The glyphs of "Hag8" in Roboto Flex.
+    text: Vec<u16>,
+}
+
+fn add_fonts(canvas: &mut Canvas<WGPURenderer>) -> Fonts {
+    Fonts {
+        roboto: canvas.add_font_mem(ROBOTO).unwrap(),
+        strikes: canvas.add_font_mem(&test_fonts::multi_strike_png_glyph_font()).unwrap(),
+        text: {
+            let charmap = swash::FontRef::from_index(ROBOTO, 0).unwrap().charmap();
+            "Hag8".chars().map(|c| charmap.map(c)).collect()
+        },
+    }
+}
+
+fn draw(canvas: &mut Canvas<WGPURenderer>, fonts: &Fonts, d: Draw) {
+    let (font, glyph_ids): (FontId, &[u16]) = match d.face {
+        Face::Roboto => (fonts.roboto, &fonts.text),
+        Face::Strikes => (fonts.strikes, &[0, 0]),
+    };
+    let coords: &[i16] = if d.heavy { &[8192] } else { &[] };
+    // Positions and sizes are given in device pixels and drawn in user space.
+    let glyphs: Vec<_> = glyph_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &glyph_id)| PositionedGlyph {
+            x: (d.x + i as f32 * 36.0) / d.scale,
+            y: 44.0 / d.scale,
+            glyph_id,
+        })
+        .collect();
+    let mut paint = Paint::color(Color::rgb(0x22, 0x22, 0x22)).with_font_size(d.size / d.scale);
+    canvas.save();
+    canvas.translate(W as f32 / 2.0, H as f32 / 2.0);
+    canvas.rotate(d.rotation);
+    canvas.translate(-(W as f32) / 2.0, -(H as f32) / 2.0);
+    canvas.scale(d.scale, d.scale);
+    match d.mode {
+        Mode::Fill => canvas.fill_glyph_run(font, coords, glyphs, &paint).unwrap(),
+        Mode::Stroke(width) => {
+            paint.set_line_width(width / d.scale);
+            canvas.stroke_glyph_run(font, coords, glyphs, &paint).unwrap();
+        }
+    }
+    canvas.restore();
+}
+
+/// Draws `draws` on one canvas, one frame each, and returns the frames.
+fn draw_in_turn(device: &wgpu::Device, queue: &wgpu::Queue, draws: &[Draw]) -> Vec<Vec<u8>> {
+    let mut fonts = None;
+    render_frames(device, queue, W, H, Color::white(), draws.len(), |canvas, frame| {
+        let fonts = fonts.get_or_insert_with(|| add_fonts(canvas));
+        draw(canvas, fonts, draws[frame]);
+    })
+}
+
+/// How many pixels of `a` and `b` differ, and by up to how much.
+fn difference(a: &[u8], b: &[u8]) -> (usize, u8) {
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .fold((0, 0), |(n, max), (p, q)| {
+            let d = p.iter().zip(q).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            (n + usize::from(d > 0), max.max(d))
+        })
+}
+
+/// How the last of `draws`, drawn after the others, differs from it on a fresh canvas.
+fn history_difference(device: &wgpu::Device, queue: &wgpu::Queue, draws: &[Draw]) -> (usize, u8) {
+    let frames = draw_in_turn(device, queue, draws);
+    let fresh = draw_in_turn(device, queue, &draws[draws.len() - 1..]);
+    difference(frames.last().unwrap(), &fresh[0])
+}
+
+/// Sizes and widths in one tenth of a pixel, which used to share an atlas entry with the first
+/// of them drawn; f32 noise on a whole size, which picked the next strike up; and a stroke
+/// width whose half rounds up to a different cell margin.
+#[test]
+fn a_glyph_does_not_depend_on_the_size_drawn_before_it_in_the_same_tenth() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let at = |face, size, mode, scale| Draw {
+        face,
+        size,
+        mode,
+        x: 10.0,
+        scale,
+        rotation: 0.0,
+        heavy: false,
+    };
+    let cases = [
+        // Outlines, unscaled and through the scale-baked atlas.
+        (
+            at(Face::Roboto, 20.0, Mode::Fill, 1.0),
+            at(Face::Roboto, 20.04, Mode::Fill, 1.0),
+        ),
+        (
+            at(Face::Roboto, 20.04, Mode::Fill, 1.0),
+            at(Face::Roboto, 20.0, Mode::Fill, 1.0),
+        ),
+        (
+            at(Face::Roboto, 13.0, Mode::Fill, 1.25),
+            at(Face::Roboto, 13.04, Mode::Fill, 1.25),
+        ),
+        // A stroke width of 2 has a 1 px margin, one of 2.04 a 2 px margin.
+        (
+            at(Face::Roboto, 24.0, Mode::Stroke(2.0), 1.0),
+            at(Face::Roboto, 24.0, Mode::Stroke(2.04), 1.0),
+        ),
+        (
+            at(Face::Roboto, 24.0, Mode::Stroke(1.0), 1.0),
+            at(Face::Roboto, 24.0, Mode::Stroke(1.04), 1.0),
+        ),
+        // A whole size and the same size with f32 noise above it.
+        (
+            at(Face::Strikes, 20.0, Mode::Fill, 1.0),
+            at(Face::Strikes, 20.000002, Mode::Fill, 1.0),
+        ),
+        (
+            at(Face::Strikes, 20.000002, Mode::Fill, 1.0),
+            at(Face::Strikes, 20.0, Mode::Fill, 1.0),
+        ),
+        (
+            at(Face::Strikes, 19.96, Mode::Fill, 1.0),
+            at(Face::Strikes, 20.04, Mode::Fill, 1.0),
+        ),
+    ];
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|&(first, second)| {
+            let (differing, max) = history_difference(&device, &queue, &[first, second]);
+            (differing > 0).then(|| {
+                format!("{second:?} after {first:?} differs from a fresh canvas in {differing} px, by up to {max}/255")
+            })
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A small linear congruential generator, so the sequences are the same on every run.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.next() as usize % items.len()]
+    }
+
+    fn one_in(&mut self, n: u64) -> bool {
+        self.next() % n == 0
+    }
+}
+
+/// A random draw to vary. Sizes are whole and half sizes, at the strikes' ppem and between them;
+/// every scale is a multiple of 1/32, as the scale-baked atlas uses it.
+fn random_theme(rng: &mut Lcg) -> Draw {
+    let face = if rng.one_in(3) { Face::Strikes } else { Face::Roboto };
+    let mode = if face == Face::Roboto && rng.one_in(3) {
+        Mode::Stroke(rng.pick(&[0.5, 1.0, 1.5, 2.0, 3.0]))
+    } else {
+        Mode::Fill
+    };
+    Draw {
+        face,
+        size: rng.pick(&[8.0, 12.0, 13.5, 16.0, 19.5, 20.0, 22.0, 24.0, 28.0, 32.0]),
+        mode,
+        x: 10.0 + rng.pick(&[0.0, 0.125, 0.25, 0.5, 0.75]),
+        scale: rng.pick(&[1.0, 1.0, 1.25, 0.5, 0.75, 1.5, 33.0 / 32.0]),
+        // Mostly the atlas; now and then a rotation, which draws outlines directly and bitmap
+        // glyphs from the per-frame atlas.
+        rotation: if rng.one_in(8) { 0.2 } else { 0.0 },
+        heavy: rng.one_in(4),
+    }
+}
+
+/// `theme` moved by less than its keys tell apart: sizes and widths inside one tenth, on both
+/// sides of the half-tenth where a key rounds, or by f32 noise; x inside one subpixel step; or
+/// the same device size through another scale, which adds the noise of dividing by the scale
+/// and multiplying by it again.
+fn vary(rng: &mut Lcg, theme: Draw) -> Draw {
+    let mut draw = theme;
+    draw.size += rng.pick(&[0.0, 2e-6, -2e-6, 0.01, -0.01, 0.04, -0.04, 0.049, -0.049, 0.051, 0.09]);
+    if let Mode::Stroke(width) = theme.mode {
+        draw.mode = Mode::Stroke(width + rng.pick(&[0.0, 2e-6, -2e-6, 0.01, 0.04, -0.04, 0.049, 0.051]));
+    }
+    draw.x += rng.pick(&[0.0, 1e-4, 0.01, -0.01]);
+    if rng.one_in(4) {
+        draw.scale = rng.pick(&[1.0, 1.25, 0.75, 1.5, 33.0 / 32.0]);
+    }
+    draw
+}
+
+/// Random sequences of glyph runs on one canvas: each run matches itself drawn on a fresh
+/// canvas. On a failure, the history is shrunk to the draws it needs and printed with the seed.
+#[test]
+fn random_glyph_runs_match_a_fresh_canvas() {
+    // FEMTOVG_FUZZ_SEED explores other sequences.
+    let seed = std::env::var("FEMTOVG_FUZZ_SEED").map_or(0x61f7_c0de_5eed_0002, |seed| seed.parse().unwrap());
+    const SEQUENCES: usize = 20;
+    const DRAWS: usize = 6;
+
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let mut rng = Lcg(seed);
+    for sequence in 0..SEQUENCES {
+        // Variations of two themes, so that later draws hit the entries of earlier ones.
+        let themes = [random_theme(&mut rng), random_theme(&mut rng)];
+        let draws: Vec<Draw> = (0..DRAWS)
+            .map(|_| {
+                let theme = rng.pick(&themes);
+                vary(&mut rng, theme)
+            })
+            .collect();
+        let frames = draw_in_turn(&device, &queue, &draws);
+        for (index, (draw, frame)) in draws.iter().zip(&frames).enumerate() {
+            let fresh = draw_in_turn(&device, &queue, &[*draw]);
+            let (differing, _) = difference(frame, &fresh[0]);
+            if differing == 0 {
+                continue;
+            }
+            // Drop each earlier draw that the difference does not need.
+            let mut history = draws[..=index].to_vec();
+            let mut i = 0;
+            while i + 1 < history.len() {
+                let mut shorter = history.clone();
+                shorter.remove(i);
+                if history_difference(&device, &queue, &shorter).0 > 0 {
+                    history = shorter;
+                } else {
+                    i += 1;
+                }
+            }
+            let (differing, max) = history_difference(&device, &queue, &history);
+            panic!(
+                "seed {seed}, sequence {sequence}, draw {index}: the last draw of\n{history:#?}\n\
+                 differs from a fresh canvas in {differing} px, by up to {max}/255"
+            );
+        }
+    }
+}

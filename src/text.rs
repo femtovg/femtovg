@@ -112,13 +112,24 @@ pub struct RenderedGlyphId {
     foreground: Option<[u8; 3]>,
 }
 
+/// A glyph size or stroke width as the atlas keys it: in tenths of a pixel, rounded. NaN,
+/// negative and -0 values are 0.
+fn atlas_tenths(value: f32) -> u32 {
+    let tenths = (value * 10.0).round();
+    if tenths > 0.0 {
+        tenths as u32
+    } else {
+        0
+    }
+}
+
 impl RenderedGlyphId {
     #[allow(clippy::too_many_arguments)]
     fn new(
         glyph_index: u16,
         font_id: FontId,
-        font_size: f32,
-        line_width: f32,
+        size: u32,
+        line_width: u32,
         mode: RenderMode,
         subpixel_location: i8,
         normalized_coords: &[i16],
@@ -130,8 +141,8 @@ impl RenderedGlyphId {
         Self {
             glyph_index,
             font_id,
-            size: (font_size * 10.0).trunc() as u32,
-            line_width: (line_width * 10.0).trunc() as u32,
+            size,
+            line_width,
             render_mode: mode,
             subpixel_location,
             variation_hash: hasher.finish(),
@@ -581,6 +592,22 @@ impl GlyphAtlas {
         normalized_coords: &[i16],
         foreground: Option<[u8; 3]>,
     ) -> Result<GlyphDrawCommands, ErrorKind> {
+        // The atlas never evicts, so it keys sizes and widths in tenths of a pixel. Every glyph is
+        // rasterized and placed at the size and width of its key: a key then stands for one image,
+        // whichever size in its tenth was drawn first. A fill ignores the width.
+        let size_key = atlas_tenths(font_size);
+        let width_key = if mode == RenderMode::Stroke {
+            atlas_tenths(line_width)
+        } else {
+            0
+        };
+        // Under 0.05 px a glyph covers less than 1/255 of a pixel.
+        if size_key == 0 {
+            return Ok(GlyphDrawCommands::default());
+        }
+        let font_size = size_key as f32 / 10.0;
+        let line_width = width_key as f32 / 10.0;
+
         let mut alpha_cmd_map = FnvHashMap::default();
         let mut color_cmd_map = FnvHashMap::default();
 
@@ -608,8 +635,8 @@ impl GlyphAtlas {
             let id = RenderedGlyphId::new(
                 glyph.glyph_id,
                 font_id,
-                font_size,
-                line_width,
+                size_key,
+                width_key,
                 mode,
                 subpixel_location,
                 normalized_coords,

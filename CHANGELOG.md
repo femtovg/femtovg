@@ -33,6 +33,13 @@ All notable changes to this project will be documented in this file.
 
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
+- Text drawn from the glyph atlas no longer depends on the text drawn before it.
+  The atlas keys font sizes and stroke widths in tenths of a pixel, but drew each
+  glyph at the size and width of the first draw in its tenth, so a later size in
+  that tenth was drawn at the first one's size, and a stroke width whose half
+  rounds up differently was drawn 1 px off. Glyphs are now drawn at the size and
+  width of their key, rounded to the nearest tenth: at most 0.05 px from the size
+  asked for, which a size that is a whole number of tenths matches exactly.
 
 ### Fixed
 
