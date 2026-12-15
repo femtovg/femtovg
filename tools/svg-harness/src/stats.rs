@@ -19,6 +19,8 @@ pub struct Counters {
     pub text_errors: usize,
     pub fills: usize,
     pub strokes: usize,
+    /// Waits for the GPU the wgpu renderer made because a frame's render passes passed the transient budget.
+    pub pass_waits: usize,
 }
 
 /// One line of JSON, built field by field.
@@ -73,6 +75,7 @@ impl Counters {
             ("text_errors", self.text_errors),
             ("fills", self.fills),
             ("strokes", self.strokes),
+            ("pass_waits", self.pass_waits),
         ];
         for (key, value) in fields {
             json.int(key, value as u64);
