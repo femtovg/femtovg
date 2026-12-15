@@ -73,12 +73,18 @@ const UNIFORM_SLOTS_PER_COMMAND: u64 = 2;
 /// Driver memory a render pass holds until its submission completes, charged
 /// against the transient image budget (see `PassMemory`). Measured as the
 /// growth of the process's graphics memory with a frame's passes, 71 to 1,465
-/// passes of blurred layers at 1080p: Metal 2.4 MiB a pass on an M4 Max and
-/// 2.8 MiB on an iPhone 12 (A14); Vulkan 0.40 MiB on an Adreno 740, 0.14 MiB on
-/// a Mali-G52 and 0.10 MiB on an Adreno 540. Each constant is above the
-/// largest measured on its API; a backend not measured is charged Metal's.
+/// passes of blurred layers at 1080p: 2.4 MiB a pass on an M4 Max and 2.8 MiB
+/// on an iPhone 12 (A14), released when the submission completes. A backend
+/// not measured is charged as Metal is.
+///
+/// Vulkan is not bounded this way. Its drivers keep 0.10 to 0.40 MiB a pass
+/// (Adreno 540, Mali-G52, Adreno 740) in the command pool of the encoder that
+/// recorded it, and wgpu-hal resets pools without releasing their memory, so
+/// each pooled encoder keeps the most it ever recorded: slicing a frame
+/// spread that over more encoders. A 1,465-pass frame went from 0.61 to
+/// 1.65 GB on an Adreno 740 when sliced, and ran 5.7 times slower in the
+/// kernel's GPU address allocator.
 const METAL_PASS_BYTES: u64 = 3 << 20;
-const VULKAN_PASS_BYTES: u64 = 1 << 19;
 
 /// Submits each frame in slices of render passes instead of one command
 /// buffer holding every pass; see [`WGPURenderer::set_submission_slicing`].
@@ -1811,7 +1817,7 @@ struct PassMemory {
 impl PassMemory {
     fn for_backend(backend: wgpu::Backend, budget: usize) -> Self {
         let per_pass = match backend {
-            wgpu::Backend::Vulkan => VULKAN_PASS_BYTES,
+            wgpu::Backend::Vulkan => 0,
             _ => METAL_PASS_BYTES,
         };
         Self {

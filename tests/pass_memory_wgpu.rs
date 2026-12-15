@@ -66,7 +66,12 @@ fn a_frame_past_the_pass_budget_is_submitted_in_slices_and_draws_the_same() {
     // Room for the stores and filter images, not for the passes' driver
     // memory on any backend: a few dozen passes at most.
     let (bounded, slices, waits) = blurred_squares(&device, &queue, 60, 24 << 20);
-    assert!(waits > 0 && slices.len() > 1, "{waits} waits, slices {slices:?}");
+    if device.adapter_info().backend == wgpu::Backend::Vulkan {
+        // Vulkan keeps a pass's memory in its encoder's pool: not bounded.
+        assert_eq!((slices.len(), waits), (1, 0));
+    } else {
+        assert!(waits > 0 && slices.len() > 1, "{waits} waits, slices {slices:?}");
+    }
     let worst = whole
         .iter()
         .zip(&bounded)

@@ -41,10 +41,10 @@ All notable changes to this project will be documented in this file.
 - OpenGL: a frame of many layers no longer holds a store's worth of driver memory
   for every layer on deferred (tiled) GPUs. The renderer finishes the queued
   passes once their targets pass the transient image budget: 100 blurred layers
-  at 1080p held 0.7 GB on a Mali-G52. wgpu does the same for the memory the
-  driver keeps for each render pass (about 2.4 MiB on Metal): a frame whose
-  passes pass the budget is submitted in slices, each once the GPU has finished
-  the one before. 1,465 passes held 4 GB on an M4; they now hold 1 GB.
+  at 1080p held 0.7 GB on a Mali-G52. wgpu on Metal does the same for the memory
+  the driver keeps for each render pass (about 2.4 MiB): a frame whose passes
+  pass the budget is submitted in slices, each once the GPU has finished the
+  one before. 1,465 passes held 4 GB on an M4; they now hold 1 GB.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 
