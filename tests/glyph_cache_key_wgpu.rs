@@ -1,5 +1,5 @@
 //! A glyph from the atlas does not depend on what the canvas drew before. The atlas keys sizes
-//! and stroke widths in tenths of a pixel, so every size in a tenth has to be drawn as the same
+//! and stroke widths in 64ths of a pixel, so every size in a 64th has to be drawn as the same
 //! image: a draw must match the same draw on a fresh canvas, bit for bit.
 #![cfg(all(feature = "wgpu", feature = "textlayout"))]
 
@@ -163,6 +163,11 @@ fn a_glyph_does_not_depend_on_the_glyphs_drawn_before_it() {
             at(Face::Roboto, 13.0, Mode::Fill, 1.25),
             at(Face::Roboto, 13.04, Mode::Fill, 1.25),
         ),
+        // Inside one 64th, on both sides of where the key rounds.
+        (
+            at(Face::Roboto, 20.0078, Mode::Fill, 1.0),
+            at(Face::Roboto, 19.993, Mode::Fill, 1.0),
+        ),
         // A stroke width of 2 has a 1 px margin, one of 2.04 a 2 px margin.
         (
             at(Face::Roboto, 24.0, Mode::Stroke(2.0), 1.0),
@@ -261,16 +266,19 @@ fn random_theme(rng: &mut Lcg) -> Draw {
     }
 }
 
-/// `theme` moved by less than its keys tell apart: sizes and widths inside one tenth, on both
-/// sides of the half-tenth where a key rounds, or by f32 noise; x inside one subpixel step; or
+/// `theme` moved by less than its keys tell apart, or by little more: sizes and widths inside one
+/// 64th or one tenth (the step the atlas used to key them in), on both sides of the half-step
+/// where a key rounds, or by f32 noise; x inside one subpixel step; or
 /// the same device size through another scale, which adds the noise of dividing by the scale
 /// and multiplying by it again; the canvas's device pixel ratio changed; or the fonts added
 /// again, which puts the glyphs in new atlas cells.
 fn vary(rng: &mut Lcg, theme: Draw) -> Draw {
     let mut draw = theme;
-    draw.size += rng.pick(&[0.0, 2e-6, -2e-6, 0.01, -0.01, 0.04, -0.04, 0.049, -0.049, 0.051, 0.09]);
+    draw.size += rng.pick(&[
+        0.0, 2e-6, -2e-6, 0.005, 0.0078, -0.0078, 0.008, 0.01, -0.01, 0.04, -0.04, 0.049, -0.049, 0.051, 0.09,
+    ]);
     if let Mode::Stroke(width) = theme.mode {
-        draw.mode = Mode::Stroke(width + rng.pick(&[0.0, 2e-6, -2e-6, 0.01, 0.04, -0.04, 0.049, 0.051]));
+        draw.mode = Mode::Stroke(width + rng.pick(&[0.0, 2e-6, -2e-6, 0.0078, 0.008, 0.01, 0.04, -0.04, 0.049, 0.051]));
     }
     draw.x += rng.pick(&[0.0, 1e-4, 0.01, -0.01]);
     if rng.one_in(4) {

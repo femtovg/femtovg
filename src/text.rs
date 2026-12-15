@@ -123,12 +123,17 @@ fn run_hash(normalized_coords: &[i16], device_px_ratio: f32) -> u64 {
     hasher.finish()
 }
 
-/// A glyph size or stroke width as the atlas keys it: in tenths of a pixel, rounded. NaN,
-/// negative and -0 values are 0.
-fn atlas_tenths(value: f32) -> u32 {
-    let tenths = (value * 10.0).round();
-    if tenths > 0.0 {
-        tenths as u32
+/// The atlas keys glyph sizes and stroke widths in 64ths of a pixel, the 26.6 fixed point that
+/// FreeType takes char sizes in: a glyph is drawn at most 1/128 px from its size, and the atlas,
+/// which never evicts, holds at most 64 sizes of a glyph per pixel of size.
+const ATLAS_STEPS_PER_PX: f32 = 64.0;
+
+/// A glyph size or stroke width as the atlas keys it: in steps of 1/ATLAS_STEPS_PER_PX px,
+/// rounded. NaN, negative and -0 values are 0.
+fn atlas_steps(value: f32) -> u32 {
+    let steps = (value * ATLAS_STEPS_PER_PX).round();
+    if steps > 0.0 {
+        steps as u32
     } else {
         0
     }
@@ -616,21 +621,21 @@ impl GlyphAtlas {
         normalized_coords: &[i16],
         foreground: Option<[u8; 3]>,
     ) -> Result<GlyphDrawCommands, ErrorKind> {
-        // The atlas never evicts, so it keys sizes and widths in tenths of a pixel. Every glyph is
-        // rasterized and placed at the size and width of its key: a key then stands for one image,
-        // whichever size in its tenth was drawn first. A fill ignores the width.
-        let size_key = atlas_tenths(font_size);
+        // The atlas never evicts, so it keys sizes and widths in steps. Every glyph is rasterized
+        // and placed at the size and width of its key: a key then stands for one image, whichever
+        // size in its step was drawn first. A fill ignores the width.
+        let size_key = atlas_steps(font_size);
         let width_key = if mode == RenderMode::Stroke {
-            atlas_tenths(line_width)
+            atlas_steps(line_width)
         } else {
             0
         };
-        // Under 0.05 px a glyph covers less than 1/255 of a pixel.
+        // Under half a step a glyph covers less than 1/255 of a pixel.
         if size_key == 0 {
             return Ok(GlyphDrawCommands::default());
         }
-        let font_size = size_key as f32 / 10.0;
-        let line_width = width_key as f32 / 10.0;
+        let font_size = size_key as f32 / ATLAS_STEPS_PER_PX;
+        let line_width = width_key as f32 / ATLAS_STEPS_PER_PX;
         let run_hash = run_hash(normalized_coords, canvas.device_px_ratio);
 
         let mut alpha_cmd_map = FnvHashMap::default();

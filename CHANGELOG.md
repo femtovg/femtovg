@@ -34,15 +34,17 @@ All notable changes to this project will be documented in this file.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 - Text drawn from the glyph atlas no longer depends on the text drawn before it.
-  The atlas keys font sizes and stroke widths in tenths of a pixel, but drew each
+  The atlas keyed font sizes and stroke widths in tenths of a pixel, but drew each
   glyph at the size and width of the first draw in its tenth, so a later size in
   that tenth was drawn at the first one's size, and a stroke width whose half
-  rounds up differently was drawn 1 px off. Glyphs are now drawn at the size and
-  width of their key, rounded to the nearest tenth: at most 0.05 px from the size
-  asked for, which a size that is a whole number of tenths matches exactly.
+  rounds up differently was drawn 1 px off. Sizes and widths are now keyed in
+  64ths of a pixel, as FreeType takes char sizes, and each glyph is drawn at the
+  size and width of its key: at most 1/128 px from the size asked for.
   Glyph masks drawn as paths (strokes, and fills without `swash`) are also keyed
   on the device pixel ratio, which sets the tolerances they are flattened with:
   after `set_size` changed it, masks flattened for the old ratio were reused.
+  Such a mask is also drawn relative to its atlas cell, so it no longer changes
+  by a sample at an edge with where in the atlas its cell is.
 
 ### Fixed
 
