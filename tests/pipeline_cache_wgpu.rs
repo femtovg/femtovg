@@ -242,3 +242,74 @@ fn unshared_renderers_keep_independent_layouts_and_pipelines() {
         "two unshared renderers should keep independent pipeline caches"
     );
 }
+
+/// Concurrent flushes across threads sharing a [`WGPUDeviceContext`] compile
+/// disjoint pipeline states in parallel and deduplicate shared ones.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn device_context_concurrent_flushes_share_pipelines_across_threads() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let factors = [
+        BlendFactor::One,
+        BlendFactor::OneMinusSrcAlpha,
+        BlendFactor::Zero,
+        BlendFactor::SrcColor,
+        BlendFactor::OneMinusSrcColor,
+        BlendFactor::DstColor,
+        BlendFactor::OneMinusDstColor,
+        BlendFactor::SrcAlpha,
+        BlendFactor::DstAlpha,
+        BlendFactor::OneMinusDstAlpha,
+    ];
+    let context = WGPUDeviceContext::new(device.clone(), queue.clone());
+    let barrier = std::sync::Barrier::new(2);
+
+    // Thread 0 draws blend states 0..10; thread 1 draws 5..15 (5 shared, 10 disjoint = 15 unique).
+    let ranges = [0usize..10, 5..15];
+    let command_buffers: Vec<wgpu::CommandBuffer> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .into_iter()
+            .map(|range| {
+                let context = context.clone();
+                let target = target(&device);
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut canvas = Canvas::new(WGPURenderer::new_with_device_context(&context)).expect("canvas");
+                    canvas.set_size(SIZE, SIZE, 1.0);
+                    let red = Paint::color(Color::rgb(255, 0, 0)).with_anti_alias(false);
+                    for i in range {
+                        canvas.global_composite_blend_func_separate(
+                            factors[i % 10],
+                            factors[i / 10],
+                            BlendFactor::One,
+                            BlendFactor::OneMinusSrcAlpha,
+                        );
+                        canvas.fill_path(&rect(), &red);
+                    }
+                    barrier.wait();
+                    canvas
+                        .flush_to_output(&target)
+                        .expect("flush_to_output produced no command buffer")
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("thread panicked"))
+            .collect()
+    });
+
+    queue.submit(command_buffers);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("device poll failed");
+
+    let live = device.get_internal_counters().hal.render_pipelines.read();
+    assert_eq!(
+        live, 15,
+        "concurrent flushes should share the 5 overlapping pipelines and keep 15 unique pipelines total"
+    );
+    drop(context);
+}

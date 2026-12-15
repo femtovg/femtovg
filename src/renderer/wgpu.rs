@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fnv::FnvHashMap;
 use rgb::bytemuck;
@@ -395,9 +395,55 @@ const PIPELINE_CACHE_CAPACITY: usize = 512;
 const PIPELINE_RECENT_FLUSHES: u64 = 64;
 
 #[derive(Debug)]
-struct CachedPipeline {
-    pipeline: wgpu::RenderPipeline,
+struct CachedPipeline<P = wgpu::RenderPipeline> {
+    pipeline: Arc<OnceLock<P>>,
     last_used: u64,
+}
+
+/// Returns the cache slot for `key`, updating `last_used` monotonically without
+/// holding the cache lock across pipeline compilation.
+fn pipeline_cache_entry<K: Clone + Eq + std::hash::Hash, P>(
+    cache: &Mutex<HashMap<K, CachedPipeline<P>>>,
+    key: &K,
+    epoch: u64,
+) -> Arc<OnceLock<P>> {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cache.get_mut(key) {
+        entry.last_used = entry.last_used.max(epoch);
+        return Arc::clone(&entry.pipeline);
+    }
+    let pipeline = Arc::new(OnceLock::new());
+    cache.insert(
+        key.clone(),
+        CachedPipeline {
+            pipeline: Arc::clone(&pipeline),
+            last_used: epoch,
+        },
+    );
+    pipeline
+}
+
+/// Evicts the least recently used cached pipelines past `PIPELINE_CACHE_CAPACITY`,
+/// preserving entries whose compilation is still in flight on another thread.
+fn evict_cached_pipelines<K: Clone + Eq + std::hash::Hash, P>(
+    cache: &Mutex<HashMap<K, CachedPipeline<P>>>,
+    epoch: u64,
+) {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    evict_least_recently_used(
+        &mut cache,
+        epoch,
+        PIPELINE_CACHE_CAPACITY,
+        PIPELINE_RECENT_FLUSHES,
+        |cached_pipeline| {
+            // Keep entries whose compilation is still in flight on another thread.
+            if cached_pipeline.pipeline.get().is_none() && Arc::strong_count(&cached_pipeline.pipeline) > 1 {
+                epoch
+            } else {
+                cached_pipeline.last_used
+            }
+        },
+    );
 }
 
 /// Evicts the entries whose `last_used` flush is oldest until at most `capacity` remain, but none used within the
@@ -426,8 +472,12 @@ fn evict_least_recently_used<K: Clone + Eq + std::hash::Hash, V>(
 
 #[cfg(test)]
 mod pipeline_eviction_tests {
-    use super::{evict_least_recently_used, PIPELINE_CACHE_CAPACITY, PIPELINE_RECENT_FLUSHES};
+    use super::{
+        evict_cached_pipelines, evict_least_recently_used, pipeline_cache_entry, CachedPipeline,
+        PIPELINE_CACHE_CAPACITY, PIPELINE_RECENT_FLUSHES,
+    };
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     /// Up to capacity a flush evicts nothing, one past it evicts the pipeline used longest ago, and a flush never
     /// evicts a pipeline used within the last `PIPELINE_RECENT_FLUSHES` flushes.
@@ -491,6 +541,176 @@ mod pipeline_eviction_tests {
             !cache.contains_key(&1),
             "pipeline 1, used {} flushes ago, was kept",
             PIPELINE_RECENT_FLUSHES + 1
+        );
+    }
+
+    /// Compiling one key via `OnceLock::get_or_init` does not hold the cache
+    /// mutex, so another thread can look up and compile a different key while
+    /// the first compilation is still in progress.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pipeline_cache_does_not_hold_lock_while_compiling() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache: Arc<Mutex<HashMap<usize, CachedPipeline<usize>>>> = Arc::default();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let cache_bg = Arc::clone(&cache);
+        let worker = std::thread::spawn(move || {
+            let cell = pipeline_cache_entry(&cache_bg, &1, 1);
+            let value = *cell.get_or_init(|| {
+                entered_tx.send(()).expect("signal entered");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("worker timed out waiting for main thread; mutex held during compile?");
+                101
+            });
+            (cell, value)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker never entered compilation");
+
+        // Key 2 must be obtainable and compilable while key 1 is still mid-compile.
+        let cell_b = pipeline_cache_entry(&cache, &2, 2);
+        assert_eq!(*cell_b.get_or_init(|| 202), 202);
+
+        release_tx.send(()).expect("release worker");
+        let (cell_a, value_a) = worker.join().expect("worker panicked");
+        assert_eq!(value_a, 101);
+
+        // Subsequent lookups hit the exact same `OnceLock` slot without recompiling.
+        let cell_a_again = pipeline_cache_entry(&cache, &1, 3);
+        assert!(Arc::ptr_eq(&cell_a, &cell_a_again));
+        assert_eq!(cell_a_again.get(), Some(&101));
+    }
+
+    /// Two threads missing on the same key concurrently share one `OnceLock`
+    /// slot and compile the pipeline only once.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_miss_on_same_key_compiles_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache: Arc<Mutex<HashMap<usize, CachedPipeline<usize>>>> = Arc::default();
+        let inits = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let cache_a = Arc::clone(&cache);
+        let inits_a = Arc::clone(&inits);
+        let t1 = std::thread::spawn(move || {
+            let cell = pipeline_cache_entry(&cache_a, &7, 1);
+            let value = *cell.get_or_init(|| {
+                inits_a.fetch_add(1, Ordering::SeqCst);
+                entered_tx.send(()).expect("signal entered");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("t1 timed out waiting to finish init");
+                777
+            });
+            (cell, value)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t1 never entered compilation");
+
+        let cache_b = Arc::clone(&cache);
+        let inits_b = Arc::clone(&inits);
+        let t2 = std::thread::spawn(move || {
+            let cell = pipeline_cache_entry(&cache_b, &7, 2);
+            acquired_tx.send(()).expect("signal t2 acquired cell");
+            let value = *cell.get_or_init(|| {
+                inits_b.fetch_add(1, Ordering::SeqCst);
+                999
+            });
+            (cell, value)
+        });
+
+        acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t2 blocked acquiring cache entry");
+        release_tx.send(()).expect("release t1");
+
+        let (cell_1, val_1) = t1.join().expect("t1 panicked");
+        let (cell_2, val_2) = t2.join().expect("t2 panicked");
+        assert!(Arc::ptr_eq(&cell_1, &cell_2));
+        assert_eq!(val_1, 777);
+        assert_eq!(val_2, 777);
+        assert_eq!(inits.load(Ordering::SeqCst), 1);
+    }
+
+    /// Looking up a cached pipeline with an older flush epoch (e.g. from a
+    /// concurrent slower flush) must not roll `last_used` backwards and cause
+    /// premature eviction.
+    #[test]
+    fn pipeline_cache_last_used_is_monotonic() {
+        let cache: Mutex<HashMap<usize, CachedPipeline<usize>>> = Mutex::default();
+        let current_epoch = PIPELINE_RECENT_FLUSHES + 20;
+
+        // Key 0 is genuinely stale at epoch 12; every other key is recent at `current_epoch`.
+        let stale = pipeline_cache_entry(&cache, &0, 12);
+        stale.get_or_init(|| 0);
+        for key in 1..=PIPELINE_CACHE_CAPACITY {
+            let cell = pipeline_cache_entry(&cache, &key, current_epoch);
+            cell.get_or_init(|| key);
+        }
+
+        // An older concurrent flush (epoch 10 < stale key 0's epoch 12) touches key 1.
+        // Without monotonic `max`, key 1 would look older than key 0 and be evicted instead.
+        let cell_recent = pipeline_cache_entry(&cache, &1, current_epoch);
+        let cell_older = pipeline_cache_entry(&cache, &1, 10);
+        assert!(Arc::ptr_eq(&cell_recent, &cell_older));
+        assert_eq!(
+            cache.lock().unwrap()[&1].last_used,
+            current_epoch,
+            "older flush epoch must not roll last_used backwards"
+        );
+
+        evict_cached_pipelines(&cache, current_epoch);
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.len(), PIPELINE_CACHE_CAPACITY);
+        assert!(
+            guard.contains_key(&1),
+            "recently used pipeline was evicted after an older flush touched it"
+        );
+        assert!(!guard.contains_key(&0), "genuinely stale pipeline was not evicted");
+    }
+
+    /// Eviction must not drop an entry whose compilation is still in flight on
+    /// another thread, while still allowing an abandoned uninitialized slot
+    /// (e.g. after a panic) to be reclaimed.
+    #[test]
+    fn eviction_preserves_in_flight_compilation_and_reclaims_abandoned_slot() {
+        let cache: Mutex<HashMap<usize, CachedPipeline<usize>>> = Mutex::default();
+        let current_epoch = PIPELINE_RECENT_FLUSHES + 20;
+
+        for key in 0..PIPELINE_CACHE_CAPACITY {
+            let cell = pipeline_cache_entry(&cache, &key, current_epoch);
+            cell.get_or_init(|| key);
+        }
+
+        // Key `usize::MAX` was started by an old flush and is still uninitialized while held.
+        let in_flight = pipeline_cache_entry(&cache, &usize::MAX, 1);
+        evict_cached_pipelines(&cache, current_epoch);
+        assert!(
+            cache.lock().unwrap().contains_key(&usize::MAX),
+            "in-flight compilation was evicted while still held"
+        );
+
+        // Once the caller drops its handle without initializing (e.g. panic unwind), it can be evicted.
+        drop(in_flight);
+        evict_cached_pipelines(&cache, current_epoch);
+        assert!(
+            !cache.lock().unwrap().contains_key(&usize::MAX),
+            "abandoned uninitialized slot was not reclaimed"
         );
     }
 }
@@ -1561,13 +1781,7 @@ impl Renderer for WGPURenderer {
 
         self.viewport_bind_groups.evict(self.flush_count);
         self.shared_stencils.evict(self.flush_count);
-        evict_least_recently_used(
-            &mut self.context.cache.lock().unwrap_or_else(|e| e.into_inner()),
-            epoch,
-            PIPELINE_CACHE_CAPACITY,
-            PIPELINE_RECENT_FLUSHES,
-            |cached_pipeline| cached_pipeline.last_used,
-        );
+        evict_cached_pipelines(&self.context.cache, epoch);
 
         Some(command_buffer)
     }
@@ -3998,7 +4212,7 @@ struct CommandToPipelineAndBindGroupMapper {
     /// each is made once a flush, not at every change. The images and the
     /// uniform buffer they hold do not change within a flush.
     bind_groups: FnvHashMap<BindGroupState, wgpu::BindGroup>,
-    flush_count: u64,
+    epoch: u64,
 }
 
 impl CommandToPipelineAndBindGroupMapper {
@@ -4007,7 +4221,7 @@ impl CommandToPipelineAndBindGroupMapper {
         sampler_cache: SamplerCache,
         uniform_buffer: wgpu::Buffer,
         context: Arc<DeviceContextInner>,
-        flush_count: u64,
+        epoch: u64,
     ) -> Self {
         Self {
             empty_texture_view,
@@ -4018,7 +4232,7 @@ impl CommandToPipelineAndBindGroupMapper {
             current_bind_group_state: None,
             current_bind_group: None,
             bind_groups: FnvHashMap::default(),
-            flush_count,
+            epoch,
         }
     }
 
@@ -4129,20 +4343,12 @@ impl CommandToPipelineAndBindGroupMapper {
 
         // An unchanged pipeline was looked up, and stamped with this flush, when it was bound.
         if render_pass_builder.current_pipeline_state.as_ref() != Some(&pipeline_state) {
-            let pipeline = {
-                let mut pipeline_cache = self.context.cache.lock().unwrap_or_else(|e| e.into_inner());
-                let render_pipeline = pipeline_cache.entry(pipeline_state.clone()).or_insert_with(|| {
-                    let layout = &self.context.layouts[usize::from(pipeline_state.clip_mask)].pipeline;
-                    let pipeline = pipeline_state.materialize(&self.context.device, layout, &self.context.shader);
-                    CachedPipeline {
-                        pipeline,
-                        last_used: self.flush_count,
-                    }
-                });
-                render_pipeline.last_used = self.flush_count;
-                render_pipeline.pipeline.clone()
-            };
-            render_pass.set_pipeline(&pipeline);
+            let pipeline_cell = pipeline_cache_entry(&self.context.cache, &pipeline_state, self.epoch);
+            let pipeline = pipeline_cell.get_or_init(|| {
+                let layout = &self.context.layouts[usize::from(pipeline_state.clip_mask)].pipeline;
+                pipeline_state.materialize(&self.context.device, layout, &self.context.shader)
+            });
+            render_pass.set_pipeline(pipeline);
             render_pass_builder.current_pipeline_state = Some(pipeline_state);
         }
     }
