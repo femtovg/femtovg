@@ -12,7 +12,7 @@ use common::{headless_device, render_frames};
 #[path = "../src/text/test_fonts.rs"]
 mod test_fonts;
 
-const W: u32 = 240;
+const W: u32 = 300;
 const H: u32 = 64;
 const ROBOTO: &[u8] = include_bytes!("../examples/assets/RobotoFlex-VariableFont.ttf");
 
@@ -40,8 +40,10 @@ struct Draw {
     x: f32,
     scale: f32,
     rotation: f32,
-    /// Roboto Flex at its default weight, or at a heavier one.
-    heavy: bool,
+    /// Roboto Flex's normalized weight coordinate: 0 is its default, 400; -16384 is 100.
+    weight: i16,
+    /// Drawn with the fonts added again, so every glyph gets new atlas cells.
+    reload: bool,
     /// Sets the tolerances that outlines are flattened with, not the size of the canvas.
     dpr: f32,
 }
@@ -49,7 +51,7 @@ struct Draw {
 struct Fonts {
     roboto: FontId,
     strikes: FontId,
-    /// The glyphs of "Hag8" in Roboto Flex.
+    /// The glyphs of "Hag8&S@" in Roboto Flex.
     text: Vec<u16>,
 }
 
@@ -59,7 +61,7 @@ fn add_fonts(canvas: &mut Canvas<WGPURenderer>) -> Fonts {
         strikes: canvas.add_font_mem(&test_fonts::multi_strike_png_glyph_font()).unwrap(),
         text: {
             let charmap = swash::FontRef::from_index(ROBOTO, 0).unwrap().charmap();
-            "Hag8".chars().map(|c| charmap.map(c)).collect()
+            "Hag8&S@".chars().map(|c| charmap.map(c)).collect()
         },
     }
 }
@@ -69,13 +71,14 @@ fn draw(canvas: &mut Canvas<WGPURenderer>, fonts: &Fonts, d: Draw) {
         Face::Roboto => (fonts.roboto, &fonts.text),
         Face::Strikes => (fonts.strikes, &[0, 0]),
     };
-    let coords: &[i16] = if d.heavy { &[8192] } else { &[] };
+    let weight = [d.weight];
+    let coords: &[i16] = if d.weight == 0 { &[] } else { &weight };
     // Positions and sizes are given in device pixels and drawn in user space.
     let glyphs: Vec<_> = glyph_ids
         .iter()
         .enumerate()
         .map(|(i, &glyph_id)| PositionedGlyph {
-            x: (d.x + i as f32 * 36.0) / d.scale,
+            x: (d.x + i as f32 * 40.0) / d.scale,
             y: 44.0 / d.scale,
             glyph_id,
         })
@@ -101,8 +104,10 @@ fn draw(canvas: &mut Canvas<WGPURenderer>, fonts: &Fonts, d: Draw) {
 fn draw_in_turn(device: &wgpu::Device, queue: &wgpu::Queue, draws: &[Draw]) -> Vec<Vec<u8>> {
     let mut fonts = None;
     render_frames(device, queue, W, H, Color::white(), draws.len(), |canvas, frame| {
-        let fonts = fonts.get_or_insert_with(|| add_fonts(canvas));
-        draw(canvas, fonts, draws[frame]);
+        if fonts.is_none() || draws[frame].reload {
+            fonts = Some(add_fonts(canvas));
+        }
+        draw(canvas, fonts.as_ref().unwrap(), draws[frame]);
     })
 }
 
@@ -125,7 +130,8 @@ fn history_difference(device: &wgpu::Device, queue: &wgpu::Queue, draws: &[Draw]
 
 /// Sizes and widths in one tenth of a pixel, which used to share an atlas entry with the first
 /// of them drawn; f32 noise on a whole size, which picked the next strike up; a stroke width
-/// whose half rounds up to a different cell margin; and a change of device pixel ratio.
+/// whose half rounds up to a different cell margin; a mask drawn in another atlas cell; and a
+/// change of device pixel ratio.
 #[test]
 fn a_glyph_does_not_depend_on_the_glyphs_drawn_before_it() {
     let Some((device, queue)) = headless_device() else {
@@ -138,7 +144,8 @@ fn a_glyph_does_not_depend_on_the_glyphs_drawn_before_it() {
         x: 10.0,
         scale,
         rotation: 0.0,
-        heavy: false,
+        weight: 0,
+        reload: false,
         dpr: 1.0,
     };
     let at_dpr = |draw, dpr| Draw { dpr, ..draw };
@@ -177,6 +184,15 @@ fn a_glyph_does_not_depend_on_the_glyphs_drawn_before_it() {
         (
             at(Face::Strikes, 19.96, Mode::Fill, 1.0),
             at(Face::Strikes, 20.04, Mode::Fill, 1.0),
+        ),
+        // A mask drawn as a path in a cell further into the atlas, after another glyph took
+        // the first cell.
+        (
+            at(Face::Strikes, 22.0, Mode::Fill, 1.0),
+            Draw {
+                x: 10.25,
+                ..at(Face::Roboto, 32.0, Mode::Stroke(3.0), 1.0)
+            },
         ),
         // Masks drawn as paths are flattened at tolerances the device pixel ratio sets.
         (
@@ -225,7 +241,7 @@ impl Lcg {
 /// every scale is a multiple of 1/32, as the scale-baked atlas uses it.
 fn random_theme(rng: &mut Lcg) -> Draw {
     let face = if rng.one_in(3) { Face::Strikes } else { Face::Roboto };
-    let mode = if face == Face::Roboto && rng.one_in(3) {
+    let mode = if face == Face::Roboto && rng.one_in(2) {
         Mode::Stroke(rng.pick(&[0.5, 1.0, 1.5, 2.0, 3.0]))
     } else {
         Mode::Fill
@@ -239,7 +255,8 @@ fn random_theme(rng: &mut Lcg) -> Draw {
         // Mostly the atlas; now and then a rotation, which draws outlines directly and bitmap
         // glyphs from the per-frame atlas.
         rotation: if rng.one_in(8) { 0.2 } else { 0.0 },
-        heavy: rng.one_in(4),
+        weight: rng.pick(&[0, 0, 8192, -16384]),
+        reload: false,
         dpr: rng.pick(&[1.0, 1.0, 1.5, 2.0]),
     }
 }
@@ -247,7 +264,8 @@ fn random_theme(rng: &mut Lcg) -> Draw {
 /// `theme` moved by less than its keys tell apart: sizes and widths inside one tenth, on both
 /// sides of the half-tenth where a key rounds, or by f32 noise; x inside one subpixel step; or
 /// the same device size through another scale, which adds the noise of dividing by the scale
-/// and multiplying by it again; or the canvas's device pixel ratio changed.
+/// and multiplying by it again; the canvas's device pixel ratio changed; or the fonts added
+/// again, which puts the glyphs in new atlas cells.
 fn vary(rng: &mut Lcg, theme: Draw) -> Draw {
     let mut draw = theme;
     draw.size += rng.pick(&[0.0, 2e-6, -2e-6, 0.01, -0.01, 0.04, -0.04, 0.049, -0.049, 0.051, 0.09]);
@@ -261,6 +279,7 @@ fn vary(rng: &mut Lcg, theme: Draw) -> Draw {
     if rng.one_in(4) {
         draw.dpr = rng.pick(&[1.0, 1.5, 2.0]);
     }
+    draw.reload = rng.one_in(2);
     draw
 }
 
@@ -269,7 +288,7 @@ fn vary(rng: &mut Lcg, theme: Draw) -> Draw {
 #[test]
 fn random_glyph_runs_match_a_fresh_canvas() {
     // FEMTOVG_FUZZ_SEED explores other sequences.
-    let seed = std::env::var("FEMTOVG_FUZZ_SEED").map_or(0x61f7_c0de_5eed_0002, |seed| seed.parse().unwrap());
+    let seed = std::env::var("FEMTOVG_FUZZ_SEED").map_or(0x61f7_c0de_5eed_0001, |seed| seed.parse().unwrap());
     const SEQUENCES: usize = 20;
     const DRAWS: usize = 6;
 

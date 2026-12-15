@@ -747,3 +747,58 @@ fn a_skewed_color_layer_glyph_is_drawn_as_an_image() {
         .collect();
     assert_eq!(cached, [true]);
 }
+
+/// A path glyph's mask is the same image wherever its atlas cell is: its vertices less the
+/// cell's corner do not depend on the cell. Tessellated where the cell is, they rounded to the
+/// f32 steps of their distance from the texture's corner, which change at each power of two,
+/// and a sample on an edge could flip.
+#[test]
+fn a_path_glyphs_mask_does_not_depend_on_where_its_cell_is() {
+    let local_masks = |prior: Option<f32>, mode: RenderMode, paint: &Paint| {
+        let (mut canvas, font) = canvas();
+        if let Some(size) = prior {
+            let prior_paint = Paint::color(Color::black()).with_font_size(size);
+            canvas.fill_glyph_run(font, &[], glyphs("W"), &prior_paint).unwrap();
+        }
+        let before = queued_masks(&canvas).len();
+        let run = glyphs("Hag8&S@");
+        match mode {
+            RenderMode::Fill => canvas.fill_glyph_run(font, &[], run, paint).unwrap(),
+            RenderMode::Stroke => canvas.stroke_glyph_run(font, &[], run, paint).unwrap(),
+        }
+        queued_masks(&canvas)[before..]
+            .iter()
+            .map(|mask| {
+                let samples = mask.samples.iter();
+                samples
+                    .map(|sample| {
+                        sample
+                            .iter()
+                            .map(|v| (v.x - mask.clear[0], v.y - mask.clear[1]))
+                            .collect()
+                    })
+                    .collect::<Vec<Vec<_>>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let cases = [
+        (
+            RenderMode::Stroke,
+            Paint::color(Color::black()).with_font_size(32.0).with_line_width(3.0),
+        ),
+        (RenderMode::Stroke, stroke_paint()),
+        (RenderMode::Fill, Paint::color(Color::black()).with_font_size(13.0)),
+        (RenderMode::Fill, Paint::color(Color::black()).with_font_size(32.0)),
+    ];
+    for (mode, paint) in cases {
+        let fresh = local_masks(None, mode, &paint);
+        // The first cells move right by the prior glyph's cell, across 32, 64 and 128.
+        for prior in [1.0, 16.0, 48.0, 80.0] {
+            assert!(
+                local_masks(Some(prior), mode, &paint) == fresh,
+                "{mode:?} at {} px: a mask after a {prior} px glyph differs from one in the first cells",
+                paint.text.font_size
+            );
+        }
+    }
+}

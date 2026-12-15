@@ -486,8 +486,8 @@ struct PendingMask<'a> {
     image_id: ImageId,
     // Arguments for clear_rect(): x, y, width, height.
     cell: (u32, u32, u32, u32),
-    // Translation to the glyph's origin in the atlas texture.
-    origin: Transform2D,
+    // The glyph's origin relative to the cell's corner (x, y).
+    origin: (f32, f32),
     scale: f32,
     // Stroke width in font units.
     line_width: f32,
@@ -500,10 +500,17 @@ impl PendingMask<'_> {
     fn draw<T: Renderer>(&self, canvas: &mut Canvas<T>, mode: RenderMode) {
         // clear_rect() records the current composite operation, which the previous mask left
         // additive. Reset the state so the clear is queued with the default one.
-        canvas.enter_offscreen_state(self.origin);
+        canvas.enter_offscreen_state(Transform2D::identity());
         let (x, y, width, height) = self.cell;
         canvas.clear_rect(x, y, width, height, Color::black());
         canvas.global_composite_blend_func(crate::BlendFactor::SrcAlpha, crate::BlendFactor::One);
+
+        // The path is tessellated relative to the cell and moved to it afterwards. Tessellated
+        // where the cell is, its vertices round to the f32 steps of their distance from the
+        // texture's corner, which change at each power of two: a cell elsewhere in the atlas got
+        // vertices up to 1/256 px apart, and a sample on an edge could flip.
+        let first_vertex = canvas.verts.len();
+        let origin = Transform2D::translation(self.origin.0, self.origin.1);
 
         let factor = 1.0 / 8.0;
 
@@ -530,7 +537,7 @@ impl PendingMask<'_> {
         ];
 
         for point in &points {
-            canvas.state_mut().transform = self.origin;
+            canvas.state_mut().transform = origin;
             canvas.translate(point.0, point.1);
             canvas.scale(self.scale, self.scale);
 
@@ -554,6 +561,15 @@ impl PendingMask<'_> {
                     FillRule::NonZero,
                 );
             }
+        }
+
+        // Snapped to 1/256 px, the GPU's subpixel step, a cell-local coordinate plus the cell's
+        // whole-pixel corner is exact in f32 below 2^15, as is its clip-space position: the mask
+        // is the same image wherever its cell is.
+        let corner = (x as f32, y as f32);
+        for vertex in &mut canvas.verts[first_vertex..] {
+            vertex.x = (vertex.x * 256.0).round() / 256.0 + corner.0;
+            vertex.y = (vertex.y * 256.0).round() / 256.0 + corner.1;
         }
     }
 }
@@ -875,7 +891,10 @@ impl GlyphAtlas {
                 path,
                 image_id: dst_image_id,
                 cell: (dst_x as u32, TEXTURE_SIZE as u32 - dst_y as u32 - height, width, height),
-                origin: Transform2D::translation(x + shift, y),
+                origin: (
+                    x + shift - dst_x as f32,
+                    y - (TEXTURE_SIZE as u32 - dst_y as u32 - height) as f32,
+                ),
                 scale,
                 line_width: line_width / scale,
             }),
