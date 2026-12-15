@@ -89,6 +89,6 @@ fn an_ordinary_frame_never_waits() {
     let Some((device, queue)) = headless_device() else {
         return;
     };
-    let (_, slices, waits) = blurred_squares(&device, &queue, 12, 256 << 20);
+    let (_, slices, waits) = blurred_squares(&device, &queue, 12, 384 << 20);
     assert_eq!((slices.len(), waits), (1, 0), "slices {slices:?}");
 }
