@@ -645,6 +645,7 @@ fn shadow_passes_reuse_their_images() {
     );
     assert_eq!(canvas.transients.free.len(), 3);
     canvas.flush_to_output(());
+    canvas.purge_transients();
     assert_eq!(canvas.transients.images.len(), 0);
 }
 

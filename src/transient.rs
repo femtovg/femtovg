@@ -55,9 +55,15 @@ impl FreeImages {
         Some(id)
     }
 
-    fn clear(&mut self) {
-        self.by_info.clear();
-        self.ids.clear();
+    fn remove(&mut self, info: ImageInfo, id: ImageId) {
+        if self.ids.remove(&id) {
+            if let Some(bucket) = self.by_info.get_mut(&info) {
+                bucket.retain(|&other| other != id);
+                if bucket.is_empty() {
+                    self.by_info.remove(&info);
+                }
+            }
+        }
     }
 
     /// The sizes of the free RGBA8 images with `flags` that are at least
@@ -118,9 +124,16 @@ mod tests {
     }
 }
 
+/// Flushes a free transient is kept for after its last use before it is
+/// deleted: a frame like the one before takes the same images again rather
+/// than allocating them anew, which on OpenGL faults fresh driver memory in
+/// (`glTexImage2D`) for every image of every frame.
+pub(crate) const RETAINED_FLUSHES: u64 = 3;
+
 #[derive(Debug)]
 pub(crate) struct TransientPool {
-    /// Every live transient, deleted at the flush.
+    /// Every live transient: in use, free this frame, or kept from an
+    /// earlier frame for reuse (see [`RETAINED_FLUSHES`]).
     pub(crate) images: Vec<ImageId>,
     /// Transients whose last consumer command has been recorded; a subset of
     /// `images`, taken by the next acquire of the same size and flags.
@@ -130,6 +143,10 @@ pub(crate) struct TransientPool {
     recorded: HashSet<ImageId>,
     // A promoted stencil stays on its store, including while it is free.
     persistent_clips: HashMap<ImageId, usize>,
+    /// The flush during which each image was last taken.
+    last_used: HashMap<ImageId, u64>,
+    /// Flushes so far.
+    flushes: u64,
     /// Backend-estimated allocation charged for `images`.
     bytes: usize,
     budget: usize,
@@ -142,6 +159,8 @@ impl TransientPool {
             free: FreeImages::default(),
             recorded: HashSet::new(),
             persistent_clips: HashMap::new(),
+            last_used: HashMap::new(),
+            flushes: 0,
             bytes: 0,
             budget,
         }
@@ -197,13 +216,53 @@ impl TransientPool {
         headroom: usize,
     ) -> Result<ImageId, ErrorKind> {
         let info = ImageInfo::new(flags, width, height, PixelFormat::Rgba8);
-        if self.bytes.saturating_add(headroom) > self.budget {
-            return Err(ErrorKind::TransientImageBudgetExceeded);
-        }
         if let Some(id) = self.free.take_exact(info) {
+            if self.bytes.saturating_add(headroom) > self.budget {
+                self.evict_retained(images, renderer, headroom);
+            }
+            if self.bytes.saturating_add(headroom) > self.budget {
+                self.free.insert(info, id);
+                return Err(ErrorKind::TransientImageBudgetExceeded);
+            }
+            self.last_used.insert(id, self.flushes);
             return Ok(id);
         }
+        if self.bytes.saturating_add(headroom) > self.budget {
+            self.evict_retained(images, renderer, headroom);
+            if self.bytes.saturating_add(headroom) > self.budget {
+                return Err(ErrorKind::TransientImageBudgetExceeded);
+            }
+        }
         self.allocate(images, renderer, info, headroom)
+    }
+
+    /// Deletes images kept from earlier frames, least recently used first,
+    /// until `needed` more bytes fit the budget or none is left. An image
+    /// taken this frame may back a recorded command, so it stays.
+    fn evict_retained<T: Renderer>(&mut self, images: &mut ImageStore<T::Image>, renderer: &mut T, needed: usize) {
+        while self.bytes.saturating_add(needed) > self.budget {
+            let oldest = self
+                .images
+                .iter()
+                .copied()
+                .filter(|id| self.free.contains(id) && self.last_used.get(id).is_some_and(|&at| at < self.flushes))
+                .min_by_key(|id| self.last_used[id]);
+            let Some(id) = oldest else { break };
+            self.delete(images, renderer, id);
+        }
+    }
+
+    fn delete<T: Renderer>(&mut self, images: &mut ImageStore<T::Image>, renderer: &mut T, id: ImageId) {
+        if let Some(info) = images.info(id) {
+            self.free.remove(info, id);
+        }
+        if let Some(at) = self.images.iter().position(|&image| image == id) {
+            self.images.swap_remove(at);
+        }
+        self.refund(images, renderer, id);
+        self.recorded.remove(&id);
+        self.last_used.remove(&id);
+        images.remove(renderer, id);
     }
 
     fn allocate<T: Renderer>(
@@ -215,11 +274,15 @@ impl TransientPool {
     ) -> Result<ImageId, ErrorKind> {
         let bytes = renderer.transient_image_cost(info);
         if self.bytes.saturating_add(bytes).saturating_add(headroom) > self.budget {
-            return Err(ErrorKind::TransientImageBudgetExceeded);
+            self.evict_retained(images, renderer, bytes.saturating_add(headroom));
+            if self.bytes.saturating_add(bytes).saturating_add(headroom) > self.budget {
+                return Err(ErrorKind::TransientImageBudgetExceeded);
+            }
         }
         let id = images.alloc(renderer, info)?;
         self.bytes = self.bytes.saturating_add(bytes);
         self.images.push(id);
+        self.last_used.insert(id, self.flushes);
         Ok(id)
     }
 
@@ -243,34 +306,63 @@ impl TransientPool {
                 .insert(images.info(id).expect("a transient has image info"), id);
             return;
         }
-        if let Some(at) = self.images.iter().position(|&image| image == id) {
-            self.images.swap_remove(at);
-            self.refund(images, renderer, id);
-            images.remove(renderer, id);
+        if self.images.contains(&id) {
+            self.delete(images, renderer, id);
         }
     }
 
-    /// Deletes every transient except those in `held` (the images of layers
-    /// still open across the flush), which stay live and in use.
+    /// Ends the frame: every transient but those in `held` (the images of
+    /// layers still open across the flush, which stay in use) is free for
+    /// the next frames, and one not taken for [`RETAINED_FLUSHES`] flushes,
+    /// or past a budget lowered since, is deleted.
     pub(crate) fn release_all<T: Renderer>(
         &mut self,
         images: &mut ImageStore<T::Image>,
         renderer: &mut T,
         held: &[ImageId],
     ) {
-        self.free.clear();
         let held: HashSet<ImageId> = held.iter().copied().collect();
-        let mut kept = Vec::new();
-        for id in std::mem::take(&mut self.images) {
-            if held.contains(&id) {
-                kept.push(id);
-            } else {
-                self.refund(images, renderer, id);
-                self.recorded.remove(&id);
-                images.remove(renderer, id);
+        self.recorded.clear();
+        for id in self.images.clone() {
+            if held.contains(&id) || self.free.contains(&id) {
+                continue;
+            }
+            match images.info(id) {
+                Some(info) => self.free.insert(info, id),
+                None => self.delete(images, renderer, id),
             }
         }
-        self.images = kept;
+        self.flushes += 1;
+        let stale: Vec<ImageId> = self
+            .images
+            .iter()
+            .copied()
+            .filter(|id| {
+                !held.contains(id)
+                    && self
+                        .last_used
+                        .get(id)
+                        .is_none_or(|&at| self.flushes.saturating_sub(at) > RETAINED_FLUSHES)
+            })
+            .collect();
+        for id in stale {
+            self.delete(images, renderer, id);
+        }
+        self.evict_retained(images, renderer, 0);
+    }
+
+    /// Deletes every free image now, retained or not: a test's fresh pool.
+    #[cfg(test)]
+    pub(crate) fn purge<T: Renderer>(&mut self, images: &mut ImageStore<T::Image>, renderer: &mut T) {
+        let free: Vec<ImageId> = self
+            .images
+            .iter()
+            .copied()
+            .filter(|id| self.free.contains(id))
+            .collect();
+        for id in free {
+            self.delete(images, renderer, id);
+        }
     }
 
     fn refund<T: Renderer>(&mut self, images: &ImageStore<T::Image>, renderer: &T, id: ImageId) {

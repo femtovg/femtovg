@@ -1229,7 +1229,13 @@ fn layer_bounds_follow_the_scissor() {
     // ended, and the flush deletes them.
     assert_eq!(canvas.transients.images.len(), 5);
     assert_eq!(canvas.transients.free.len(), 5);
+    // The flush keeps them for the next frames, until they go unused for
+    // RETAINED_FLUSHES flushes.
     canvas.flush_to_output(());
+    assert_eq!(canvas.transients.free.len(), 5);
+    for _ in 0..crate::transient::RETAINED_FLUSHES {
+        canvas.flush_to_output(());
+    }
     assert_eq!(canvas.transients.images.len(), 0);
     assert_eq!(canvas.transients.free.len(), 0);
     assert_eq!(canvas.transient_image_bytes(), 0);
@@ -1278,9 +1284,14 @@ fn sibling_layers_reuse_backing_stores() {
     assert_eq!(canvas.transients.images.len(), 2 + 3);
     assert_eq!(canvas.transient_image_bytes(), 2 * bytes + 3 * padded);
 
-    // Everything is free between layers, nothing after the flush.
+    // Everything is free between layers, kept by the flush for the next
+    // frames, and gone once unused for RETAINED_FLUSHES flushes.
     assert_eq!(canvas.transients.free.len(), 5);
     canvas.flush_to_output(());
+    assert_eq!(canvas.transients.free.len(), 5);
+    for _ in 0..crate::transient::RETAINED_FLUSHES {
+        canvas.flush_to_output(());
+    }
     assert_eq!(canvas.transients.images.len(), 0);
     assert_eq!(canvas.transient_image_bytes(), 0);
 }
@@ -1488,10 +1499,12 @@ fn a_blending_layer_reserves_its_backdrop_scratch() {
         canvas.end_layer();
         assert_eq!(canvas.transients.free.len(), images, "{filters:?}: all returned");
         canvas.flush_to_output(());
+        canvas.purge_transients();
     }
 
     canvas.delete_image(backdrop);
     canvas.flush_to_output(());
+    canvas.purge_transients();
     let effects = LayerEffects::new().with_filters(&[blend]);
     assert!(canvas.begin_layer(&effects), "the capture still opens");
     assert!(
@@ -1545,6 +1558,7 @@ fn a_blend_mode_layer_reserves_its_backdrop_and_result() {
         ),
     ];
     for (effects, images) in cases {
+        canvas.purge_transients();
         canvas.set_render_target(RenderTarget::Image(target));
         assert!(canvas.begin_layer(&effects));
         assert_eq!(canvas.transients.images.len(), images, "{effects:?}");
@@ -2211,6 +2225,7 @@ fn masked_siblings_reuse_mask_transients() {
         "four masked siblings, one set of images"
     );
     canvas.flush_to_output(());
+    canvas.purge_transients();
     assert_eq!(canvas.transients.images.len(), 0);
 }
 
@@ -2326,6 +2341,7 @@ fn content_bounds_crop_a_layer_store_to_its_content() {
     canvas.end_layer();
     let full_bytes = canvas.transient_image_bytes();
     canvas.flush_to_output(());
+    canvas.purge_transients();
 
     // Content at (100, 100) 40 x 40 and 14 px of reach: x and y 86..154, in
     // the 64 px steps of the full store from -14, at least 512 px a side.
@@ -2547,4 +2563,53 @@ fn crops_reuse_a_free_store_up_to_four_times_their_area() {
     assert!(origin.1 <= 690.0 && origin.1 + h as f32 >= 910.0, "{origin:?}");
     assert_eq!(allocations(&canvas), after_second, "the third crop allocated");
     canvas.flush_to_output(());
+}
+
+/// A frame like the one before takes the transients the pool kept from it
+/// instead of allocating them anew (on OpenGL each allocation is a
+/// `glTexImage2D` that faults fresh driver memory in); images go once unused
+/// for RETAINED_FLUSHES flushes, or at once when the budget needs their room.
+#[test]
+fn transients_are_kept_across_frames_and_retired_when_unused() {
+    use crate::ImageFilter;
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    canvas.set_size(256, 256, 1.0);
+    let blur = LayerEffects::new().with_filters(&[ImageFilter::gaussian_blur(4.0)]);
+    let frame = |canvas: &mut Canvas<RecordingRenderer>| {
+        assert!(canvas.begin_layer(&blur));
+        canvas.end_layer();
+        canvas.flush_to_output(());
+    };
+    frame(&mut canvas);
+    let first = canvas.renderer.image_allocation_attempts;
+    assert!(first > 0);
+    for _ in 0..5 {
+        frame(&mut canvas);
+    }
+    assert_eq!(
+        canvas.renderer.image_allocation_attempts, first,
+        "later frames reuse the first's images"
+    );
+    let kept = canvas.transient_image_bytes();
+    assert!(kept > 0);
+
+    // Idle frames retire them.
+    for _ in 0..=crate::transient::RETAINED_FLUSHES {
+        canvas.flush_to_output(());
+    }
+    assert_eq!(canvas.transient_image_bytes(), 0);
+
+    // Kept images make room for a frame that needs it: a smaller layer, of
+    // other sizes, under a budget the kept ones fill.
+    frame(&mut canvas);
+    canvas.set_transient_image_budget(kept);
+    canvas.save();
+    canvas.scissor(0.0, 0.0, 100.0, 100.0);
+    assert!(canvas.begin_layer(&blur));
+    assert!(canvas.layers.last().unwrap().filter_images.is_some(), "the blur runs");
+    canvas.end_layer();
+    canvas.restore();
+    canvas.flush_to_output(());
+    assert!(canvas.degraded_effects().is_empty(), "{:?}", canvas.degraded_effects());
+    assert!(canvas.transient_image_bytes() <= kept);
 }

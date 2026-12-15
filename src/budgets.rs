@@ -389,6 +389,12 @@ where
         self.renderer.set_transient_image_budget(bytes);
     }
 
+    /// Deletes the free transients the pool keeps across flushes.
+    #[cfg(test)]
+    pub(crate) fn purge_transients(&mut self) {
+        self.transients.purge(&mut self.images, &mut self.renderer);
+    }
+
     /// What layers and shadows have left out so far for the transient image
     /// budget, the filter work budget or the texture limit. The counts only
     /// grow: compare them before and after a frame to learn whether it drew
