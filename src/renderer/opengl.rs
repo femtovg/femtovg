@@ -73,6 +73,10 @@ pub struct OpenGl {
     screen_copy: Option<GlTexture>,
     // Blurs run every frame, so a skipped one logs once, not per frame.
     warned_blur_skipped: bool,
+    // A NEAREST sampler object a composite pass binds over its two inputs, on
+    // GL 3.3 and GLES 3.0 and later: two binds instead of setting and
+    // restoring each texture's filters. None before those (GLES 2, WebGL 1).
+    texel_sampler: Option<<glow::Context as glow::HasContext>::Sampler>,
 }
 
 /// The texture parameters a blur's first draw reads an image target
@@ -232,6 +236,7 @@ impl OpenGl {
             max_texture_size,
             screen_copy: None,
             warned_blur_skipped: false,
+            texel_sampler: None,
         };
 
         unsafe {
@@ -241,6 +246,22 @@ impl OpenGl {
             opengl.vert_buff = opengl.context.create_buffer().ok();
             if indexed_fans {
                 opengl.fan_index_buff = opengl.context.create_buffer().ok();
+            }
+            let version = opengl.context.version();
+            let samplers = if version.is_embedded {
+                version.major >= 3
+            } else {
+                (version.major, version.minor) >= (3, 3)
+            };
+            if samplers {
+                opengl.texel_sampler = opengl.context.create_sampler().ok();
+                if let Some(sampler) = opengl.texel_sampler {
+                    let context = &opengl.context;
+                    context.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+                    context.sampler_parameter_i32(sampler, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+                    context.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                    context.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                }
             }
         }
 
@@ -1033,7 +1054,22 @@ impl OpenGl {
 
     /// Makes the lookups of the command's image and of the texture in its
     /// glyph slot take one texel each, or filter again as their flags ask.
+    /// With a sampler object, binds it over units 0 and 1 (the image and the
+    /// glyph slot) for an internal texture there, or unbinds it.
     fn set_texel_reads(&self, images: &ImageStore<GlTexture>, cmd: &Command, texel_reads: bool) {
+        if let Some(sampler) = self.texel_sampler {
+            for (unit, image) in [cmd.image, cmd.glyph_texture.image_id()].into_iter().enumerate() {
+                if image
+                    .and_then(|id| images.get(id))
+                    .is_some_and(|texture| !texture.external)
+                {
+                    unsafe {
+                        self.context.bind_sampler(unit as u32, texel_reads.then_some(sampler));
+                    }
+                }
+            }
+            return;
+        }
         unsafe {
             self.context.active_texture(glow::TEXTURE0);
         }
@@ -1702,6 +1738,11 @@ impl Drop for OpenGl {
         }
         if let Some(copy) = self.screen_copy.take() {
             copy.delete(&self.context);
+        }
+        if let Some(sampler) = self.texel_sampler.take() {
+            unsafe {
+                self.context.delete_sampler(sampler);
+            }
         }
     }
 }
