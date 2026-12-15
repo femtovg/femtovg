@@ -748,57 +748,102 @@ fn a_skewed_color_layer_glyph_is_drawn_as_an_image() {
     assert_eq!(cached, [true]);
 }
 
-/// A path glyph's mask is the same image wherever its atlas cell is: its vertices less the
-/// cell's corner do not depend on the cell. Tessellated where the cell is, they rounded to the
-/// f32 steps of their distance from the texture's corner, which change at each power of two,
-/// and a sample on an edge could flip.
+/// A path glyph's mask is the same image wherever its atlas cell is: the vertices it is drawn
+/// with, less the cell's corner, do not depend on the cell. Tessellated where the cell is, they
+/// rounded to the f32 steps of their distance from the texture's corner, which change at each
+/// power of two, and a sample on an edge could flip. Swept over glyphs of three fonts, sizes,
+/// fills and strokes, and cells in every power-of-two range of the atlas.
 #[test]
 fn a_path_glyphs_mask_does_not_depend_on_where_its_cell_is() {
-    let local_masks = |prior: Option<f32>, mode: RenderMode, paint: &Paint| {
-        let (mut canvas, font) = canvas();
-        if let Some(size) = prior {
-            let prior_paint = Paint::color(Color::black()).with_font_size(size);
-            canvas.fill_glyph_run(font, &[], glyphs("W"), &prior_paint).unwrap();
-        }
-        let before = queued_masks(&canvas).len();
-        let run = glyphs("Hag8&S@");
-        match mode {
-            RenderMode::Fill => canvas.fill_glyph_run(font, &[], run, paint).unwrap(),
-            RenderMode::Stroke => canvas.stroke_glyph_run(font, &[], run, paint).unwrap(),
-        }
-        queued_masks(&canvas)[before..]
-            .iter()
-            .map(|mask| {
-                let samples = mask.samples.iter();
-                samples
-                    .map(|sample| {
-                        sample
-                            .iter()
-                            .map(|v| (v.x - mask.clear[0], v.y - mask.clear[1]))
-                            .collect()
-                    })
-                    .collect::<Vec<Vec<_>>>()
-            })
-            .collect::<Vec<_>>()
-    };
-    let cases = [
-        (
-            RenderMode::Stroke,
-            Paint::color(Color::black()).with_font_size(32.0).with_line_width(3.0),
-        ),
-        (RenderMode::Stroke, stroke_paint()),
-        (RenderMode::Fill, Paint::color(Color::black()).with_font_size(13.0)),
-        (RenderMode::Fill, Paint::color(Color::black()).with_font_size(32.0)),
+    let fonts: [&[u8]; 3] = [
+        FONT,
+        include_bytes!("../../examples/assets/entypo.ttf"),
+        include_bytes!("../../examples/assets/amiri-regular.ttf"),
     ];
-    for (mode, paint) in cases {
-        let fresh = local_masks(None, mode, &paint);
-        // The first cells move right by the prior glyph's cell, across 32, 64 and 128.
-        for prior in [1.0, 16.0, 48.0, 80.0] {
-            assert!(
-                local_masks(Some(prior), mode, &paint) == fresh,
-                "{mode:?} at {} px: a mask after a {prior} px glyph differs from one in the first cells",
-                paint.text.font_size
-            );
+    // Sizes from 8 to 96 px, some of them a few 64ths off a whole size.
+    let sizes = [8.0, 11.015625, 16.5, 23.984375, 40.0, 96.0];
+    // Strokes take their own widths; a fill none.
+    let modes = [
+        (RenderMode::Fill, 0.0),
+        (RenderMode::Stroke, 1.0),
+        (RenderMode::Stroke, 2.53125),
+    ];
+    // Cell corners whose glyphs fall in different power-of-two ranges: [0, 32), [32, 64), [64, 128),
+    // [128, 256) and [256, 512), the whole texture.
+    let corners = [(0, 0), (29, 3), (61, 60), (125, 127), (253, 250), (380, 420)];
+    let padding = GLYPH_PADDING + GLYPH_MARGIN;
+
+    let (mut canvas, _) = canvas();
+    let image = canvas
+        .create_image_empty(TEXTURE_SIZE, TEXTURE_SIZE, PixelFormat::Rgba8, ImageFlags::empty())
+        .unwrap();
+    let text_context = canvas.text_context.clone();
+    let mut checked = 0;
+    for data in fonts {
+        let font_id = RefCell::borrow_mut(&text_context).add_font_mem(data).unwrap();
+        let glyph_count = swash::FontRef::from_index(data, 0).unwrap().metrics(&[]).glyph_count;
+        let step = usize::from(glyph_count / 110).max(1);
+        for (n, glyph_id) in (0..glyph_count).step_by(step).enumerate() {
+            let context = RefCell::borrow(&text_context);
+            let font = context.font(font_id).unwrap();
+            let face = font.face_ref_with_normalized_coords(&[]);
+            // Three sizes for each glyph, in turn, and every mode.
+            for size in [0, 2, 4].map(|k| sizes[(n + k) % sizes.len()]) {
+                for (mode, width) in modes {
+                    let Some(glyph) = font.glyph(&face, glyph_id, &[]) else {
+                        continue;
+                    };
+                    if glyph.path.is_none() {
+                        continue;
+                    }
+                    // The cell and origin place_glyph() gives the glyph.
+                    let scale = font.scale(size);
+                    let metrics = glyph.metrics.clone();
+                    let margin = (width / 2.0f32).ceil();
+                    let cell_width = (metrics.width * scale).ceil() as u32 + 1 + 2 * margin as u32 + 2 * padding;
+                    let cell_height = (metrics.height * scale).ceil() as u32 + 2 * margin as u32 + 2 * padding;
+                    let origin = (
+                        -(metrics.bearing_x * scale).round() + margin + padding as f32 + 0.25,
+                        cell_height as f32 - (metrics.bearing_y * scale).round() - margin - padding as f32,
+                    );
+                    let mut first: Option<Vec<[f32; 4]>> = None;
+                    for (x, y) in corners {
+                        if x + cell_width > TEXTURE_SIZE as u32 || y + cell_height > TEXTURE_SIZE as u32 {
+                            continue;
+                        }
+                        let mask = PendingMask {
+                            path: std::cell::Ref::map(std::cell::Ref::clone(&glyph), |g| g.path.as_ref().unwrap()),
+                            image_id: image,
+                            cell: (x, y, cell_width, cell_height),
+                            origin,
+                            scale,
+                            line_width: width / scale,
+                        };
+                        let start = canvas.verts.len();
+                        let commands = canvas.commands.len();
+                        canvas.save();
+                        mask.draw(&mut canvas, mode);
+                        canvas.restore();
+                        let local: Vec<[f32; 4]> = canvas.verts[start..]
+                            .iter()
+                            .map(|v| [v.x - x as f32, v.y - y as f32, v.u, v.v])
+                            .collect();
+                        canvas.verts.truncate(start);
+                        canvas.commands.truncate(commands);
+                        match &first {
+                            None => first = Some(local),
+                            Some(first) => assert!(
+                                *first == local,
+                                "glyph {glyph_id} of font {font_id:?} at {size} px, {mode:?} {width}: the mask in \
+                                 the cell at ({x}, {y}) differs from the one in the first cell"
+                            ),
+                        }
+                        checked += 1;
+                    }
+                }
+            }
         }
     }
+    eprintln!("{checked} masks compared");
+    assert!(checked > 4000, "only {checked} masks compared");
 }

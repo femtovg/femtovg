@@ -295,7 +295,8 @@ fn vary(rng: &mut Lcg, theme: Draw) -> Draw {
 /// canvas. On a failure, the history is shrunk to the draws it needs and printed with the seed.
 #[test]
 fn random_glyph_runs_match_a_fresh_canvas() {
-    // FEMTOVG_FUZZ_SEED explores other sequences.
+    // FEMTOVG_FUZZ_SEED explores other sequences. One seed keeps the test near 5 s in debug; the
+    // cell-placement property is swept on the CPU by a_path_glyphs_mask_does_not_depend_on_where_its_cell_is.
     let seed = std::env::var("FEMTOVG_FUZZ_SEED").map_or(0x61f7_c0de_5eed_0001, |seed| seed.parse().unwrap());
     const SEQUENCES: usize = 20;
     const DRAWS: usize = 6;
@@ -303,19 +304,30 @@ fn random_glyph_runs_match_a_fresh_canvas() {
     let Some((device, queue)) = headless_device() else {
         return;
     };
+    random_glyph_runs_from_seed(&device, &queue, seed, SEQUENCES, DRAWS);
+}
+
+/// One seed's sequences of `random_glyph_runs_match_a_fresh_canvas`.
+fn random_glyph_runs_from_seed(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    seed: u64,
+    sequences: usize,
+    draws_per: usize,
+) {
     let mut rng = Lcg(seed);
-    for sequence in 0..SEQUENCES {
+    for sequence in 0..sequences {
         // Variations of two themes, so that later draws hit the entries of earlier ones.
         let themes = [random_theme(&mut rng), random_theme(&mut rng)];
-        let draws: Vec<Draw> = (0..DRAWS)
+        let draws: Vec<Draw> = (0..draws_per)
             .map(|_| {
                 let theme = rng.pick(&themes);
                 vary(&mut rng, theme)
             })
             .collect();
-        let frames = draw_in_turn(&device, &queue, &draws);
+        let frames = draw_in_turn(device, queue, &draws);
         for (index, (draw, frame)) in draws.iter().zip(&frames).enumerate() {
-            let fresh = draw_in_turn(&device, &queue, &[*draw]);
+            let fresh = draw_in_turn(device, queue, &[*draw]);
             let (differing, _) = difference(frame, &fresh[0]);
             if differing == 0 {
                 continue;
@@ -326,13 +338,13 @@ fn random_glyph_runs_match_a_fresh_canvas() {
             while i + 1 < history.len() {
                 let mut shorter = history.clone();
                 shorter.remove(i);
-                if history_difference(&device, &queue, &shorter).0 > 0 {
+                if history_difference(device, queue, &shorter).0 > 0 {
                     history = shorter;
                 } else {
                     i += 1;
                 }
             }
-            let (differing, max) = history_difference(&device, &queue, &history);
+            let (differing, max) = history_difference(device, queue, &history);
             panic!(
                 "seed {seed}, sequence {sequence}, draw {index}: the last draw of\n{history:#?}\n\
                  differs from a fresh canvas in {differing} px, by up to {max}/255"
