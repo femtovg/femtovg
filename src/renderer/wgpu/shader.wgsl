@@ -54,7 +54,6 @@ const SHADER_TYPE_FilterImageBlend: i32 = 15;
 const SHADER_TYPE_FilterImageMorphology: i32 = 16;
 const SHADER_TYPE_FilterImageOffset: i32 = 17;
 const SHADER_TYPE_FillBlur: i32 = 18;
-const SHADER_TYPE_FilterImageComposite: i32 = 19;
 
 const TAU: f32 = 6.28318530717958647692528676655900577;
 
@@ -147,14 +146,6 @@ fn fs_main_mask(vertex: VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_main_clip_mask(vertex: VertexOutput) -> @location(0) vec4<f32> {
     return shade(vertex, clipMask(vertex.fpos) * clipMaskCoverage(vertex.fpos));
-}
-
-// The entry point of a composite pass. Its code stays out of shade(): a
-// case there grows the shader every draw runs, and on Adreno 540 that alone
-// slowed fills by about 3 % and other filter passes by about 10 %.
-@fragment
-fn fs_composite(vertex: VertexOutput) -> @location(0) vec4<f32> {
-    return renderComposite(vertex, params);
 }
 
 fn shade(vertex: VertexOutput, clip: f32) -> vec4<f32> {

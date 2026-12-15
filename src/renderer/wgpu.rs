@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -499,7 +499,7 @@ pub struct WGPURenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
 
-    shader_module: Rc<wgpu::ShaderModule>,
+    shader_modules: Rc<ShaderModules>,
 
     screen_view: [f32; 2],
 
@@ -669,7 +669,10 @@ impl WGPURenderer {
                 .into(),
             ),
         };
-        let shader_module = Rc::new(device.create_shader_module(module));
+        let shader_modules = Rc::new(ShaderModules {
+            main: device.create_shader_module(module),
+            composite: OnceCell::new(),
+        });
 
         let texture_descriptor = wgpu::TextureDescriptor {
             size: wgpu::Extent3d::default(),
@@ -747,7 +750,7 @@ impl WGPURenderer {
             device,
             queue,
 
-            shader_module,
+            shader_modules,
 
             screen_view: [0.0, 0.0],
 
@@ -1294,7 +1297,7 @@ impl Renderer for WGPURenderer {
             self.empty_texture_view.clone(),
             self.sampler_cache.clone(),
             self.uniform_buffer.clone(),
-            self.shader_module.clone(),
+            self.shader_modules.clone(),
             self.draw_layouts.clone(),
             self.pipeline_cache.clone(),
             self.flush_count,
@@ -2891,6 +2894,34 @@ fn clip_guard(active: bool) -> StencilTest {
     }
 }
 
+/// The module every draw's pipeline is made from, and the composite pass's,
+/// made when the first composite is drawn.
+#[derive(Debug)]
+struct ShaderModules {
+    main: wgpu::ShaderModule,
+    composite: OnceCell<wgpu::ShaderModule>,
+}
+
+impl ShaderModules {
+    fn composite(&self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+        self.composite.get_or_init(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("femtovg composite"),
+                source: wgpu::ShaderSource::Wgsl(
+                    concat!(
+                        include_str!("wgpu/shader.wgsl"),
+                        "\n",
+                        include_str!("wgpu/filters.wgsl"),
+                        "\n",
+                        include_str!("wgpu/composite.wgsl")
+                    )
+                    .into(),
+                ),
+            })
+        })
+    }
+}
+
 // Only what materialize() reads belongs in the key; anything else would split the cache for nothing.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct PipelineState {
@@ -3934,7 +3965,7 @@ struct CommandToPipelineAndBindGroupMapper {
     sampler_cache: SamplerCache,
     uniform_buffer: wgpu::Buffer,
     current_uniforms: Option<UniformArray>,
-    shader_module: Rc<wgpu::ShaderModule>,
+    shader_modules: Rc<ShaderModules>,
 
     current_bind_group_state: Option<BindGroupState>,
     current_bind_group: Option<wgpu::BindGroup>,
@@ -3956,7 +3987,7 @@ impl CommandToPipelineAndBindGroupMapper {
         empty_texture_view: wgpu::TextureView,
         sampler_cache: SamplerCache,
         uniform_buffer: wgpu::Buffer,
-        shader_module: Rc<wgpu::ShaderModule>,
+        shader_modules: Rc<ShaderModules>,
         draw_layouts: [DrawLayout; 2],
         pipeline_cache: Rc<RefCell<HashMap<PipelineState, CachedPipeline>>>,
         flush_count: u64,
@@ -3967,7 +3998,7 @@ impl CommandToPipelineAndBindGroupMapper {
             sampler_cache,
             uniform_buffer,
             current_uniforms: None,
-            shader_module,
+            shader_modules,
             current_bind_group_state: None,
             current_bind_group: None,
             bind_groups: FnvHashMap::default(),
@@ -4088,7 +4119,12 @@ impl CommandToPipelineAndBindGroupMapper {
             let mut pipeline_cache = self.pipeline_cache.borrow_mut();
             let render_pipeline = pipeline_cache.entry(pipeline_state.clone()).or_insert_with(|| {
                 let layout = &self.draw_layouts[usize::from(pipeline_state.clip_mask)].pipeline;
-                let pipeline = pipeline_state.materialize(&self.device, layout, &self.shader_module);
+                let module = if pipeline_state.composite {
+                    self.shader_modules.composite(&self.device)
+                } else {
+                    &self.shader_modules.main
+                };
+                let pipeline = pipeline_state.materialize(&self.device, layout, module);
                 CachedPipeline {
                     pipeline,
                     last_used: self.flush_count,
