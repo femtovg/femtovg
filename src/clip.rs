@@ -15,7 +15,7 @@ pub(crate) use fill::{is_thin, FillMasks, THIN_FILL_SPAN};
 use fill::{PlacedMask, Placement};
 use mask::MaskOutline;
 pub(crate) use mask::{ClipMasks, MaskImage};
-pub(crate) use shape::{ClipCoverage, RectFill, RoundedBox};
+pub(crate) use shape::{ClipCoverage, RectFill, RoundedBox, Strays};
 
 #[derive(Debug)]
 pub(crate) struct ClipGeometry {
@@ -99,17 +99,22 @@ pub(crate) struct DrawClip {
     pub(crate) mask: Option<MaskCoverage>,
 }
 
+/// What [`ClipBoxes`] are worked out from: the scissor, the shape with how
+/// far its outline strays at its corners, and the cut.
+type ClipBoxesKey = (Scissor, Option<(RoundedBox, Strays)>, Option<RoundedBox>);
+
 /// The boxes a draw meets: the clip shape - with the scissor, where the two
 /// make one box - and the scissor left beside it, as the scissor it is and
 /// as a box of its own. Worked out for a scissor, a shape and the cut, and
 /// kept for the draws that follow under the same three. The shape is keyed by
-/// its box and by how far its outline strays from it, the one input of its
-/// coverage the box does not give (a new fringe width drops the memo): two
+/// its box and by how far its outline strays from it at each corner, the one
+/// input of its coverage the box does not give (a new fringe width drops the
+/// memo): two
 /// clips that fit one box can stray by different amounts, which decides
 /// whether a draw at a round corner is held.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ClipBoxes {
-    of: (Scissor, Option<(RoundedBox, u32)>, Option<RoundedBox>),
+    of: ClipBoxesKey,
     shape: Option<(RoundedBox, ClipCoverage)>,
     scissor: Scissor,
     scissor_box: Option<(RoundedBox, ClipCoverage)>,
@@ -705,36 +710,29 @@ where
         // A unit of the path is no longer on the target than the longer of
         // the transform's axes.
         let scale = transform[0].hypot(transform[1]).max(transform[2].hypot(transform[3]));
-        coverage = coverage.straying(strays * scale / self.fringe_width);
+        coverage = coverage.straying(strays.map(|strays| strays * scale / self.fringe_width));
         let in_force = self.clip_shape();
         if let Some((current, current_coverage)) = in_force {
+            // Each corner of what the two leave is a corner of one of them, or
+            // of both: it strays as far as that one's outline, or the nearer.
+            let clips = [&coverage, &current_coverage];
             if let Some(both) = current.intersection(&shape, self.fringe_width) {
-                if both == current {
-                    // The shape in force already clips to less. Where the
-                    // two are one box, each corner is the nearer of two
-                    // outlines, which strays no further than either.
-                    let strays = if shape == current {
-                        coverage.strays.min(current_coverage.strays)
-                    } else {
-                        current_coverage.strays
-                    };
-                    (shape, coverage) = (current, current_coverage.straying(strays));
+                let both_coverage = if both == current {
+                    current_coverage
                 } else if both == shape {
-                    // The new shape lies within the one in force: its own
-                    // corners, or nearer ones where the two meet, bound what
-                    // the two leave, as far as it strays itself.
+                    coverage
                 } else {
                     let Some(both_coverage) = both.coverage(self.fringe_width) else {
                         return false;
                     };
-                    // Each corner of what the two leave is a corner of one
-                    // of them.
-                    let strays = coverage.strays.max(current_coverage.strays);
-                    (shape, coverage) = (both, both_coverage.straying(strays));
-                }
+                    both_coverage
+                };
+                (shape, coverage) = (both, both_coverage.straying(both.corner_strays(clips)));
             } else if coverage.contains(&current) {
-                (shape, coverage) = (current, current_coverage);
-            } else if !current_coverage.contains(&shape) {
+                (shape, coverage) = (current, current_coverage.straying(current.corner_strays(clips)));
+            } else if current_coverage.contains(&shape) {
+                coverage = coverage.straying(shape.corner_strays(clips));
+            } else {
                 // The two make no one box. A box with square corners and
                 // parallel sides cuts the other one, which is in force.
                 let rect = |b: &RoundedBox| b.radii == [0.0, 0.0] && b.parallel(&current);
@@ -799,11 +797,7 @@ where
     fn clip_boxes(&mut self, shape: Option<(RoundedBox, ClipCoverage)>) -> ClipBoxes {
         let scissor = self.state().scissor;
         let cut = self.clip_cut();
-        let of = (
-            scissor,
-            shape.map(|(shape, coverage)| (shape, coverage.strays.to_bits())),
-            cut,
-        );
+        let of = (scissor, shape.map(|(shape, coverage)| (shape, coverage.strays)), cut);
         if let Some(last) = self.last_clip_boxes.as_ref().filter(|last| last.of == of) {
             return *last;
         }
@@ -824,21 +818,20 @@ where
             },
             (scissor_box, cut) => scissor_box.or(cut),
         };
-        // The round corners a square scissor leaves are the shape's; a
-        // rounded scissor's own are exact.
-        let both = match (shape, scissor_box) {
-            (Some((shape, coverage)), Some(scissor_box)) => {
-                let strays = if scissor_box.radii == [0.0; 2] {
-                    coverage.strays
-                } else {
-                    0.0
-                };
-                shape
+        // A corner the shape leaves strays as its outline does; the
+        // scissor's own are exact.
+        let both =
+            match (shape, scissor_box) {
+                (Some((shape, coverage)), Some(scissor_box)) => shape
                     .with_scissor(&scissor_box, self.fringe_width)
-                    .map(|(both, both_coverage)| (both, both_coverage.straying(strays)))
-            }
-            _ => None,
-        };
+                    .map(|(both, both_coverage)| {
+                        let exact = scissor_box
+                            .coverage(self.fringe_width)
+                            .unwrap_or(ClipCoverage::EVERYWHERE);
+                        (both, both_coverage.straying(both.corner_strays([&coverage, &exact])))
+                    }),
+                _ => None,
+            };
         let boxes = match both {
             Some(both) => ClipBoxes {
                 of,
@@ -2016,7 +2009,7 @@ fn a_scissor_takes_no_slack_from_the_clips_outline() {
     let mut clip = Path::new();
     clip.rounded_rect(100.0, 100.0, 800.0, 800.0, 400.0);
     let (_, strays) = RoundedBox::fit_outline(&clip).unwrap();
-    assert!(strays > 0.08, "{strays}");
+    assert!(strays.iter().all(|&strays| strays > 0.08), "{strays:?}");
     let triangle = |reach: f32| {
         let mut path = Path::new();
         path.move_to(500.0, 400.0);

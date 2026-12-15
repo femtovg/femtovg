@@ -88,63 +88,105 @@ fn a_clip_is_not_held_by_the_strays_of_an_earlier_clip_with_its_box() {
     }
 }
 
+/// The boxes a step's clips are drawn from: one, one shifted to overlap it,
+/// a larger one about it and a smaller one inside it.
+const BOXES: [(f32, f32, f32, f32); 4] = [
+    (40.0, 30.0, 240.0, 180.0),
+    (70.0, 30.0, 240.0, 180.0),
+    (20.0, 10.0, 280.0, 220.0),
+    (60.0, 50.0, 200.0, 140.0),
+];
+
+/// A clip of a step: one of [`BOXES`], its corners cubic or quadratic.
+#[derive(Clone, Copy, Debug)]
+struct Clip {
+    box_index: usize,
+    quad_corners: bool,
+    radius: f32,
+}
+
+impl Clip {
+    fn path(self) -> Path {
+        let (x, y, w, h) = BOXES[self.box_index];
+        if self.quad_corners {
+            quad_rounded_rect(x, y, w, h, self.radius)
+        } else {
+            cubic_rounded_rect(x, y, w, h, self.radius)
+        }
+    }
+}
+
 /// One random step: under a scissor or none, one or two fills of a rounded
-/// rect under a clip of one box with cubic or quadratic corners, the radii
-/// of the clip and the fill a little apart or the same.
+/// rect under one clip, or two nested of the same, overlapping or enclosing
+/// boxes, the radii of the clips and the fill a little apart or the same.
 #[derive(Clone, Copy, Debug)]
 struct Step {
-    quad_corners: bool,
-    clip_radius: f32,
+    clips: [Option<Clip>; 2],
+    fill_box: usize,
     fill_radius: f32,
     scissor: Option<(f32, f32, f32, f32)>,
     fills: usize,
 }
 
 fn draw_step(canvas: &mut Canvas<WGPURenderer>, step: Step) {
-    let (x, y, w, h) = (40.0, 30.0, 240.0, 180.0);
-    let clip = if step.quad_corners {
-        quad_rounded_rect(x, y, w, h, step.clip_radius)
-    } else {
-        cubic_rounded_rect(x, y, w, h, step.clip_radius)
-    };
+    let (x, y, w, h) = BOXES[step.fill_box];
     let fill = cubic_rounded_rect(x, y, w, h, step.fill_radius);
     canvas.save();
     if let Some((sx, sy, sw, sh)) = step.scissor {
         canvas.scissor(sx, sy, sw, sh);
     }
     for _ in 0..step.fills {
-        clipped_fill(canvas, &clip, &fill);
+        canvas.save();
+        for clip in step.clips.iter().flatten() {
+            canvas.clip_path(&clip.path(), FillRule::NonZero);
+        }
+        canvas.fill_path(&fill, &Paint::color(Color::rgb(0, 0, 160)));
+        canvas.restore();
     }
     canvas.restore();
 }
 
+fn random_step(rng: &mut rand::rngs::StdRng) -> Step {
+    let radius = [40.0, 40.25, 40.5, 60.0][rng.random_range(0..4)];
+    let clip = |rng: &mut rand::rngs::StdRng| Clip {
+        box_index: rng.random_range(0..BOXES.len()),
+        quad_corners: rng.random_bool(0.5),
+        radius: radius + [0.0, 0.0, 0.25][rng.random_range(0..3)],
+    };
+    let first = clip(rng);
+    let second = if rng.random_bool(0.5) { Some(clip(rng)) } else { None };
+    let fill_box = if rng.random_bool(0.5) {
+        first.box_index
+    } else {
+        second.map_or(first.box_index, |clip| clip.box_index)
+    };
+    Step {
+        clips: [Some(first), second],
+        fill_box,
+        fill_radius: radius - [0.0, 0.1, 0.3, 0.36, 0.6][rng.random_range(0..5)],
+        scissor: rng.random_bool(0.4).then(|| {
+            [
+                (0.0, 0.0, 320.0, 240.0),
+                (20.0, 20.0, 200.0, 150.0),
+                (100.0, 0.0, 220.0, 240.0),
+            ][rng.random_range(0..3)]
+        }),
+        fills: rng.random_range(1..3),
+    }
+}
+
 /// Draw order: each step of a seeded run draws on a canvas that drew the
-/// steps before it what it draws on a fresh canvas.
+/// steps before it what it draws on a fresh canvas. `CLIP_ORDER_SEEDS` runs
+/// more seeds than the default.
 #[test]
 fn clipped_draws_do_not_depend_on_earlier_clips() {
     let Some((device, queue)) = headless_device() else {
         return;
     };
-    for seed in 0..6u64 {
+    let seeds = std::env::var("CLIP_ORDER_SEEDS").map_or(32, |seeds| seeds.parse().unwrap());
+    for seed in 0..seeds {
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let steps: Vec<Step> = (0..10)
-            .map(|_| {
-                let clip_radius = [40.0, 40.25, 40.5, 60.0][rng.random_range(0..4)];
-                Step {
-                    quad_corners: rng.random_bool(0.5),
-                    clip_radius,
-                    fill_radius: clip_radius - [0.0, 0.1, 0.36, 0.6][rng.random_range(0..4)],
-                    scissor: rng.random_bool(0.4).then(|| {
-                        [
-                            (0.0, 0.0, 320.0, 240.0),
-                            (20.0, 20.0, 200.0, 150.0),
-                            (100.0, 0.0, 220.0, 240.0),
-                        ][rng.random_range(0..3)]
-                    }),
-                    fills: rng.random_range(1..3),
-                }
-            })
-            .collect();
+        let steps: Vec<Step> = (0..10).map(|_| random_step(&mut rng)).collect();
         let in_turn = render_frames(&device, &queue, W, H, Color::white(), steps.len(), |canvas, frame| {
             draw_step(canvas, steps[frame]);
         });

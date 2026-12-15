@@ -131,3 +131,51 @@ fn a_clip_inside_another_is_held_by_its_own_outline() {
     let alone = clipped(&device, &queue, &[&quad], &fill);
     assert_eq!(differing(&clipped(&device, &queue, &[&outer, &quad], &fill), &alone), 0);
 }
+
+/// Two clips whose boxes overlap leave a box with the corners of both: here
+/// the left two of a quadratic-cornered clip, the right two of a cubic one.
+/// Each corner holds a draw as far as its own clip's outline strays. A fill
+/// that pokes out at every corner is clipped, as under a cubic clip of that
+/// box alone; one that pokes out only at the quadratic corners is held.
+#[test]
+fn overlapping_clips_hold_each_corner_by_its_own_clip() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let (y, w, h) = (30.0, 240.0, 180.0);
+    let cubic = cubic_rounded_rect(40.0, y, w, h, R);
+    let quad = quad_rounded_rect(70.0, y, w, h);
+    // What the two leave: x from 70 to 280.
+    let (x, w) = (70.0, 210.0);
+    let everywhere = cubic_rounded_rect(x, y, w, h, R - 0.3);
+    let at_the_left = {
+        let mut p = Path::new();
+        p.rounded_rect_varying(x, y, w, h, R - 0.3, R, R, R - 0.3);
+        p
+    };
+    let unclipped = |fill: &Path| clipped(&device, &queue, &[], fill);
+    let cubic_alone = clipped(&device, &queue, &[&cubic_rounded_rect(x, y, w, h, R)], &everywhere);
+    assert_ne!(
+        differing(&cubic_alone, &unclipped(&everywhere)),
+        0,
+        "the cubic corners must clip"
+    );
+    let mut moved = Vec::new();
+    for (order, clips) in [
+        ("cubic, then quad", [&cubic, &quad]),
+        ("quad, then cubic", [&quad, &cubic]),
+    ] {
+        let held = clipped(&device, &queue, &clips, &at_the_left);
+        moved.push((
+            order,
+            "poking out at every corner",
+            differing(&clipped(&device, &queue, &clips, &everywhere), &cubic_alone),
+        ));
+        moved.push((
+            order,
+            "poking out at the quadratic corners",
+            differing(&held, &unclipped(&at_the_left)),
+        ));
+    }
+    assert!(moved.iter().all(|(_, _, n)| *n == 0), "pixels moved: {moved:?}");
+}

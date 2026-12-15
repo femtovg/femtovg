@@ -50,11 +50,11 @@ All notable changes to this project will be documented in this file.
   box can stray from it by different amounts (cubic and quadratic corners),
   and the first clip's amount decided whether a fill at the second's corners
   was drawn unclipped.
-- Nested rounded clips no longer draw a fill unclipped at the corners where
-  the stricter of them alone would clip it. A clip nested in one of the same
-  box, or inside a larger one, took the looser clip's allowance for how far
-  its outline strays from its box (quadratic corners stray ten times as far
-  as cubic ones).
+- Nested rounded clips no longer draw a fill unclipped at corners where the
+  clip that makes the corner would clip it. Each corner of what two clips
+  leave now keeps the allowance of its own clip for how far its outline
+  strays from its box (quadratic corners stray ten times as far as cubic
+  ones); before, a nested clip took the looser clip's allowance.
 
 ## [0.29.1] - 2026-12-05
 
