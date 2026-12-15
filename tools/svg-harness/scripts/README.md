@@ -4,7 +4,7 @@ Accuracy and cost of a femtovg change, measured on the SVG corpus against browse
 the `svg-harness` binary (`tools/svg-harness`) and the browsers; every report is a set of Markdown tables, ready
 for a pull request.
 
-Requirements: Python 3.9 or later with Pillow and numpy, a Rust toolchain, headless Chromium
+Requirements: Python 3.9 or later with Pillow and NumPy (1.22 or later for soak), a Rust toolchain, headless Chromium
 (`npx @puppeteer/browsers install chrome-headless-shell@stable`), Firefox, and a working WGPU adapter.
 Set `CHROMIUM` or `FIREFOX` to the executable if discovery fails.
 
@@ -124,4 +124,11 @@ A pixel differs when a channel is more than 16/255 off; a frame's metric is the 
 - `timing.py` alternates the builds and reports frame 1 apart from the steady state. It warns when the load
   average is high; background work shifts a median by a few percent. For small differences, `timing.py instr`
   counts instructions instead.
+  To check run-to-run variation, use `./timing.py base base FILE`. Both runs in each pair are independent
+  even when the build names match. In the default and `instr` reports, A and B show each build's median.
+  Change is the median of the percentage changes within pairs. A dash means a measurement was unavailable
+  or nonpositive in at least one pair.
+- In soak reports, A and B pool all frames for the median and nearest-rank p95 and p99.
+  The p50 change and spread use paired pass medians. The p95 and p99 changes compare the pooled percentiles.
+  A memory peak requires readings for every frame. Held memory uses the final frame of the last run.
 - Peak memory on the GPU lives in the process footprint (graphics memory), not in the resident set.
