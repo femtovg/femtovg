@@ -5417,6 +5417,15 @@ fn png_glyphs_drawn_directly_use_an_ephemeral_atlas() {
     }
 }
 
+/// Uploads per new atlas texture besides its glyphs: with `debug_inspector`, debug builds fill
+/// each new glyph texture with red first.
+#[cfg(all(test, any(feature = "swash", all(feature = "textlayout", feature = "image-loading"))))]
+const UPLOADS_PER_NEW_TEXTURE: usize = if cfg!(all(feature = "debug_inspector", debug_assertions)) {
+    1
+} else {
+    0
+};
+
 /// A canvas with the PNG glyph font, and a function that fills its glyph at each of `sizes`
 /// font sizes in px and ends the frame. Each size above 256 px takes an atlas texture (1 MiB)
 /// of its own in the atlas of directly drawn color glyphs.
@@ -5460,7 +5469,12 @@ fn a_steady_frame_of_large_color_glyphs_bakes_none_again() {
             .as_ref()
             .expect("the atlas outlives the frame");
         assert_eq!(atlas.glyph_textures.borrow().len(), sizes.len());
-        assert_eq!(canvas.renderer.image_update_count, sizes.len(), "bitmaps uploaded");
+        // Each size takes a texture of its own.
+        assert_eq!(
+            canvas.renderer.image_update_count,
+            sizes.len() * (1 + UPLOADS_PER_NEW_TEXTURE),
+            "bitmaps uploaded"
+        );
         assert_eq!(canvas.renderer.image_allocation_attempts, sizes.len(), "textures made");
         assert_eq!(canvas.renderer.image_deletion_count, 0);
     }
@@ -5483,7 +5497,11 @@ fn the_ephemeral_atlas_drops_the_textures_a_frame_no_longer_draws_from() {
         assert_eq!(atlas.rendered_glyphs.borrow().len(), 2, "step {step}");
         // The still glyph is baked once, the growing one in each frame, and each frame
         // releases the texture of the size before it.
-        assert_eq!(canvas.renderer.image_update_count, 2 + step, "step {step}");
+        assert_eq!(
+            canvas.renderer.image_update_count,
+            (2 + step) * (1 + UPLOADS_PER_NEW_TEXTURE),
+            "step {step}"
+        );
         assert_eq!(canvas.renderer.image_deletion_count, step, "step {step}");
         // Each glyph keeps drawing from its own texture, whose index moved.
         let mut drawn: Vec<ImageId> = canvas
@@ -5529,7 +5547,10 @@ fn the_ephemeral_atlas_keeps_no_more_than_its_byte_limit_past_a_flush() {
         let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap();
         assert_eq!(atlas.glyph_textures.borrow().len(), most_textures);
         assert_eq!(atlas.rendered_glyphs.borrow().len(), most_textures);
-        assert_eq!(canvas.renderer.image_update_count, most_textures + frames * over);
+        assert_eq!(
+            canvas.renderer.image_update_count,
+            (most_textures + frames * over) * (1 + UPLOADS_PER_NEW_TEXTURE)
+        );
         assert_eq!(canvas.renderer.image_deletion_count, frames * over);
     }
 }
