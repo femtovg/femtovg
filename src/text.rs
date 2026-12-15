@@ -931,7 +931,9 @@ impl GlyphAtlas {
         let (glyph_representation, glyph_metrics, scale) = {
             let scale = font.scale(raster_size);
             // A smaller copy is made from the largest strike, which the cell below is sized from.
-            // Otherwise the bitmap comes from the smallest strike that is not below its size.
+            // Otherwise the bitmap comes from the smallest strike that is not below its size, as
+            // FreeType and Skia choose it (Android, Linux). CoreText rounds the size first, so from
+            // a strike's size to half a pixel above it, it takes that strike where this takes the next.
             let pixels_per_em = if raster_size == font_size {
                 raster_size.ceil() as u16
             } else {
@@ -1083,7 +1085,8 @@ impl GlyphAtlas {
         let Some(font_ref) = font.swash_font_ref().filter(|_| !font.has_color_layers(glyph_id)) else {
             return Ok(None);
         };
-        // The smallest strike that is not below the size; a smaller copy is made from the largest.
+        // The smallest strike that is not below the size, as FreeType and Skia choose it (see
+        // place_glyph); a smaller copy is made from the largest.
         let strikes = font_ref.color_strikes();
         let strike = if raster_size == font_size {
             strikes.find_by_nearest_ppem(raster_size.ceil() as u16, glyph_id)
