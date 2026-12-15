@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fnv::FnvHashMap;
 use rgb::bytemuck;
@@ -493,68 +495,73 @@ mod pipeline_eviction_tests {
     }
 }
 
+/// Opaque handle to device-level WGPU resources shared across [`WGPURenderer`]
+/// instances created for the same [`wgpu::Device`].
+///
+/// Holds the compiled shader module, viewport and draw bind group layouts,
+/// pipeline layouts, and render pipeline cache. Cloning is cheap (reference
+/// counted) and the handle can be shared across threads.
+///
+/// Create one up front with [`WGPUSharedResources::new`] or obtain one from an
+/// existing renderer via [`WGPURenderer::shared_resources`], then pass it to
+/// [`WGPURenderer::new_with_shared_resources`].
+#[derive(Clone, Debug)]
+pub struct WGPUSharedResources(Arc<DevicePipelines>);
+
+impl WGPUSharedResources {
+    /// Creates a new set of shareable renderer resources for `device`.
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self(Arc::new(DevicePipelines::new(device)))
+    }
+}
+
 #[derive(Debug)]
 struct DevicePipelines {
     device: wgpu::Device,
-    shader: Rc<wgpu::ShaderModule>,
+    shader: wgpu::ShaderModule,
     viewport: wgpu::BindGroupLayout,
     layouts: [DrawLayout; 2],
-    cache: Rc<RefCell<HashMap<PipelineState, CachedPipeline>>>,
-    epoch: std::cell::Cell<u64>,
+    cache: Mutex<HashMap<PipelineState, CachedPipeline>>,
+    epoch: AtomicU64,
 }
 
 impl DevicePipelines {
-    fn for_device(device: &wgpu::Device) -> Rc<Self> {
-        thread_local! {
-            static ENTRIES: RefCell<Vec<std::rc::Weak<DevicePipelines>>> = const { RefCell::new(Vec::new()) };
-        }
-        ENTRIES.with_borrow_mut(|entries| {
-            entries.retain(|p| p.strong_count() != 0);
-            if let Some(p) = entries
-                .iter()
-                .filter_map(std::rc::Weak::upgrade)
-                .find(|p| p.device == *device)
-            {
-                return p;
-            }
-            let module = wgpu::ShaderModuleDescriptor {
-                label: Some("femtovg"),
-                source: wgpu::ShaderSource::Wgsl(
-                    concat!(
-                        include_str!("wgpu/shader.wgsl"),
-                        "\n",
-                        include_str!("wgpu/filters.wgsl")
-                    )
-                    .into(),
-                ),
-            };
-            let shader_module = Rc::new(device.create_shader_module(module));
-            let viewport_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Bind Group Layout for Viewport uniform"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+    fn new(device: &wgpu::Device) -> Self {
+        let module = wgpu::ShaderModuleDescriptor {
+            label: Some("femtovg"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("wgpu/shader.wgsl"),
+                    "\n",
+                    include_str!("wgpu/filters.wgsl")
+                )
+                .into(),
+            ),
+        };
+        let shader = device.create_shader_module(module);
+        let viewport = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Bind Group Layout for Viewport uniform"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
 
-            let draw_layouts = [false, true].map(|mask| DrawLayout::new(device, &viewport_bind_group_layout, mask));
-            let p = Rc::new(Self {
-                device: device.clone(),
-                shader: shader_module,
-                viewport: viewport_bind_group_layout,
-                layouts: draw_layouts,
-                cache: Default::default(),
-                epoch: Default::default(),
-            });
-            entries.push(Rc::downgrade(&p));
-            p
-        })
+        let layouts = [false, true].map(|mask| DrawLayout::new(device, &viewport, mask));
+        Self {
+            device: device.clone(),
+            shader,
+            viewport,
+            layouts,
+            cache: Default::default(),
+            epoch: AtomicU64::new(0),
+        }
     }
 }
 
@@ -564,7 +571,7 @@ pub struct WGPURenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
 
-    shared: Rc<DevicePipelines>,
+    shared: Arc<DevicePipelines>,
 
     screen_view: [f32; 2],
 
@@ -718,9 +725,29 @@ impl WGPURenderer {
         Ok(())
     }
 
-    /// Creates a new renderer for the device.
+    /// Creates a new renderer for the device with its own unshared shader
+    /// module, bind group layouts, and render pipeline cache.
+    ///
+    /// To share those resources across multiple renderers on the same device,
+    /// use [`Self::new_with_shared_resources`].
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        let shared = DevicePipelines::for_device(&device);
+        let shared = WGPUSharedResources::new(&device);
+        Self::new_with_shared_resources(device, queue, &shared)
+    }
+
+    /// Creates a new renderer for `device` sharing the compiled shader module,
+    /// bind group and pipeline layouts, and render pipeline cache from `shared`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shared` was created for a different [`wgpu::Device`] than
+    /// `device`.
+    pub fn new_with_shared_resources(device: wgpu::Device, queue: wgpu::Queue, shared: &WGPUSharedResources) -> Self {
+        assert_eq!(
+            shared.0.device, device,
+            "WGPUSharedResources was created for a different wgpu::Device"
+        );
+        let shared = Arc::clone(&shared.0);
 
         let texture_descriptor = wgpu::TextureDescriptor {
             size: wgpu::Extent3d::default(),
@@ -803,6 +830,14 @@ impl WGPURenderer {
             flush_count: 0,
             render_target_reader: RenderTargetReader::default(),
         }
+    }
+
+    /// Returns an opaque handle to this renderer's device-level shared
+    /// resources, which can be passed to [`Self::new_with_shared_resources`] to
+    /// share compiled shaders, layouts, and cached pipelines with another
+    /// renderer on the same device.
+    pub fn shared_resources(&self) -> WGPUSharedResources {
+        WGPUSharedResources(Arc::clone(&self.shared))
     }
 
     /// Whether an upload to `image` waits for the next frame's command buffer
@@ -1198,8 +1233,7 @@ impl Renderer for WGPURenderer {
             return None;
         }
         self.flush_count += 1;
-        let epoch = self.shared.epoch.get() + 1;
-        self.shared.epoch.set(epoch);
+        let epoch = self.shared.epoch.fetch_add(1, Ordering::Relaxed) + 1;
 
         // The bind groups recorded below hold this buffer, so it cannot grow mid-frame.
         let needed_slots = commands.len() as u64 * UNIFORM_SLOTS_PER_COMMAND;
@@ -1329,9 +1363,7 @@ impl Renderer for WGPURenderer {
             self.empty_texture_view.clone(),
             self.sampler_cache.clone(),
             self.uniform_buffer.clone(),
-            self.shared.shader.clone(),
-            self.shared.layouts.clone(),
-            self.shared.cache.clone(),
+            Arc::clone(&self.shared),
             epoch,
         );
 
@@ -1533,7 +1565,7 @@ impl Renderer for WGPURenderer {
         self.viewport_bind_groups.evict(self.flush_count);
         self.shared_stencils.evict(self.flush_count);
         evict_least_recently_used(
-            &mut self.shared.cache.borrow_mut(),
+            &mut self.shared.cache.lock().unwrap_or_else(|e| e.into_inner()),
             epoch,
             PIPELINE_CACHE_CAPACITY,
             PIPELINE_RECENT_FLUSHES,
@@ -3960,7 +3992,7 @@ struct CommandToPipelineAndBindGroupMapper {
     sampler_cache: SamplerCache,
     uniform_buffer: wgpu::Buffer,
     current_uniforms: Option<UniformArray>,
-    shader_module: Rc<wgpu::ShaderModule>,
+    shared: Arc<DevicePipelines>,
 
     current_bind_group_state: Option<BindGroupState>,
     current_bind_group: Option<wgpu::BindGroup>,
@@ -3970,9 +4002,6 @@ struct CommandToPipelineAndBindGroupMapper {
     /// each is made once a flush, not at every change. The images and the
     /// uniform buffer they hold do not change within a flush.
     bind_groups: FnvHashMap<BindGroupState, wgpu::BindGroup>,
-    /// Without and with a coverage mask.
-    draw_layouts: [DrawLayout; 2],
-    pipeline_cache: Rc<RefCell<HashMap<PipelineState, CachedPipeline>>>,
     flush_count: u64,
 }
 
@@ -3982,9 +4011,7 @@ impl CommandToPipelineAndBindGroupMapper {
         empty_texture_view: wgpu::TextureView,
         sampler_cache: SamplerCache,
         uniform_buffer: wgpu::Buffer,
-        shader_module: Rc<wgpu::ShaderModule>,
-        draw_layouts: [DrawLayout; 2],
-        pipeline_cache: Rc<RefCell<HashMap<PipelineState, CachedPipeline>>>,
+        shared: Arc<DevicePipelines>,
         flush_count: u64,
     ) -> Self {
         Self {
@@ -3993,12 +4020,10 @@ impl CommandToPipelineAndBindGroupMapper {
             sampler_cache,
             uniform_buffer,
             current_uniforms: None,
-            shader_module,
+            shared,
             current_bind_group_state: None,
             current_bind_group: None,
             bind_groups: FnvHashMap::default(),
-            draw_layouts,
-            pipeline_cache,
             flush_count,
         }
     }
@@ -4070,7 +4095,7 @@ impl CommandToPipelineAndBindGroupMapper {
                 bind_group_state.materialize(
                     &self.device,
                     images,
-                    &self.draw_layouts[usize::from(bind_group_state.clip_mask.is_some())].bind_group,
+                    &self.shared.layouts[usize::from(bind_group_state.clip_mask.is_some())].bind_group,
                     &self.empty_texture_view,
                     &self.sampler_cache,
                     &self.uniform_buffer,
@@ -4110,17 +4135,20 @@ impl CommandToPipelineAndBindGroupMapper {
 
         // An unchanged pipeline was looked up, and stamped with this flush, when it was bound.
         if render_pass_builder.current_pipeline_state.as_ref() != Some(&pipeline_state) {
-            let mut pipeline_cache = self.pipeline_cache.borrow_mut();
-            let render_pipeline = pipeline_cache.entry(pipeline_state.clone()).or_insert_with(|| {
-                let layout = &self.draw_layouts[usize::from(pipeline_state.clip_mask)].pipeline;
-                let pipeline = pipeline_state.materialize(&self.device, layout, &self.shader_module);
-                CachedPipeline {
-                    pipeline,
-                    last_used: self.flush_count,
-                }
-            });
-            render_pipeline.last_used = self.flush_count;
-            render_pass.set_pipeline(&render_pipeline.pipeline);
+            let pipeline = {
+                let mut pipeline_cache = self.shared.cache.lock().unwrap_or_else(|e| e.into_inner());
+                let render_pipeline = pipeline_cache.entry(pipeline_state.clone()).or_insert_with(|| {
+                    let layout = &self.shared.layouts[usize::from(pipeline_state.clip_mask)].pipeline;
+                    let pipeline = pipeline_state.materialize(&self.device, layout, &self.shared.shader);
+                    CachedPipeline {
+                        pipeline,
+                        last_used: self.flush_count,
+                    }
+                });
+                render_pipeline.last_used = self.flush_count;
+                render_pipeline.pipeline.clone()
+            };
+            render_pass.set_pipeline(&pipeline);
             render_pass_builder.current_pipeline_state = Some(pipeline_state);
         }
     }
@@ -4154,5 +4182,40 @@ fn blend_factor(factor: BlendFactor) -> wgpu::BlendFactor {
         BlendFactor::DstAlpha => wgpu::BlendFactor::DstAlpha,
         BlendFactor::OneMinusDstAlpha => wgpu::BlendFactor::OneMinusDstAlpha,
         BlendFactor::SrcAlphaSaturate => wgpu::BlendFactor::SrcAlphaSaturated,
+    }
+}
+
+#[cfg(test)]
+mod shared_resources_tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shared_resources_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<WGPUSharedResources>();
+    }
+
+    #[test]
+    fn shared_resources_identity_matches_api_intent() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let shared = WGPUSharedResources::new(&device);
+        let r1 = WGPURenderer::new_with_shared_resources(device.clone(), queue.clone(), &shared);
+        let r2 = WGPURenderer::new_with_shared_resources(device.clone(), queue.clone(), &r1.shared_resources());
+        let r3 = WGPURenderer::new(device, queue);
+
+        assert!(Arc::ptr_eq(&r1.shared, &shared.0));
+        assert!(Arc::ptr_eq(&r1.shared, &r2.shared));
+        assert!(!Arc::ptr_eq(&r1.shared, &r3.shared));
     }
 }

@@ -6,8 +6,9 @@
 #![cfg(feature = "wgpu")]
 
 use femtovg::{
-    renderer::WGPURenderer, BlendFactor, Canvas, Color, DrawCommand, FillRule, GlyphDrawCommands, ImageFilter,
-    ImageFlags, LayerEffects, Paint, Path, PixelFormat, Quad,
+    renderer::{WGPURenderer, WGPUSharedResources},
+    BlendFactor, Canvas, Color, DrawCommand, FillRule, GlyphDrawCommands, ImageFilter, ImageFlags, LayerEffects, Paint,
+    Path, PixelFormat, Quad,
 };
 
 mod common;
@@ -166,5 +167,111 @@ fn alternating_flushes_reuse_their_pipelines_after_the_first_round() {
         rounds[1].iter().all(|&alive| alive == settled),
         "{settled} pipelines were alive after the first round, but the second round's flushes left {:?}",
         rounds[1]
+    );
+}
+
+/// Two renderers sharing a [`WGPUSharedResources`] handle reuse the same
+/// pipeline layouts and cached render pipelines.
+#[test]
+fn shared_resources_reuses_layouts_and_pipelines_across_renderers() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let baseline_pl = device.get_internal_counters().hal.pipeline_layouts.read();
+
+    let shared = WGPUSharedResources::new(&device);
+    let mut canvas_a = Canvas::new(WGPURenderer::new_with_shared_resources(
+        device.clone(),
+        queue.clone(),
+        &shared,
+    ))
+    .expect("canvas_a");
+    let mut canvas_b = Canvas::new(WGPURenderer::new_with_shared_resources(
+        device.clone(),
+        queue.clone(),
+        &canvas_a.renderer().shared_resources(),
+    ))
+    .expect("canvas_b");
+
+    assert_eq!(
+        device.get_internal_counters().hal.pipeline_layouts.read() - baseline_pl,
+        2,
+        "shared renderers should create only 2 draw pipeline layouts"
+    );
+
+    let target = target(&device);
+    let red = Paint::color(Color::rgb(255, 0, 0));
+    canvas_a.set_size(SIZE, SIZE, 1.0);
+    canvas_b.set_size(SIZE, SIZE, 1.0);
+
+    canvas_a.fill_path(&rect(), &red);
+    let after_a = live_pipelines_after_flush(&device, &queue, &mut canvas_a, &target);
+
+    canvas_b.fill_path(&rect(), &red);
+    let after_b = live_pipelines_after_flush(&device, &queue, &mut canvas_b, &target);
+    assert_eq!(
+        after_b, after_a,
+        "second renderer sharing WGPUSharedResources should reuse all {after_a} cached pipelines"
+    );
+}
+
+/// Renderers created with [`WGPURenderer::new`] do not implicitly share
+/// layouts or pipeline caches through global or thread-local state.
+#[test]
+fn unshared_renderers_keep_independent_layouts_and_pipelines() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let baseline_pl = device.get_internal_counters().hal.pipeline_layouts.read();
+
+    let mut canvas_a = Canvas::new(WGPURenderer::new(device.clone(), queue.clone())).expect("canvas_a");
+    let mut canvas_b = Canvas::new(WGPURenderer::new(device.clone(), queue.clone())).expect("canvas_b");
+
+    assert_eq!(
+        device.get_internal_counters().hal.pipeline_layouts.read() - baseline_pl,
+        4,
+        "two unshared renderers should each create their own 2 pipeline layouts"
+    );
+
+    let target = target(&device);
+    let red = Paint::color(Color::rgb(255, 0, 0));
+    canvas_a.set_size(SIZE, SIZE, 1.0);
+    canvas_b.set_size(SIZE, SIZE, 1.0);
+
+    canvas_a.fill_path(&rect(), &red);
+    let after_a = live_pipelines_after_flush(&device, &queue, &mut canvas_a, &target);
+
+    canvas_b.fill_path(&rect(), &red);
+    let after_b = live_pipelines_after_flush(&device, &queue, &mut canvas_b, &target);
+    assert_eq!(
+        after_b,
+        2 * after_a,
+        "two unshared renderers should keep independent pipeline caches"
+    );
+}
+
+/// Passing a [`WGPUSharedResources`] handle created for one device into a
+/// renderer for another device panics immediately with a clear message.
+#[test]
+fn shared_resources_rejects_mismatched_device() {
+    let Some((device_a, _queue_a)) = headless_device() else {
+        return;
+    };
+    let Some((device_b, queue_b)) = headless_device() else {
+        return;
+    };
+    let shared_a = WGPUSharedResources::new(&device_a);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = WGPURenderer::new_with_shared_resources(device_b, queue_b, &shared_a);
+    }));
+    let err = result.expect_err("expected panic when pairing WGPUSharedResources with a different device");
+    let msg = err
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(
+        msg.contains("different wgpu::Device"),
+        "unexpected panic message: {msg}"
     );
 }
