@@ -155,11 +155,12 @@ impl LayerEffects {
     /// `(x, y, width, height)`, given in the coordinate system current at
     /// [`begin_layer`](Canvas::begin_layer), as a scissor's is: Skia's
     /// `saveLayer` bounds. The layer's store then spans the rect and what
-    /// its filters reach around it, rounded up to one of a few sizes so that
-    /// layers of about the same size share a pooled store, where that is
-    /// smaller than the scissor or the target the store would otherwise
-    /// span: a small group under a large clip - an SVG filter region as
-    /// large as the canvas - costs the memory and filter work of its size. The pixels are those of
+    /// its filters reach around it, where that is smaller than the scissor
+    /// or the target the store would otherwise span: a small group under a
+    /// large clip - an SVG filter region as large as the canvas - costs the
+    /// memory and filter work of its size. The store is at least 512 px a
+    /// side, and may be a free one up to four times the rect's need, so
+    /// that layers of many sizes share a few stores. The pixels are those of
     /// the uncropped store, but for the rounding of filter samples, which
     /// depends on the store's size.
     ///
@@ -478,9 +479,25 @@ where
                 StoreSpan::padded(bounds.minx, bounds.miny, bounds.maxx, bounds.maxy, pad)
             })
             .filter(StoreSpan::is_finite);
-        let crop = |plan: StorePlan| match content {
-            Some(content) => plan.cropped_to(content, transient::LAYER_GRANULARITY),
-            None => plan,
+        // Render-target storage is premultiplied and vertically flipped;
+        // FLIP_Y makes the unfiltered composite sample it upright.
+        let flags = ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y;
+        // The crop, grown to the smallest free store that holds it within
+        // CROP_REUSE_WASTE times its area: the pool hands out exact sizes, so
+        // crops of many sizes would otherwise each take a store, and a set of
+        // filter images, of their own.
+        let free = &self.transients.free;
+        let crop = |full: StorePlan| {
+            let Some(content) = content else { return full };
+            let plan = full.cropped_to(content, transient::LAYER_GRANULARITY);
+            if plan == full {
+                return plan;
+            }
+            free.sizes_within(flags, [plan.width, plan.height], [full.width, full.height])
+                .into_iter()
+                .take_while(|[w, h]| w * h <= crate::budgets::CROP_REUSE_WASTE * plan.width * plan.height)
+                .find_map(|size| plan.placed_in(full, size, transient::LAYER_GRANULARITY))
+                .unwrap_or(plan)
         };
         let visible = crop(span.store(transient::LAYER_GRANULARITY));
         // The shadow the composite casts comes from wherever the store's
@@ -502,9 +519,6 @@ where
         // Past the backend's texture limit (2048 px on a VideoCore IV), an
         // ordinary layer passes through; effects that cannot safely expose
         // their source are suppressed below.
-        // Render-target storage is premultiplied and vertically flipped;
-        // FLIP_Y makes the unfiltered composite sample it upright.
-        let flags = ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y;
         let mut image = plan
             .fits(limit)
             .then(|| self.acquire_transient_image(plan.width, plan.height, flags).ok())
@@ -2294,7 +2308,7 @@ fn default_layer_effects_are_the_no_op_effects_new_describes() {
 fn content_bounds_crop_a_layer_store_to_its_content() {
     use crate::ImageFilter;
     let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
-    canvas.set_size(800, 600, 1.0);
+    canvas.set_size(1600, 1200, 1.0);
     let blur = [ImageFilter::gaussian_blur(4.0)];
     let store = |canvas: &Canvas<RecordingRenderer>| {
         let record = canvas.layers.last().unwrap();
@@ -2306,7 +2320,7 @@ fn content_bounds_crop_a_layer_store_to_its_content() {
     let (origin, width, height, full_work) = store(&canvas);
     assert_eq!(
         (origin, width, height),
-        ((-14.0, -14.0), 832, 640),
+        ((-14.0, -14.0), 1664, 1280),
         "the canvas and the blur's reach"
     );
     canvas.end_layer();
@@ -2314,20 +2328,20 @@ fn content_bounds_crop_a_layer_store_to_its_content() {
     canvas.flush_to_output(());
 
     // Content at (100, 100) 40 x 40 and 14 px of reach: x and y 86..154, in
-    // the 64 px steps of the full store from -14.
+    // the 64 px steps of the full store from -14, at least 512 px a side.
     let bounded = LayerEffects::new()
         .with_filters(&blur)
         .with_content_bounds(100.0, 100.0, 40.0, 40.0);
     assert!(canvas.begin_layer(&bounded));
     let (origin, width, height, work) = store(&canvas);
-    assert_eq!((origin, width, height), ((50.0, 50.0), 128, 128));
+    assert_eq!((origin, width, height), ((50.0, 50.0), 512, 512));
     canvas.end_layer();
     let bytes = canvas.transient_image_bytes();
     assert!(
-        bytes * 30 < full_bytes,
+        bytes * 8 < full_bytes,
         "{bytes} bytes against {full_bytes} for the canvas"
     );
-    assert!(work * 30 < full_work, "work {work} against {full_work}");
+    assert!(work * 8 < full_work, "work {work} against {full_work}");
     canvas.flush_to_output(());
 
     // The bounds are under the transform current at begin_layer: 300..340
@@ -2336,7 +2350,7 @@ fn content_bounds_crop_a_layer_store_to_its_content() {
     canvas.translate(200.0, 100.0);
     assert!(canvas.begin_layer(&bounded));
     let (origin, width, height, _) = store(&canvas);
-    assert_eq!((origin, width, height), ((242.0, 178.0), 128, 128));
+    assert_eq!((origin, width, height), ((242.0, 178.0), 512, 512));
     canvas.end_layer();
     canvas.restore();
     canvas.flush_to_output(());
@@ -2491,4 +2505,46 @@ fn over_budget_effects_degrade_and_are_counted() {
     canvas.fill_path(&path, &Paint::color(Color::black()));
     canvas.flush_to_output(());
     assert_eq!(canvas.degraded_effects().shadows_omitted, 1);
+}
+
+/// A crop takes the smallest free store up to four times its area, placed
+/// to hold it within the store it would otherwise span, instead of a store
+/// of its own size: with the filter images sized like it, a frame of blurred
+/// shapes of many sizes allocates a few sets of images, not one a shape. A
+/// free store larger than that stays free.
+#[test]
+fn crops_reuse_a_free_store_up_to_four_times_their_area() {
+    use crate::ImageFilter;
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    canvas.set_size(1920, 1080, 1.0);
+    let blur = [ImageFilter::gaussian_blur(2.0)];
+    let layer = |canvas: &mut Canvas<RecordingRenderer>, bounds: Option<[f32; 4]>| {
+        let mut fx = LayerEffects::new().with_filters(&blur);
+        if let Some([x, y, w, h]) = bounds {
+            fx = fx.with_content_bounds(x, y, w, h);
+        }
+        assert!(canvas.begin_layer(&fx));
+        let record = canvas.layers.last().unwrap();
+        let store = (record.origin, record.width, record.height);
+        canvas.end_layer();
+        store
+    };
+    let allocations = |canvas: &Canvas<RecordingRenderer>| canvas.renderer.image_allocation_attempts;
+
+    // The whole canvas, then 700 x 500, which the free canvas-sized store
+    // would hold at over four times its area: it takes one of its own.
+    let (_, full_width, _) = layer(&mut canvas, None);
+    let after_full = allocations(&canvas);
+    let (_, width, height) = layer(&mut canvas, Some([100.0, 100.0, 700.0, 500.0]));
+    assert!(width < full_width, "{width} x {height}");
+    let after_second = allocations(&canvas);
+    assert!(after_second > after_full, "the second crop took the canvas's store");
+    // 200 x 200 would take 512 x 512; it takes the 700 x 500 crop's store,
+    // placed on the grid around it, and allocates nothing.
+    let (origin, w, h) = layer(&mut canvas, Some([1500.0, 700.0, 200.0, 200.0]));
+    assert_eq!((w, h), (width, height));
+    assert!(origin.0 <= 1490.0 && origin.0 + w as f32 >= 1710.0, "{origin:?}");
+    assert!(origin.1 <= 690.0 && origin.1 + h as f32 >= 910.0, "{origin:?}");
+    assert_eq!(allocations(&canvas), after_second, "the third crop allocated");
+    canvas.flush_to_output(());
 }

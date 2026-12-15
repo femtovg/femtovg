@@ -59,6 +59,25 @@ impl FreeImages {
         self.by_info.clear();
         self.ids.clear();
     }
+
+    /// The sizes of the free RGBA8 images with `flags` that are at least
+    /// `min` and at most `max` on each side, smallest area first.
+    pub(crate) fn sizes_within(&self, flags: ImageFlags, min: [usize; 2], max: [usize; 2]) -> Vec<[usize; 2]> {
+        let mut sizes: Vec<[usize; 2]> = self
+            .by_info
+            .iter()
+            .filter(|(info, ids)| {
+                !ids.is_empty()
+                    && info.flags() == flags
+                    && info.format() == PixelFormat::Rgba8
+                    && (min[0]..=max[0]).contains(&info.width())
+                    && (min[1]..=max[1]).contains(&info.height())
+            })
+            .map(|(info, _)| [info.width(), info.height()])
+            .collect();
+        sizes.sort_by_key(|[w, h]| (w * h, *w));
+        sizes
+    }
 }
 
 /// Default cap on live transient memory. A Raspberry Pi Zero's GPU share is

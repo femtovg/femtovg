@@ -134,11 +134,9 @@ impl StorePlan {
     /// which halves an image from its origin, keeps its texel grid. Never
     /// empty: one step at the origin when `span` lies outside the store.
     ///
-    /// Each side is one of a few sizes ([`approx_fit`]), as Skia sizes its
-    /// scratch textures, and the whole side when that is no larger: the pool
-    /// hands a store only to a layer of the same size, so crops of slightly
-    /// different sizes would each take a new store, more memory than the
-    /// one uncropped store they all share.
+    /// Each side is at least [`CROP_MIN_SIDE`], or the whole side when that
+    /// is no larger, so that small crops share sizes, and stores, with the
+    /// layers around them (see [`StorePlan::placed_in`]).
     pub(crate) fn cropped_to(self, span: StoreSpan, granularity: usize) -> Self {
         let step = granularity as f32;
         let axis = |origin: f32, size: usize, lo: f32, hi: f32| {
@@ -146,7 +144,7 @@ impl StorePlan {
             let (lo, hi) = (lo.floor().max(origin), hi.ceil().min(end));
             let (lo, hi) = if hi <= lo { (origin, origin) } else { (lo, hi) };
             let start = origin + ((lo - origin) / step).floor() * step;
-            let side = approx_fit(transient::round_up(((hi - start) as usize).max(1), granularity));
+            let side = transient::round_up(((hi - start) as usize).max(1), granularity).max(CROP_MIN_SIDE);
             if side >= size {
                 return (origin, size);
             }
@@ -164,6 +162,30 @@ impl StorePlan {
         }
     }
 
+    /// This crop of `parent` grown to `size`, a free store's: still within
+    /// `parent`, on its grid and holding the crop, or `None` when no such
+    /// place exists. A crop as large as a store the pool already holds draws
+    /// the same pixels and takes that store instead of a new one.
+    pub(crate) fn placed_in(self, parent: StorePlan, size: [usize; 2], granularity: usize) -> Option<Self> {
+        let step = granularity as f32;
+        let axis = |origin: f32, parent_size: usize, start: f32, len: usize, side: usize| {
+            let end = origin + parent_size as f32;
+            let side_f = side as f32;
+            if side > parent_size {
+                return None;
+            }
+            let at = origin + ((start.min(end - side_f) - origin) / step).floor() * step;
+            (at >= origin && at + side_f >= start + len as f32).then_some(at)
+        };
+        let x = axis(parent.origin.0, parent.width, self.origin.0, self.width, size[0])?;
+        let y = axis(parent.origin.1, parent.height, self.origin.1, self.height, size[1])?;
+        Some(Self {
+            origin: (x, y),
+            width: size[0],
+            height: size[1],
+        })
+    }
+
     /// Whether the backend can hold it: non-empty and within its texture
     /// `limit`.
     pub(crate) fn fits(&self, limit: usize) -> bool {
@@ -171,22 +193,14 @@ impl StorePlan {
     }
 }
 
-/// Skia's approximate fit for scratch textures (`GrResourceProvider::MakeApprox`):
-/// the next power of two up to 1024, then the next power of two or one and a
-/// half times one, so that similar sizes share one size. At least 64.
-pub(crate) fn approx_fit(side: usize) -> usize {
-    let side = side.max(64);
-    let pow2 = side.next_power_of_two();
-    if side <= 1024 || side == pow2 {
-        return pow2;
-    }
-    let mid = pow2 / 2 + pow2 / 4;
-    if side <= mid {
-        mid
-    } else {
-        pow2
-    }
-}
+/// The smallest side a cropped store takes. Crops of small shapes then share
+/// a few sizes, and with them their filter images, instead of each taking a
+/// set of its own; on qwen4-max at 1080p, 64 px left 77 allocations a frame
+/// against 33 at 512 px; master, whose stores all span the canvas, made 28.
+pub(crate) const CROP_MIN_SIDE: usize = 512;
+
+/// How many times its own area a crop may grow to take a free store.
+pub(crate) const CROP_REUSE_WASTE: usize = 4;
 
 /// `lo..hi` grown by up to `before` and `after` and rounded outward, as
 /// far as a store of `limit` pixels leaves room; short of room, each side
@@ -804,29 +818,23 @@ fn a_store_span_rounds_clamps_and_reaches() {
     assert!(!StoreSpan::padded(0.0, 0.0, 2049.0, 10.0, [0.0; 2]).store(64).fits(2048));
 }
 
-/// Crops take one of a few sizes per side, as Skia's approximate-fit scratch
-/// textures do, so that layers whose content is about the same size share a
-/// pooled store; a crop that would not be smaller than the store keeps it
-/// whole. Each crop stays on the store's grid and holds its span.
+/// A crop spans its span on the store's grid, at least [`CROP_MIN_SIDE`]
+/// a side, moved back to end within the store, and the whole side where
+/// that is no larger.
 #[test]
-fn crops_share_a_few_sizes_and_hold_their_span() {
-    assert_eq!(
-        [1, 64, 65, 129, 960, 1024, 1025, 1536, 1537, 2048, 2049].map(approx_fit),
-        [64, 64, 128, 256, 1024, 1024, 1536, 1536, 2048, 2048, 3072]
-    );
+fn crops_hold_their_span_on_the_grid_at_least_the_minimum_side() {
     let store = StoreSpan::padded(0.0, 0.0, 1920.0, 1080.0, [0.0; 2]).store(64);
-    // Two spans about 960 px across: one size, half the store.
-    let a = store.cropped_to(StoreSpan::padded(100.0, 50.0, 1060.0, 1010.0, [0.0; 2]), 64);
-    let b = store.cropped_to(StoreSpan::padded(520.0, 30.0, 1480.0, 1000.0, [0.0; 2]), 64);
-    assert_eq!((a.origin, a.width, a.height), ((64.0, 0.0), 1024, 1024));
-    assert_eq!((b.origin, b.width, b.height), ((512.0, 0.0), 1024, 1024));
-    // 1500..1900 takes 512 px, moved back on the grid to end within the store.
-    let edge = store.cropped_to(StoreSpan::padded(1500.0, 30.0, 1900.0, 60.0, [0.0; 2]), 64);
-    assert_eq!((edge.origin, edge.width, edge.height), ((1408.0, 0.0), 512, 64));
-    // Wider than the largest size short of the store: the store's side.
-    let wide = store.cropped_to(StoreSpan::padded(10.0, 10.0, 1700.0, 60.0, [0.0; 2]), 64);
-    assert_eq!((wide.origin, wide.width, wide.height), ((0.0, 0.0), 1920, 64));
-    // A span outside the store: one step at its origin.
+    let small = store.cropped_to(StoreSpan::padded(100.0, 50.0, 140.0, 90.0, [0.0; 2]), 64);
+    assert_eq!((small.origin, small.width, small.height), ((64.0, 0.0), 512, 512));
+    let wide = store.cropped_to(StoreSpan::padded(70.0, 30.0, 700.0, 60.0, [0.0; 2]), 64);
+    assert_eq!((wide.origin, wide.width, wide.height), ((64.0, 0.0), 640, 512));
+    // 1700..1900 takes 512 px, moved back on the grid to end within the store.
+    let edge = store.cropped_to(StoreSpan::padded(1700.0, 900.0, 1900.0, 1000.0, [0.0; 2]), 64);
+    assert_eq!((edge.origin, edge.width, edge.height), ((1408.0, 576.0), 512, 512));
+    // Taller than the store less a step: the store's side.
+    let tall = store.cropped_to(StoreSpan::padded(10.0, 10.0, 60.0, 1050.0, [0.0; 2]), 64);
+    assert_eq!((tall.origin, tall.width, tall.height), ((0.0, 0.0), 512, 1088));
+    // A span outside the store: the minimum side at its origin.
     let outside = store.cropped_to(StoreSpan::padded(3000.0, 10.0, 3100.0, 20.0, [0.0; 2]), 64);
-    assert_eq!((outside.origin, outside.width), ((0.0, 0.0), 64));
+    assert_eq!((outside.origin, outside.width), ((0.0, 0.0), 512));
 }

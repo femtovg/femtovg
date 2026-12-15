@@ -11,8 +11,9 @@ use femtovg::{renderer::WGPURenderer, Canvas, Color, ImageFilter, LayerEffects, 
 mod common;
 use common::{headless_device, pixel, render_rgba};
 
-const W: u32 = 320;
-const H: u32 = 240;
+// Large enough that a crop, at least 512 px a side, is smaller than the store.
+const W: u32 = 1200;
+const H: u32 = 900;
 
 /// A disc at (110, 120) of radius 20 in a layer with `filters`, bounded or
 /// not, under a rotation about the disc's centre by `angle`, on white.
@@ -87,9 +88,11 @@ fn bounded_layers_draw_what_unbounded_layers_draw() {
             "{name}: the disc is drawn"
         );
         let (worst, at) = worst_difference(&full, &bounded);
-        assert_eq!(
-            worst,
-            0,
+        // The shadow's blur samples where its coverage image's size puts
+        // them, which the crop changes: 1/255 at most.
+        let tolerance = if shadow { 1 } else { 0 };
+        assert!(
+            worst <= tolerance,
             "{name}: differs by {worst}/255 at {at:?}: {:?} vs {:?}",
             pixel(&full, W, at.0, at.1),
             pixel(&bounded, W, at.0, at.1)
@@ -147,6 +150,70 @@ fn an_over_budget_filter_is_left_out_visibly_and_counted() {
 fn common_capture_budget(device: &wgpu::Device, queue: &wgpu::Queue) -> usize {
     let renderer = WGPURenderer::new(device.clone(), queue.clone());
     let canvas = Canvas::new(renderer).expect("canvas");
-    // A 40 px disc and a blur reach of 20 px: 80 px, a 128 px store.
-    common::layer_store_cost(&canvas, 128, 128)
+    // A 40 px disc and a blur reach of 20 px: 80 px, a crop of the least
+    // side, 512 px.
+    common::layer_store_cost(&canvas, 512, 512)
+}
+
+/// A blurred disc whose crop takes the store a larger layer just released:
+/// the store is cleared and spans a region placed around the disc, so the
+/// disc draws exactly as it does alone, with nothing left of the first
+/// layer's red and no blur clamped at a store edge inside its reach; and the
+/// frame allocates nothing for it.
+#[test]
+fn a_crop_in_a_reused_larger_store_draws_what_it_draws_alone() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    // Large enough that both crops are smaller than the canvas's store.
+    const BW: u32 = 1600;
+    const BH: u32 = 1000;
+    let blur = [ImageFilter::gaussian_blur(5.0)];
+    let disc = |canvas: &mut Canvas<WGPURenderer>| {
+        // Near the canvas's bottom-right corner, so a store placed at the
+        // first crop's origin would cut it.
+        let fx = LayerEffects::new()
+            .with_filters(&blur)
+            .with_content_bounds(1520.0, 920.0, 40.0, 40.0);
+        assert!(canvas.begin_layer(&fx));
+        let mut path = Path::new();
+        path.circle(1540.0, 940.0, 20.0);
+        canvas.fill_path(&path, &Paint::color(Color::rgb(20, 90, 200)));
+        canvas.end_layer();
+    };
+    let red = |canvas: &mut Canvas<WGPURenderer>| {
+        // An opaque layer filling a store larger than the disc's 512 x 512.
+        let fx = LayerEffects::new()
+            .with_opacity(0.0)
+            .with_filters(&blur)
+            .with_content_bounds(10.0, 10.0, 700.0, 300.0);
+        assert!(canvas.begin_layer(&fx));
+        canvas.clear_rect(0, 0, BW, BH, Color::rgb(255, 0, 0));
+        canvas.end_layer();
+    };
+    let mut bytes = (0, 0);
+    let alone = render_rgba(&device, &queue, BW, BH, Color::white(), |canvas| disc(canvas));
+    let after = render_rgba(&device, &queue, BW, BH, Color::white(), |canvas| {
+        red(canvas);
+        bytes.0 = canvas.transient_image_bytes();
+        disc(canvas);
+        bytes.1 = canvas.transient_image_bytes();
+    });
+    assert_eq!(bytes.1, bytes.0, "the disc's layer took a store of its own");
+    let (worst, at) = alone
+        .iter()
+        .zip(&after)
+        .enumerate()
+        .map(|(i, (a, b))| ((*a as i32 - *b as i32).abs(), i / 4))
+        .max()
+        .unwrap_or((0, 0));
+    let at = (at as u32 % BW, at as u32 / BW);
+    assert_ne!(pixel(&alone, BW, 1540, 940), [255, 255, 255, 255], "the disc is drawn");
+    assert_eq!(
+        worst,
+        0,
+        "differs by {worst}/255 at {at:?}: {:?} vs {:?}",
+        pixel(&alone, BW, at.0, at.1),
+        pixel(&after, BW, at.0, at.1)
+    );
 }
