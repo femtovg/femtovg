@@ -40,6 +40,9 @@ All notable changes to this project will be documented in this file.
   rounds up differently was drawn 1 px off. Glyphs are now drawn at the size and
   width of their key, rounded to the nearest tenth: at most 0.05 px from the size
   asked for, which a size that is a whole number of tenths matches exactly.
+  Glyph masks drawn as paths (strokes, and fills without `swash`) are also keyed
+  on the device pixel ratio, which sets the tolerances they are flattened with:
+  after `set_size` changed it, masks flattened for the old ratio were reused.
 
 ### Fixed
 

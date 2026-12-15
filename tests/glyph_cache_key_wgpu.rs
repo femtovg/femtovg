@@ -30,7 +30,8 @@ enum Mode {
     Stroke(f32),
 }
 
-/// One glyph run, drawn under `scale` and `rotation`. `size` and `x` are in device pixels.
+/// One glyph run, drawn under `scale` and `rotation` on a canvas of device pixel ratio `dpr`.
+/// `size` and `x` are in device pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Draw {
     face: Face,
@@ -41,6 +42,8 @@ struct Draw {
     rotation: f32,
     /// Roboto Flex at its default weight, or at a heavier one.
     heavy: bool,
+    /// Sets the tolerances that outlines are flattened with, not the size of the canvas.
+    dpr: f32,
 }
 
 struct Fonts {
@@ -78,6 +81,7 @@ fn draw(canvas: &mut Canvas<WGPURenderer>, fonts: &Fonts, d: Draw) {
         })
         .collect();
     let mut paint = Paint::color(Color::rgb(0x22, 0x22, 0x22)).with_font_size(d.size / d.scale);
+    canvas.set_size(W, H, d.dpr);
     canvas.save();
     canvas.translate(W as f32 / 2.0, H as f32 / 2.0);
     canvas.rotate(d.rotation);
@@ -120,10 +124,10 @@ fn history_difference(device: &wgpu::Device, queue: &wgpu::Queue, draws: &[Draw]
 }
 
 /// Sizes and widths in one tenth of a pixel, which used to share an atlas entry with the first
-/// of them drawn; f32 noise on a whole size, which picked the next strike up; and a stroke
-/// width whose half rounds up to a different cell margin.
+/// of them drawn; f32 noise on a whole size, which picked the next strike up; a stroke width
+/// whose half rounds up to a different cell margin; and a change of device pixel ratio.
 #[test]
-fn a_glyph_does_not_depend_on_the_size_drawn_before_it_in_the_same_tenth() {
+fn a_glyph_does_not_depend_on_the_glyphs_drawn_before_it() {
     let Some((device, queue)) = headless_device() else {
         return;
     };
@@ -135,7 +139,9 @@ fn a_glyph_does_not_depend_on_the_size_drawn_before_it_in_the_same_tenth() {
         scale,
         rotation: 0.0,
         heavy: false,
+        dpr: 1.0,
     };
+    let at_dpr = |draw, dpr| Draw { dpr, ..draw };
     let cases = [
         // Outlines, unscaled and through the scale-baked atlas.
         (
@@ -171,6 +177,15 @@ fn a_glyph_does_not_depend_on_the_size_drawn_before_it_in_the_same_tenth() {
         (
             at(Face::Strikes, 19.96, Mode::Fill, 1.0),
             at(Face::Strikes, 20.04, Mode::Fill, 1.0),
+        ),
+        // Masks drawn as paths are flattened at tolerances the device pixel ratio sets.
+        (
+            at(Face::Roboto, 24.0, Mode::Fill, 1.0),
+            at_dpr(at(Face::Roboto, 24.0, Mode::Fill, 1.0), 2.0),
+        ),
+        (
+            at_dpr(at(Face::Roboto, 24.0, Mode::Stroke(1.0), 1.0), 2.0),
+            at(Face::Roboto, 24.0, Mode::Stroke(1.0), 1.0),
         ),
     ];
     let failures: Vec<String> = cases
@@ -225,13 +240,14 @@ fn random_theme(rng: &mut Lcg) -> Draw {
         // glyphs from the per-frame atlas.
         rotation: if rng.one_in(8) { 0.2 } else { 0.0 },
         heavy: rng.one_in(4),
+        dpr: rng.pick(&[1.0, 1.0, 1.5, 2.0]),
     }
 }
 
 /// `theme` moved by less than its keys tell apart: sizes and widths inside one tenth, on both
 /// sides of the half-tenth where a key rounds, or by f32 noise; x inside one subpixel step; or
 /// the same device size through another scale, which adds the noise of dividing by the scale
-/// and multiplying by it again.
+/// and multiplying by it again; or the canvas's device pixel ratio changed.
 fn vary(rng: &mut Lcg, theme: Draw) -> Draw {
     let mut draw = theme;
     draw.size += rng.pick(&[0.0, 2e-6, -2e-6, 0.01, -0.01, 0.04, -0.04, 0.049, -0.049, 0.051, 0.09]);
@@ -241,6 +257,9 @@ fn vary(rng: &mut Lcg, theme: Draw) -> Draw {
     draw.x += rng.pick(&[0.0, 1e-4, 0.01, -0.01]);
     if rng.one_in(4) {
         draw.scale = rng.pick(&[1.0, 1.25, 0.75, 1.5, 33.0 / 32.0]);
+    }
+    if rng.one_in(4) {
+        draw.dpr = rng.pick(&[1.0, 1.5, 2.0]);
     }
     draw
 }

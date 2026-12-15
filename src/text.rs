@@ -107,9 +107,20 @@ pub struct RenderedGlyphId {
     line_width: u32,
     render_mode: RenderMode,
     subpixel_location: i8,
-    variation_hash: u64,
+    // A hash of the run's variation coordinates and the canvas's device pixel ratio, which sets the
+    // flattening tolerances and fringe width a path glyph's mask is drawn with.
+    run_hash: u64,
     // The text's color, for a glyph with a color layer that takes it (COLR palette index 0xFFFF).
     foreground: Option<[u8; 3]>,
+}
+
+/// The part of a glyph's key that is the same for the whole run, hashed once for the run.
+fn run_hash(normalized_coords: &[i16], device_px_ratio: f32) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = fnv::FnvHasher::default();
+    normalized_coords.hash(&mut hasher);
+    device_px_ratio.to_bits().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// A glyph size or stroke width as the atlas keys it: in tenths of a pixel, rounded. NaN,
@@ -132,12 +143,9 @@ impl RenderedGlyphId {
         line_width: u32,
         mode: RenderMode,
         subpixel_location: i8,
-        normalized_coords: &[i16],
+        run_hash: u64,
         foreground: Option<[u8; 3]>,
     ) -> Self {
-        use std::hash::Hasher;
-        let mut hasher = fnv::FnvHasher::default();
-        normalized_coords.hash(&mut hasher);
         Self {
             glyph_index,
             font_id,
@@ -145,7 +153,7 @@ impl RenderedGlyphId {
             line_width,
             render_mode: mode,
             subpixel_location,
-            variation_hash: hasher.finish(),
+            run_hash,
             foreground,
         }
     }
@@ -607,6 +615,7 @@ impl GlyphAtlas {
         }
         let font_size = size_key as f32 / 10.0;
         let line_width = width_key as f32 / 10.0;
+        let run_hash = run_hash(normalized_coords, canvas.device_px_ratio);
 
         let mut alpha_cmd_map = FnvHashMap::default();
         let mut color_cmd_map = FnvHashMap::default();
@@ -639,7 +648,7 @@ impl GlyphAtlas {
                 width_key,
                 mode,
                 subpixel_location,
-                normalized_coords,
+                run_hash,
                 foreground,
             );
 
