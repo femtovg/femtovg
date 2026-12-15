@@ -236,6 +236,26 @@ impl TransientPool {
         self.allocate(images, renderer, info, headroom)
     }
 
+    /// Deletes every image kept from an earlier frame: after a resize their
+    /// sizes rarely fit again.
+    pub(crate) fn drop_retained<T: Renderer>(&mut self, images: &mut ImageStore<T::Image>, renderer: &mut T) {
+        let retained: Vec<ImageId> = self.images.iter().copied().filter(|id| self.is_retained(*id)).collect();
+        for id in retained {
+            self.delete(images, renderer, id);
+        }
+    }
+
+    /// Deletes images kept from earlier frames, oldest first, until the pool
+    /// is within its budget again.
+    pub(crate) fn fit_budget<T: Renderer>(&mut self, images: &mut ImageStore<T::Image>, renderer: &mut T) {
+        self.evict_retained(images, renderer, 0);
+    }
+
+    /// Free, and not taken this frame, so no recorded command reads it.
+    fn is_retained(&self, id: ImageId) -> bool {
+        self.free.contains(&id) && self.last_used.get(&id).is_some_and(|&at| at < self.flushes)
+    }
+
     /// Deletes images kept from earlier frames, least recently used first,
     /// until `needed` more bytes fit the budget or none is left. An image
     /// taken this frame may back a recorded command, so it stays.
@@ -245,7 +265,7 @@ impl TransientPool {
                 .images
                 .iter()
                 .copied()
-                .filter(|id| self.free.contains(id) && self.last_used.get(id).is_some_and(|&at| at < self.flushes))
+                .filter(|&id| self.is_retained(id))
                 .min_by_key(|id| self.last_used[id]);
             let Some(id) = oldest else { break };
             self.delete(images, renderer, id);

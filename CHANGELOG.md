@@ -26,6 +26,14 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Transient layer, filter, mask and shadow images are kept for the next frames
+  instead of deleted at every flush: a frame like the one before reuses them
+  rather than allocating them again. One unused for 3 flushes is deleted, as
+  are kept ones an allocation needs room for under the transient image budget,
+  all of them on a resize, and any past a lowered budget. On OpenGL the
+  allocations were most of the CPU time of filtered frames: a filtered UI page
+  drew in 14 ms instead of 77 ms on an Adreno 740.
+
 - `OpenGl::new` builds 3 shader programs instead of 27. Each other program is
   built by the first draw that needs it, in the frame that draws it: start-up is
   faster on drivers with a slow shader compiler, at the cost of a one-time stall

@@ -638,6 +638,7 @@ where
             // (WPT 2d.layer.reset). Their draws so far are dropped and their
             // images return to the pool.
             self.discard_open_layers();
+            self.transients.drop_retained(&mut self.images, &mut self.renderer);
         }
         // The renderer starts the stream on the screen; the tracked target
         // follows, or a later set_render_target(Image) is skipped as a no-op.

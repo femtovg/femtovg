@@ -393,6 +393,7 @@ where
     /// platform-appropriate value.
     pub fn set_transient_image_budget(&mut self, bytes: usize) {
         self.transients.set_budget(bytes);
+        self.transients.fit_budget(&mut self.images, &mut self.renderer);
         self.renderer.set_transient_image_budget(bytes);
     }
 
