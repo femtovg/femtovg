@@ -354,7 +354,11 @@ fn soak(args: &Args) -> Result<(), String> {
         match svg::load(file, &options) {
             Ok((tree, d)) => {
                 dropped += d;
-                trees.push((file.to_string(), tree));
+                let name = std::path::Path::new(file)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(file);
+                trees.push((name, tree));
             }
             Err(e) => eprintln!("svg-harness: skipped {e}"),
         }
@@ -362,11 +366,25 @@ fn soak(args: &Args) -> Result<(), String> {
     let mut session = Session::new(args.scene.clone(), args.canvas)?;
     session.painter.stats.invalid_filter_refs_dropped += dropped;
     mem::start();
-    let mut csv = String::from(
-        "pass,file,zoom,wall_ms,cpu_ms,transient_bytes,maxrss,peak_footprint,peak_graphics,\
-         footprint_after,graphics_after,passes,command_buffers\n",
-    );
-    let optional = |value: Option<u64>| value.map(|v| v.to_string()).unwrap_or_default();
+    // Keep file I/O outside the measured passes.
+    let mut csv = csv::Writer::from_writer(Vec::new());
+    let csv_error = |e: csv::Error| format!("{out_csv}: {e}");
+    csv.write_record([
+        "pass",
+        "file",
+        "zoom",
+        "wall_ms",
+        "cpu_ms",
+        "transient_bytes",
+        "maxrss",
+        "peak_footprint",
+        "peak_graphics",
+        "footprint_after",
+        "graphics_after",
+        "passes",
+        "command_buffers",
+    ])
+    .map_err(csv_error)?;
     for pass in 0..args.passes {
         for (name, tree) in &trees {
             for &zoom in &zooms {
@@ -377,19 +395,22 @@ fn soak(args: &Args) -> Result<(), String> {
                 let (peak, held) = (mem::peaks(), mem::now());
                 let (passes, command_buffers) = session.render_passes();
                 let cpu_ms = (after.user_s + after.sys_s - before.user_s - before.sys_s) * 1e3;
-                let short = std::path::Path::new(name)
-                    .file_stem()
-                    .map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
-                csv.push_str(&format!(
-                    "{pass},{short},{zoom},{},{cpu_ms},{},{},{},{},{},{},{passes},{command_buffers}\n",
+                csv.serialize((
+                    pass,
+                    name,
+                    zoom,
                     t.wall.as_secs_f64() * 1e3,
+                    cpu_ms,
                     session.transient_bytes,
                     after.maxrss,
-                    optional(peak.map(|p| p.footprint)),
-                    optional(peak.map(|p| p.graphics)),
-                    optional(held.map(|p| p.footprint)),
-                    optional(held.map(|p| p.graphics)),
-                ));
+                    peak.map(|p| p.footprint),
+                    peak.map(|p| p.graphics),
+                    held.map(|p| p.footprint),
+                    held.map(|p| p.graphics),
+                    passes,
+                    command_buffers,
+                ))
+                .map_err(csv_error)?;
             }
         }
         eprintln!(
@@ -397,7 +418,8 @@ fn soak(args: &Args) -> Result<(), String> {
             (pass + 1) * trees.len() * zooms.len()
         );
     }
-    std::fs::write(out_csv, csv).map_err(|e| format!("{out_csv}: {e}"))?;
+    let bytes = csv.into_inner().map_err(|e| format!("{out_csv}: {e}"))?;
+    std::fs::write(out_csv, bytes).map_err(|e| format!("{out_csv}: {e}"))?;
     if args.stats {
         print_stats(&session, args.passes * trees.len() * zooms.len(), JsonLine::new(), None);
     }
