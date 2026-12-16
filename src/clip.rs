@@ -661,12 +661,8 @@ where
         let [width, height] = self.fill_masks.size();
         // A renderer that draws the masks may keep them as the sums their edges add up to.
         let summed = self.fill_masks.drawn() && self.renderer.keeps_coverage_sums();
-        let flags = if summed {
-            ImageFlags::NEAREST | ImageFlags::COVERAGE_SUMS
-        } else {
-            ImageFlags::NEAREST
-        };
-        let info = ImageInfo::new(flags, width, height, PixelFormat::Gray8);
+        let info = ImageInfo::new(ImageFlags::NEAREST, width, height, PixelFormat::Gray8);
+        let info = if summed { info.with_coverage_sums() } else { info };
         let image = self.images.alloc(&mut self.renderer, info).ok()?;
         self.fill_masks.summed = summed;
         if self.fill_masks.drawn() {

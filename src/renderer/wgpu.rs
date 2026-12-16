@@ -164,8 +164,10 @@ const FAN_INDEX_LABEL: &str = "femtovg fan indices";
 const FAN_INDEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDEX.union(wgpu::BufferUsages::COPY_DST);
 
 /// From this many new masks in a frame, an atlas of sums has them drawn in a pass; fewer are
-/// rasterized on the CPU and uploaded into it, since a pass costs a frame about 0.05 ms on an
-/// M4 whatever it draws. Drawing wins from about 40 masks there.
+/// rasterized on the CPU and uploaded into it. Measured with thin fills made anew every frame
+/// (femtovg#483, December 2026): a pass cost a frame about 0.05 ms on an M4 under Metal
+/// whatever it drew, and drawing won there from about 40 masks; with 200 masks it took a
+/// fifth off the M4's frame and cost 2 % on a Mali-G52 under Vulkan.
 const SUMS_DRAWN_FROM: usize = 12;
 
 /// A coverage byte as the bits of a half float: n / 255, rounded to nearest.
@@ -1125,10 +1127,8 @@ impl WGPURenderer {
     }
 
     /// Whether thin fills' masks are drawn into their atlas in a pass of the frame, instead of
-    /// rasterized by the canvas and uploaded. On by default: with 200 thin fills made anew
-    /// every frame it takes a fifth off the frame on an M4 and a third off its CPU work, and
-    /// frames with fewer than a dozen new masks still rasterize them on the CPU. Around 20 new
-    /// masks a frame it costs the M4 about 0.05 ms, and 2 % on a Mali-G52 under Vulkan at 200.
+    /// rasterized by the canvas and uploaded. On by default; frames with fewer than a dozen new
+    /// masks still rasterize them on the CPU, where a pass would cost more than it saves.
     /// Nothing is drawn while [`Self::set_cpu_coverage_masks`] is on.
     pub fn set_draw_fill_masks(&mut self, draw: bool) {
         self.draw_fill_masks = draw;
@@ -1154,7 +1154,10 @@ impl WGPURenderer {
             };
             if let Texture::Internal(texture) = &image.texture {
                 // A pass costs a frame more than rasterizing a few masks does.
-                if texture.format() == coverage::SUMS_FORMAT && masks.cells.len() >= SUMS_DRAWN_FROM {
+                if !self.cpu_coverage_masks
+                    && texture.format() == coverage::SUMS_FORMAT
+                    && masks.cells.len() >= SUMS_DRAWN_FROM
+                {
                     // An atlas of sums takes its masks' edges as they are, in one pass.
                     let device = &self.context.device;
                     let pass = self.coverage.get_or_insert_with(|| coverage::CoveragePass::new(device));
@@ -1963,9 +1966,7 @@ impl Renderer for WGPURenderer {
                     crate::PixelFormat::Rgb8 => wgpu::TextureFormat::Rgba8Unorm,
                     crate::PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
                     // Sums of signed areas: see `coverage::CoveragePass`.
-                    crate::PixelFormat::Gray8 if info.flags().contains(crate::ImageFlags::COVERAGE_SUMS) => {
-                        coverage::SUMS_FORMAT
-                    }
+                    crate::PixelFormat::Gray8 if info.coverage_sums() => coverage::SUMS_FORMAT,
                     crate::PixelFormat::Gray8 => wgpu::TextureFormat::R8Unorm,
                 },
                 usage: wgpu::TextureUsages::TEXTURE_BINDING

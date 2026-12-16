@@ -567,9 +567,9 @@ pub enum GlyphTexture {
     None,
     AlphaMask(ImageId),
     ColorTexture(ImageId),
-    /// A mask kept as coverage sums (see
-    /// [`ImageFlags::COVERAGE_SUMS`](crate::ImageFlags::COVERAGE_SUMS)): the draw folds
-    /// the texel it reads by the fill rule, even-odd or nonzero.
+    /// A mask kept as coverage sums, which a canvas makes for a renderer whose
+    /// [`Renderer::keeps_coverage_sums`](crate::Renderer::keeps_coverage_sums) is true: the
+    /// draw folds the texel it reads by the fill rule, even-odd or nonzero.
     CoverageSums {
         /// The image of sums.
         image: ImageId,

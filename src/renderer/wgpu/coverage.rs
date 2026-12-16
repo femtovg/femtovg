@@ -45,8 +45,10 @@ pub(super) struct CoveragePass {
     /// The bind group of the cells of an image size: the size and the float target.
     sizes: HashMap<[u32; 2], wgpu::BindGroup>,
     staged: Vec<Instance>,
-    /// The frame's commands, each one image's masks.
+    /// The frame's commands, each one image's masks, summed in the float target.
     batches: Vec<Batch>,
+    /// The frame's commands for images that keep the sums themselves.
+    sum_batches: Vec<SumBatch>,
     packing: Packing,
 }
 
@@ -93,9 +95,15 @@ struct Batch {
     texture: wgpu::Texture,
     /// The edge pass the image's sums are in.
     sheet: u32,
-    /// The image holds the sums themselves: its edges are drawn into it, after its
-    /// cells' rects are zeroed, and nothing is folded.
-    sums: bool,
+    edges: std::ops::Range<u32>,
+    cells: std::ops::Range<u32>,
+}
+
+/// The instances of one command for an image that holds the sums themselves: its edges
+/// are drawn into it, after its cells' rects are zeroed, and nothing is folded.
+#[derive(Debug)]
+struct SumBatch {
+    texture: wgpu::Texture,
     edges: std::ops::Range<u32>,
     cells: std::ops::Range<u32>,
 }
@@ -216,6 +224,7 @@ impl CoveragePass {
             sizes: HashMap::new(),
             staged: Vec::new(),
             batches: Vec::new(),
+            sum_batches: Vec::new(),
             packing: Packing::default(),
         }
     }
@@ -245,7 +254,6 @@ impl CoveragePass {
         self.batches.push(Batch {
             texture: texture.clone(),
             sheet,
-            sums: false,
             edges: first..cells,
             cells: cells..self.staged.len() as u32,
         });
@@ -266,10 +274,8 @@ impl CoveragePass {
             edge: [0.0; 4],
             rect: cell.rect,
         }));
-        self.batches.push(Batch {
+        self.sum_batches.push(SumBatch {
             texture: texture.clone(),
-            sheet: 0,
-            sums: true,
             edges: first..cells,
             cells: cells..self.staged.len() as u32,
         });
@@ -277,7 +283,7 @@ impl CoveragePass {
 
     /// Whether the frame has masks staged.
     pub(super) fn is_empty(&self) -> bool {
-        self.batches.is_empty()
+        self.batches.is_empty() && self.sum_batches.is_empty()
     }
 
     /// The staged instances and the buffer they go into, grown to hold them.
@@ -295,10 +301,9 @@ impl CoveragePass {
 
     /// Encodes the passes of the staged masks and forgets them.
     pub(super) fn encode(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
-        let mut batches = std::mem::take(&mut self.batches);
         // The images of sums first, each in a pass of its own: the rects of the new masks
         // zeroed, then their edges added. Nothing else of the frame's masks reads them.
-        for batch in batches.iter().filter(|batch| batch.sums) {
+        for batch in self.sum_batches.drain(..) {
             let size = [batch.texture.width(), batch.texture.height()];
             let edge_layout = &self.edge_layout;
             let group = self.sum_sizes.entry(size).or_insert_with(|| {
@@ -343,7 +348,7 @@ impl CoveragePass {
             sums.set_pipeline(&self.edge_pipeline);
             sums.draw(0..4, batch.edges.clone());
         }
-        batches.retain(|batch| !batch.sums);
+        let batches = std::mem::take(&mut self.batches);
         if batches.is_empty() {
             self.batches = batches;
             self.staged.clear();

@@ -14,9 +14,8 @@ All notable changes to this project will be documented in this file.
   `false`. WGPU draws them (`WGPURenderer::set_draw_fill_masks(false)` turns it
   off), and rasterizes on the CPU in frames with fewer than a dozen new masks,
   where a pass would cost more than it saves. A renderer whose
-  `Renderer::keeps_coverage_sums` is true gets the masks' atlas as an image with
-  `ImageFlags::COVERAGE_SUMS` and draws from it with
-  `GlyphTexture::CoverageSums`: WGPU keeps the sums in a half-float atlas, writes
+  `Renderer::keeps_coverage_sums` is true gets the masks' atlas as an image of
+  sums and draws from it with `GlyphTexture::CoverageSums`: WGPU keeps the sums in a half-float atlas, writes
   a frame's masks in one pass and folds them by the fill rule where a fill reads
   them. Custom renderers that match on `GlyphTexture` need an arm for the new
   variant.

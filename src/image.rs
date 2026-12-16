@@ -47,15 +47,6 @@ bitflags! {
         const PREMULTIPLIED = 1 << 4;
         /// Uses nearest-neighbor interpolation instead of linear interpolation when rendering the image.
         const NEAREST = 1 << 5;
-        /// The image holds coverage sums that the fill rule has not folded yet: winding
-        /// numbers with their fractions, which only [`CommandType::CoverageMasks`] writes
-        /// and only a draw with [`GlyphTexture::CoverageSums`] reads. A canvas sets it on
-        /// its thin fills' atlas for a renderer whose [`Renderer::keeps_coverage_sums`] is
-        /// true, and the renderer picks a format that holds them.
-        ///
-        /// [`CommandType::CoverageMasks`]: crate::renderer::CommandType::CoverageMasks
-        /// [`GlyphTexture::CoverageSums`]: crate::paint::GlyphTexture::CoverageSums
-        const COVERAGE_SUMS = 1 << 6;
     }
 }
 
@@ -207,6 +198,11 @@ pub struct ImageInfo {
     flags: ImageFlags,
     size: Size,
     format: PixelFormat,
+    // The image holds coverage sums that the fill rule has not folded yet: winding numbers
+    // with their fractions, which only `CommandType::CoverageMasks` writes and only a draw
+    // with `GlyphTexture::CoverageSums` reads. Only the canvas makes such an image, its thin
+    // fills' atlas for a renderer that keeps the sums, so it is no flag an application can set.
+    coverage_sums: bool,
 }
 
 impl ImageInfo {
@@ -216,7 +212,21 @@ impl ImageInfo {
             flags,
             size: Size { width, height },
             format,
+            coverage_sums: false,
         }
+    }
+
+    /// The same image, holding coverage sums for the renderer to pick a format for.
+    pub(crate) fn with_coverage_sums(self) -> Self {
+        Self {
+            coverage_sums: true,
+            ..self
+        }
+    }
+
+    /// Whether the image holds coverage sums: see [`Self::with_coverage_sums`].
+    pub(crate) fn coverage_sums(&self) -> bool {
+        self.coverage_sums
     }
 
     /// Returns the image flags.
