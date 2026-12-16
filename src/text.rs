@@ -591,7 +591,13 @@ impl GlyphAtlas {
                         masks,
                     )?;
                     if let Some(rendered) = &placed {
-                        if let Some(texture) = self.glyph_textures.borrow_mut().get_mut(rendered.texture_index) {
+                        // Only a mask texture starts over and reads the list.
+                        if let Some(texture) = self
+                            .glyph_textures
+                            .borrow_mut()
+                            .get_mut(rendered.texture_index)
+                            .filter(|texture| !texture.color)
+                        {
                             texture.glyphs.push(id);
                         }
                     }
