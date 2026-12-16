@@ -444,6 +444,11 @@ pub(crate) fn outline_edges(
                 let (c1x, c1y) = transform.transform_point(c1x, c1y);
                 let (c2x, c2y) = transform.transform_point(c2x, c2y);
                 let (x, y) = transform.transform_point(x, y);
+                // A cubic whose four points coincide is the point it starts from: it would fail
+                // the flatness test down to the depth limit, 2,047 tests for no edge.
+                if [[c1x, c1y], [c2x, c2y], [x, y]] == [last; 3] {
+                    continue;
+                }
                 let end = flatten_cubic(
                     [last[0], last[1], c1x, c1y, c2x, c2y, x, y],
                     tess_tol,
@@ -1763,6 +1768,31 @@ mod tests {
         let cache = PathCache::new(path.verbs(), &Transform2D::identity(), 0.25, 0.01);
         let boxes: Vec<_> = cache.contours.iter().map(|c| c.bounds(&cache.points)).collect();
         assert_eq!(cache.indexed_contour_sides(&boxes), cache.direct_contour_sides(&boxes));
+    }
+
+    /// A mask's outline skips a cubic whose four points coincide after the transform, as
+    /// `PathCache::new` does: no edge, and none of the 2,047 flatness tests.
+    #[test]
+    fn an_outline_skips_a_cubic_that_is_a_point() {
+        let mut path = Path::new();
+        path.move_to(0.0, 0.0);
+        path.line_to(10.0, 0.0);
+        path.bezier_to(10.0, 0.0, 10.0, 0.0, 10.0, 0.0);
+        path.line_to(10.0, 10.0);
+        BEZIER_PIECES.with(|pieces| pieces.set(0));
+        let mut edges = Vec::new();
+        outline_edges(path.verbs(), &Transform2D::identity(), 0.25, 0.01, |a, b| {
+            edges.push((a, b))
+        });
+        assert_eq!(BEZIER_PIECES.with(Cell::get), 0);
+        assert_eq!(
+            edges,
+            [
+                ([0.0, 0.0], [10.0, 0.0]),
+                ([10.0, 0.0], [10.0, 10.0]),
+                ([10.0, 10.0], [0.0, 0.0])
+            ]
+        );
     }
 
     fn pieces_flattening(path: &Path, transform: &Transform2D) -> usize {

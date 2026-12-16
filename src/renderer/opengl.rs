@@ -1256,7 +1256,9 @@ impl OpenGl {
     /// Writes the frame's coverage masks into their images, before anything of the frame is
     /// drawn: nothing earlier in it reads their texels. Leaves the render target bound.
     fn coverage_masks(&mut self, images: &mut ImageStore<GlTexture>, commands: &[Command]) {
-        let mut drawn = false;
+        // Whether the GPU path was tried: making the pass binds a framebuffer of its own even
+        // when it fails, so the target is bound again after it either way.
+        let mut tried = false;
         for command in commands {
             let CommandType::CoverageMasks { image, masks } = &command.cmd_type else {
                 continue;
@@ -1266,6 +1268,7 @@ impl OpenGl {
             };
             let gpu = !self.cpu_coverage_masks && !self.is_opengles_2_0 && image.info().format() == PixelFormat::Gray8;
             if gpu {
+                tried = true;
                 let context = &self.context;
                 let pass = self.coverage.get_or_insert_with(|| {
                     coverage::CoveragePass::new(context)
@@ -1274,7 +1277,6 @@ impl OpenGl {
                 });
                 if let Some(pass) = pass {
                     pass.draw(image, masks);
-                    drawn = true;
                     continue;
                 }
             }
@@ -1288,7 +1290,7 @@ impl OpenGl {
                 }
             }
         }
-        if drawn {
+        if tried {
             self.set_target(images, self.current_render_target);
             self.check_error("coverage masks");
         }

@@ -451,7 +451,11 @@ fn a_run_spilling_into_a_second_atlas_texture_draws_each_mask_on_its_own() {
 
 /// If the debug fill upload of a texture of color glyphs fails, the draw returns the error,
 /// the texture is not registered and its image is deleted.
-#[cfg(feature = "debug_inspector")]
+#[cfg(all(
+    feature = "debug_inspector",
+    debug_assertions,
+    any(feature = "swash", feature = "image-loading")
+))]
 #[test]
 fn a_failed_debug_fill_releases_the_new_atlas_texture() {
     let (mut canvas, _) = canvas();
@@ -830,4 +834,36 @@ fn a_skewed_color_layer_glyph_is_drawn_as_an_image() {
         .map(|glyph| glyph.color_glyph)
         .collect();
     assert_eq!(cached, [true]);
+}
+
+/// Only a mask texture starts over and reads the list of the glyphs placed in it; a texture of
+/// color glyphs keeps no list, which would only grow.
+#[cfg(any(feature = "swash", feature = "image-loading"))]
+#[test]
+fn a_color_glyph_texture_keeps_no_list_of_its_glyphs() {
+    let (mut canvas, font) = canvas();
+    let png_font = canvas
+        .text_context
+        .borrow_mut()
+        .add_font_mem(&test_fonts::png_glyph_font())
+        .unwrap();
+    let paint = Paint::color(Color::black()).with_font_size(24.0);
+    canvas.fill_glyph_run(font, &[], glyphs("g"), &paint).unwrap();
+    for x in [40.0, 80.0] {
+        let png_glyph = [PositionedGlyph {
+            x,
+            y: 70.0,
+            glyph_id: 0,
+        }];
+        canvas.fill_glyph_run(png_font, &[], png_glyph, &paint).unwrap();
+    }
+    let textures = canvas.glyph_atlas.glyph_textures.borrow();
+    assert!(textures.iter().any(|texture| texture.color), "a color texture was made");
+    for texture in textures.iter() {
+        if texture.color {
+            assert!(texture.glyphs.is_empty(), "{:?}", texture.glyphs);
+        } else {
+            assert!(!texture.glyphs.is_empty());
+        }
+    }
 }

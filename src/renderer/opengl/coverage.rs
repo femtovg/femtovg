@@ -1,7 +1,7 @@
 //! `CommandType::CoverageMasks` on the GPU, where the context can draw to a
 //! half-float target and instance a draw (OpenGL ES 3 with
-//! `EXT_color_buffer_half_float` or `EXT_color_buffer_float`, WebGL 2 with
-//! either, OpenGL 3.3): every edge of a frame's masks for one image is one
+//! `EXT_color_buffer_half_float` or `EXT_color_buffer_float`, OpenGL 3.3;
+//! not WebGL 2, which the renderer drives as OpenGL ES 2): every edge of a frame's masks for one image is one
 //! instance adding the signed area it sweeps into the float target, and a
 //! second draw folds the sums by the fill rule into the image. Elsewhere the
 //! masks are rasterized on the CPU and uploaded.
@@ -116,7 +116,9 @@ struct Draw {
 impl Draw {
     fn new(context: &Rc<Gl>, cells: bool) -> Result<Self, ErrorKind> {
         let version = if context.version().is_embedded {
-            "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+            // ES 3.00 declares samplers lowp in a fragment shader, and texelFetch returns at
+            // the sampler's precision: lowp cannot hold the sums.
+            "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
         } else {
             "#version 330 core\n"
         };
@@ -232,8 +234,11 @@ impl CoveragePass {
             0,
         );
         context.bind_texture(glow::TEXTURE_2D, None);
-        self.sums_size = size;
-        context.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE
+        // The storage is replaced whether the target completes or not: after a failure the size
+        // is forgotten, so the next draw allocates again rather than drawing into it.
+        let complete = context.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+        self.sums_size = if complete { size } else { [0, 0] };
+        complete
     }
 
     /// Writes `masks` into `image` in two draws. Leaves the blend, the viewport, the
@@ -255,6 +260,7 @@ impl CoveragePass {
         let stride = size_of::<Instance>() as i32;
         unsafe {
             if !self.size_sums(size) {
+                log::warn!("femtovg: coverage masks were not drawn: the half-float target of {size:?} is incomplete");
                 return;
             }
             let context = &self.context;
