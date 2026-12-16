@@ -2345,6 +2345,12 @@ where
         normalized_coords: &[i16],
         render_mode: RenderMode,
     ) -> Result<(), ErrorKind> {
+        // A size of zero or less, or not a number, draws nothing on any route, color glyphs
+        // included.
+        if paint.text.font_size.is_nan() || paint.text.font_size <= 0.0 {
+            return Ok(());
+        }
+
         // TODO: Early out if text is outside the canvas bounds, or maybe even check for each character in layout.
 
         let text_context = self.text_context.clone();
@@ -2510,17 +2516,20 @@ where
                 render_mode,
                 normalized_coords,
                 foreground,
+                true,
             )?
         };
 
         // Color glyphs are images, baked at their size on the device whatever the route, so the
         // strike is resized once and not again by the transform. Under a scale and a translation
         // they are placed in device space like the atlas glyphs above. Under any other transform
-        // they are baked at the smaller of its two axis scales and drawn through what is left of
-        // it, which then only magnifies: a linear tap has no way to minify.
+        // they are baked at the larger of its two axis scales and drawn through what is left of
+        // it, unsnapped: the longer axis keeps the bitmap's detail and size, and only the shorter
+        // one is minified. Baked at the smaller scale, the bitmap's whole-pixel size and snap
+        // were magnified by the aspect ratio.
         let color_scale = atlas_scale.or(uniform_scale).unwrap_or_else(|| {
             let [a, b, c, d, ..] = transform.0;
-            a.hypot(b).min(c.hypot(d))
+            a.hypot(b).max(c.hypot(d))
         });
         let color_font_size = match (atlas_scale, uniform_scale) {
             // The scale the atlas bakes is quantized, which can take a bitmap's size to the
@@ -2565,9 +2574,13 @@ where
                             glyph_id: g.glyph_id,
                         }
                     };
-                    PositionedGlyph {
-                        x: (g.x + 0.625).floor(),
-                        ..g
+                    if uniform_scale.is_some() {
+                        PositionedGlyph {
+                            x: (g.x + 0.625).floor(),
+                            ..g
+                        }
+                    } else {
+                        g
                     }
                 };
 
@@ -2582,6 +2595,7 @@ where
                     render_mode,
                     normalized_coords,
                     foreground,
+                    uniform_scale.is_some(),
                 )?
             };
 
@@ -5390,14 +5404,14 @@ fn png_glyphs_drawn_directly_use_an_ephemeral_atlas() {
                 assert!(canvas.ephemeral_glyph_atlas.is_some(), "{case}");
                 canvas.stroke_glyph_run(font, &[], [glyph.clone()], &paint).unwrap();
             }
-            // The atlas outlives the flush of a frame that drew from it, so the next frame
-            // draws the glyph without decoding it again.
             canvas.flush_to_output(());
-            assert!(canvas.ephemeral_glyph_atlas.is_some(), "{case}");
 
             // Every fill and stroke draws the bitmap, which takes `swash` or
             // `image-loading` to decode.
             if cfg!(any(feature = "swash", feature = "image-loading")) {
+                // The atlas outlives the flush of a frame that drew from it, so the next frame
+                // draws the glyph without decoding it again.
+                assert!(canvas.ephemeral_glyph_atlas.is_some(), "{case}");
                 let commands = recorded_commands.borrow();
                 let color_draws = commands
                     .iter()
@@ -5686,6 +5700,101 @@ fn png_glyphs_too_large_for_the_atlas_are_drawn_at_the_font_size() {
                 assert!(
                     (actual - wanted).abs() <= tolerance + 0.01,
                     "{case}: the bitmap is drawn at {drawn:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A font size of zero or less draws nothing, whatever the transform: under a scale the color
+/// glyph was baked at the 1 px floor and drawn.
+#[cfg(any(feature = "swash", feature = "image-loading"))]
+#[test]
+fn a_font_size_of_zero_or_less_draws_no_glyph() {
+    use crate::text::test_fonts::png_glyph_font;
+
+    for font_size in [0.0, -1.0, f32::NAN] {
+        for scale in [1.0, 2.0] {
+            let renderer = RecordingRenderer::default();
+            let recorded_commands = renderer.last_commands.clone();
+            let text_context = TextContext::default();
+            let font = text_context.add_font_mem(&png_glyph_font()).unwrap();
+            let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+            canvas.set_size(400, 400, 1.0);
+            canvas.scale(scale, scale);
+            let paint = Paint::color(Color::black()).with_font_size(font_size);
+            let glyph = [PositionedGlyph {
+                x: 50.0,
+                y: 100.0,
+                glyph_id: 0,
+            }];
+            canvas.fill_glyph_run(font, &[], glyph, &paint).unwrap();
+            canvas.flush_to_output(());
+            let draws = recorded_commands
+                .borrow()
+                .iter()
+                .filter(|command| command.triangles_verts.is_some())
+                .count();
+            assert_eq!(draws, 0, "font size {font_size} under scale {scale}");
+        }
+    }
+}
+
+/// Under a non-uniform scale a PNG glyph keeps its size on both axes and follows the baseline
+/// pixel for pixel: it is baked at the larger axis scale and drawn unsnapped. Baked at the
+/// smaller one, its whole-pixel size and snap were stretched by the aspect ratio: under
+/// `scale(0.05, 5)` the bitmap moved in steps of 100 px.
+#[cfg(any(feature = "swash", feature = "image-loading"))]
+#[test]
+fn png_glyphs_under_a_non_uniform_scale_keep_their_size_and_follow_the_baseline() {
+    use crate::paint::GlyphTexture;
+    use crate::text::test_fonts::png_glyph_font;
+    use crate::text::TEXTURE_SIZE;
+
+    // The 24 ppem strike's bitmap is 24 by 24 pixels with its bottom left corner at the origin.
+    let font_size = 24.0;
+    for (sx, sy) in [(0.5, 2.0), (0.25, 4.0), (0.05, 5.0), (3.0, 0.5)] {
+        let draw = |y: f32| {
+            let renderer = RecordingRenderer::default();
+            let recorded_commands = renderer.last_commands.clone();
+            let recorded_verts = renderer.last_verts.clone();
+            let text_context = TextContext::default();
+            let font = text_context.add_font_mem(&png_glyph_font()).unwrap();
+            let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+            canvas.set_size(2000, 2000, 1.0);
+            canvas.scale(sx, sy);
+            let paint = Paint::color(Color::black()).with_font_size(font_size);
+            let glyph = [PositionedGlyph {
+                x: 50.0,
+                y,
+                glyph_id: 0,
+            }];
+            canvas.fill_glyph_run(font, &[], glyph, &paint).unwrap();
+            canvas.flush_to_output(());
+            let commands = recorded_commands.borrow();
+            let (offset, count) = commands
+                .iter()
+                .filter(|command| matches!(command.glyph_texture, GlyphTexture::ColorTexture(_)))
+                .find_map(|command| command.triangles_verts)
+                .expect("the glyph is drawn");
+            assert_eq!(count, 6);
+            let verts = &recorded_verts.borrow()[offset..offset + count];
+            // The quad's top left and bottom right corners, inset by its one texel of padding.
+            let (left, top, right, bottom) = (verts[0].x, verts[0].y, verts[1].x, verts[1].y);
+            let texels = [
+                (verts[1].u - verts[0].u) * TEXTURE_SIZE as f32,
+                (verts[1].v - verts[0].v) * TEXTURE_SIZE as f32,
+            ];
+            let texel = [(right - left) / texels[0], (bottom - top) / texels[1]];
+            [left + texel[0], top + texel[1], right - texel[0], bottom - texel[1]]
+        };
+        for y in [100.0, 100.3, 101.0] {
+            let drawn = draw(y);
+            let expected = [50.0 * sx, (y - font_size) * sy, (50.0 + font_size) * sx, y * sy];
+            for (actual, wanted) in drawn.into_iter().zip(expected) {
+                assert!(
+                    (actual - wanted).abs() < 0.01,
+                    "scale({sx}, {sy}), baseline {y}: the bitmap is drawn at {drawn:?}, expected {expected:?}"
                 );
             }
         }

@@ -720,6 +720,7 @@ impl GlyphAtlas {
         mode: RenderMode,
         normalized_coords: &[i16],
         foreground: Option<[u8; 3]>,
+        snap: bool,
     ) -> Result<GlyphDrawCommands, ErrorKind> {
         // The atlas never evicts, so it keys sizes and widths in steps. Every glyph is rasterized
         // and placed at the size and width of its key: a key then stands for one image, whichever
@@ -751,7 +752,8 @@ impl GlyphAtlas {
             // The quad is placed at the whole pixel `left` and the glyph drawn the rest of x right
             // of it, in steps of 1/SUBPIXEL_STEPS px; a rest that rounds to a whole pixel moves the
             // quad.
-            let mut left = glyph.x.floor();
+            // Without `snap` the quad goes where the glyph is, for a texture sampled linearly.
+            let mut left = if snap { glyph.x.floor() } else { glyph.x };
             let mut subpixel_location = ((glyph.x - left) * f32::from(SUBPIXEL_STEPS)).round() as i8;
             if subpixel_location == SUBPIXEL_STEPS as i8 {
                 left += 1.0;
@@ -826,17 +828,20 @@ impl GlyphAtlas {
                 let line_width_offset = if rendered.color_glyph { 0. } else { line_width_offset };
 
                 let [texel_width, texel_height] = rendered.texel_size;
+                let baseline = if snap { glyph.y.round() } else { glyph.y };
                 if let Some([origin_x, origin_y]) = rendered.bitmap_origin {
                     // The bitmap keeps its whole size and its bottom left corner goes to the
                     // nearest pixel corner, a tie to the right and up as CoreText rounds it.
-                    let bottom = (glyph.y.round() + origin_y - 0.5).ceil();
-                    q.x0 = left + (origin_x + 0.5).floor() - GLYPH_PADDING as f32;
+                    let (origin_x, bottom) = if snap {
+                        ((origin_x + 0.5).floor(), (baseline + origin_y - 0.5).ceil())
+                    } else {
+                        (origin_x, baseline + origin_y)
+                    };
+                    q.x0 = left + origin_x - GLYPH_PADDING as f32;
                     q.y0 = bottom - (rendered.height - GLYPH_PADDING) as f32;
                 } else {
                     q.x0 = left + rendered.bearing_x - (line_width_offset + GLYPH_PADDING as f32) * texel_width;
-                    q.y0 = glyph.y.round()
-                        - rendered.bearing_y
-                        - (line_width_offset + GLYPH_PADDING as f32) * texel_height;
+                    q.y0 = baseline - rendered.bearing_y - (line_width_offset + GLYPH_PADDING as f32) * texel_height;
                 }
                 q.x1 = q.x0 + rendered.width as f32 * texel_width;
                 q.y1 = q.y0 + rendered.height as f32 * texel_height;
