@@ -65,13 +65,24 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- WGPU: a frame whose vertices, fan indices or glyph mask edges take more than
-  1 MiB stages them in a buffer of their own, freed after the frame. The staging
-  belt kept a chunk for each such upload that no earlier chunk could hold: frames
-  that each uploaded a little more than the last, as a zoom into a page of text
-  does, each left one behind.
+- WGPU: once a frame, the staging belt drops the free chunks the last frame did
+  not use if that frame made a new one. The belt kept a chunk for each upload
+  that no earlier chunk could hold: frames that each uploaded a little more than
+  the last, as a zoom into a page of text does, each left one behind.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
+- Text drawn from the glyph atlas no longer depends on the text drawn before it.
+  The atlas keyed font sizes and stroke widths in tenths of a pixel, but drew each
+  glyph at the size and width of the first draw in its tenth, so a later size in
+  that tenth was drawn at the first one's size, and a stroke width whose half
+  rounds up differently was drawn 1 px off. Sizes and widths are now keyed in
+  64ths of a pixel, as FreeType takes char sizes, and each glyph is drawn at the
+  size and width of its key: at most 1/128 px from the size asked for.
+  Glyph masks drawn as paths (strokes, and fills without `swash`) are also keyed
+  on the device pixel ratio, which sets the tolerances they are flattened with:
+  after `set_size` changed it, masks flattened for the old ratio were reused.
+  Such a mask is also drawn relative to its atlas cell, so it no longer changes
+  by a sample at an edge with where in the atlas its cell is.
 
 ### Fixed
 
@@ -80,6 +91,15 @@ All notable changes to this project will be documented in this file.
 - Antialiased fills keep their edge at acute convex corners and no longer
   draw spikes where a flattened curve doubles back. Thin compound fills such
   as rings use the coverage mask up to the two-pixel threshold.
+- Color bitmap glyphs (PNG emoji) are drawn as CoreText and the browsers draw
+  them: at the whole size nearest the font size, with their bottom left corner on
+  a whole pixel, resized from the strike with a Catmull-Rom filter instead of
+  point-sampled, and Apple Color Emoji an eighth of an em lower. Rotated, skewed,
+  scaled unevenly or above 92 px on the device, they are resized to their size on
+  the device and sampled linearly, where they were drawn in blocks, and are no
+  longer decoded again in every frame. Mirrored, they were not drawn at all.
+  Both text backends (`textlayout` with `image-loading`, and `swash`) draw them
+  alike.
 - `Canvas::clear_rect` on OpenGL stores the premultiplied color, as the WGPU
   renderer does. A translucent clear stored the straight color, which drew too
   bright when the target was composited (rgba(128, 128, 128, 0.5) over white
