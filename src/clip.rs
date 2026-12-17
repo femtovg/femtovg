@@ -691,8 +691,11 @@ where
         let Some(image) = self.fill_masks.image else {
             return;
         };
+        // An atlas image is uploaded once a frame: one that grows is let go for a new one.
         if let Some(masks) = self.fill_masks.take_pending() {
-            self.append_cmd(Command::new(CommandType::CoverageMasks { image, masks }));
+            let queued = self.coverage_masks(image);
+            debug_assert!(queued.cells.is_empty(), "fill masks queued twice for one image");
+            *queued = masks;
         }
         let Some(([x, y], [width, height], rows)) = self.fill_masks.take_upload() else {
             return;
