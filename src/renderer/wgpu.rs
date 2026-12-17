@@ -163,12 +163,18 @@ const VERTEX_BUFFER_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX.union
 const FAN_INDEX_LABEL: &str = "femtovg fan indices";
 const FAN_INDEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDEX.union(wgpu::BufferUsages::COPY_DST);
 
-/// Copies `bytes` to the start of `target` in `encoder`'s command buffer: from the belt, or,
-/// past a chunk, from a buffer of their own. The belt keeps a chunk it made for a larger
-/// write and hands it out again only to a write that fits, so frames that each write a little
-/// more than the last (a zoom into text) would each leave a chunk behind.
+/// Starts a frame's uploads through `belt`. The belt keeps a chunk it made for a larger write and
+/// hands it out again only to a write that fits, so frames that each write a little more than the
+/// last (a zoom into text) would each leave one behind. If the last frame grew the belt, this drops
+/// the free chunks it did not use: a zoom keeps at most two chunks, and frames of one size reuse
+/// theirs. Once a frame, not per write, so a write that grows the belt cannot drop the chunk a
+/// later write in the same frame would have reused.
+fn begin_staging_frame(belt: &mut wgpu::util::StagingBelt) {
+    belt.discard_free_chunks();
+}
+
+/// Copies `bytes` to the start of `target` in `encoder`'s command buffer, through the belt.
 fn stage_bytes(
-    device: &wgpu::Device,
     belt: &mut wgpu::util::StagingBelt,
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::Buffer,
@@ -177,26 +183,7 @@ fn stage_bytes(
     let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) else {
         return;
     };
-    if size.get() <= STAGING_CHUNK_BYTES {
-        belt.write_buffer(encoder, target, 0, size).copy_from_slice(bytes);
-        return;
-    }
-    // Mapped buffers are a multiple of the copy alignment long.
-    let padded = size.get().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
-    let staged = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("femtovg frame upload"),
-        size: padded,
-        usage: wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: true,
-    });
-    // A buffer mapped at creation has its range; without one, nothing is copied.
-    let Ok(mut view) = staged.get_mapped_range_mut(..) else {
-        return;
-    };
-    view.slice(..bytes.len()).copy_from_slice(bytes);
-    drop(view);
-    staged.unmap();
-    encoder.copy_buffer_to_buffer(&staged, 0, target, 0, size.get());
+    belt.write_buffer(encoder, target, 0, size).copy_from_slice(bytes);
 }
 
 /// Replaces `buffer` with a larger one when `needed` bytes no longer fit.
@@ -1573,6 +1560,7 @@ impl Renderer for WGPURenderer {
         // Unsliced, the copies come first in the frame's own command buffer, so a frame flushed before the one
         // before it is submitted cannot overwrite what that one draws with. Sliced, the frame is submitted during
         // the flush and uploads through the queue, ahead of its first slice (see `SubmissionSlicing`).
+        begin_staging_frame(&mut self.staging_belt);
         self.stage_coverage_masks(images, &commands);
         let mut encoder = self
             .context
@@ -1585,13 +1573,7 @@ impl Renderer for WGPURenderer {
             if self.slicing.is_some() {
                 self.context.queue.write_buffer(buffer, 0, bytes);
             } else {
-                stage_bytes(
-                    &self.context.device,
-                    &mut self.staging_belt,
-                    &mut encoder,
-                    buffer,
-                    bytes,
-                );
+                stage_bytes(&mut self.staging_belt, &mut encoder, buffer, bytes);
             }
             pass.encode(&self.context.device, &mut encoder);
         }
@@ -1600,13 +1582,7 @@ impl Renderer for WGPURenderer {
                 self.context.queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
             }
         } else {
-            stage_bytes(
-                &self.context.device,
-                &mut self.staging_belt,
-                &mut encoder,
-                &self.vertex_buffer,
-                vertex_bytes,
-            );
+            stage_bytes(&mut self.staging_belt, &mut encoder, &self.vertex_buffer, vertex_bytes);
         }
         let vertex_buffer = self.vertex_buffer.clone();
         self.fan_indices.build(&commands);
@@ -1626,7 +1602,6 @@ impl Renderer for WGPURenderer {
             }
         } else {
             stage_bytes(
-                &self.context.device,
                 &mut self.staging_belt,
                 &mut encoder,
                 &self.fan_index_buffer,
@@ -4507,12 +4482,12 @@ fn blend_factor(factor: BlendFactor) -> wgpu::BlendFactor {
     }
 }
 
-/// Frames that each write more than the last, as a zoom into text does: a write past the
-/// belt's chunk size is staged in a buffer of its own, where the belt would keep a chunk for
-/// every one of them (336 MB of them after a zoom into a page of Chinese text).
+/// Frames that each write more than the last, as a zoom into text does: the belt holds at most two
+/// chunks, then one once the size settles, where without `begin_staging_frame` it would keep a chunk
+/// for every frame (336 MB of them after a zoom into a page of Chinese text).
 #[cfg(test)]
 #[test]
-fn writes_past_a_staging_chunk_leave_the_belt_no_chunks() {
+fn a_zoom_leaves_the_staging_belt_at_most_two_chunks() {
     let instance = wgpu::Instance::default();
     let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
         eprintln!("skipping: no wgpu adapter available");
@@ -4541,23 +4516,29 @@ fn writes_past_a_staging_chunk_leave_the_belt_no_chunks() {
             })
             .sum()
     };
-    for megabytes in [2, 3, 4, 5] {
+    // One frame's upload of a little over `megabytes` MiB, returning how many chunks the belt holds
+    // once the write has taken back the chunks the GPU is done with.
+    let frame = |belt: &mut wgpu::util::StagingBelt, megabytes: usize| -> usize {
         let bytes = vec![7u8; megabytes * STAGING_CHUNK_BYTES as usize + 12];
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        stage_bytes(&device, &mut belt, &mut encoder, &target, &bytes);
+        begin_staging_frame(belt);
+        stage_bytes(belt, &mut encoder, &target, &bytes);
+        let held = chunks(belt);
         belt.finish_and_recall_on_submit(&encoder);
         queue.submit([encoder.finish()]);
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("the device is there");
-    }
-    assert_eq!(chunks(&belt), 0, "{belt:?}");
-    // A write that fits a chunk still goes through the belt.
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    stage_bytes(&device, &mut belt, &mut encoder, &target, &[7u8; 4096]);
-    assert_eq!(chunks(&belt), 1, "{belt:?}");
-    belt.finish_and_recall_on_submit(&encoder);
-    queue.submit([encoder.finish()]);
+        held
+    };
+    let zoom: Vec<usize> = [2, 3, 4, 5, 6]
+        .iter()
+        .map(|&megabytes| frame(&mut belt, megabytes))
+        .collect();
+    assert_eq!(zoom, [1, 2, 2, 2, 2], "{belt:?}");
+    // Once the size settles, the chunk for it is reused and the one before goes.
+    assert_eq!(frame(&mut belt, 6), 1, "{belt:?}");
+    assert_eq!(frame(&mut belt, 6), 1, "{belt:?}");
 }
 
 #[cfg(test)]
