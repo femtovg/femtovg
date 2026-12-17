@@ -405,6 +405,9 @@ const MAX_FAN: usize = 65_535;
 // At a dpi of 1: a cubic piece is flat once its control points' distances
 // from its chord sum to under the square root of TESS_TOL, in pixels, and
 // points nearer each other than DIST_TOL pixels may be taken as one.
+// The most bytes of textures (1 MiB each) that the atlas of directly drawn color glyphs keeps
+// past a flush. A 1920 by 1080 frame covered with different 256 px emoji draws from 32.
+const EPHEMERAL_ATLAS_BYTES: usize = 32 << 20;
 const TESS_TOL: f32 = 0.125;
 const DIST_TOL: f32 = 0.01;
 
@@ -416,7 +419,8 @@ pub struct Canvas<T: Renderer> {
     renderer: T,
     text_context: Rc<RefCell<TextContextImpl>>,
     glyph_atlas: Rc<GlyphAtlas>,
-    // Glyph atlas used for direct rendering of color glyphs, dropped after flush()
+    // Glyph atlas used for direct rendering of color glyphs. A flush keeps the textures its
+    // frame drew from, up to EPHEMERAL_ATLAS_BYTES, and drops the others.
     ephemeral_glyph_atlas: Option<Rc<GlyphAtlas>>,
     current_render_target: RenderTarget,
     state_stack: Vec<State>,
@@ -739,12 +743,24 @@ where
             .release_old_gradients(&mut self.images, &mut self.renderer);
         self.release_transient_images();
         self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
-        if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
-            atlas.clear(self);
-        }
-        self.glyph_atlas.end_frame();
+        self.release_ephemeral_glyph_atlas();
+        self.glyph_atlas.next_frame();
         self.reissue_render_target_after_flush();
         command_buffer
+    }
+
+    /// Ends a frame for the atlas of directly drawn color glyphs. Its textures stay while each
+    /// frame draws from them, so that still, moving or turning emoji are decoded and resized
+    /// once and not in every frame, however many they are. A scale that changes with every
+    /// frame bakes each glyph at a new size in every frame, and the sizes of the frame before
+    /// go with that frame's textures. Past EPHEMERAL_ATLAS_BYTES the newest textures go too,
+    /// and the next frame bakes their glyphs again.
+    fn release_ephemeral_glyph_atlas(&mut self) {
+        if let Some(atlas) = self.ephemeral_glyph_atlas.clone() {
+            if !atlas.end_frame(self, EPHEMERAL_ATLAS_BYTES) {
+                self.ephemeral_glyph_atlas = None;
+            }
+        }
     }
 
     /// Returns a screenshot of the current canvas.
@@ -2070,6 +2086,7 @@ where
     /// Draws the quads of `draw_commands` through `transform`; the paint keeps the canvas transform.
     fn draw_glyph_quads(&mut self, draw_commands: GlyphDrawCommands, paint: &Paint, transform: Transform2D) {
         let paint_transform = self.state().transform;
+        let mirrored = transform[0] * transform[3] - transform[1] * transform[2] < 0.0;
         let create_vertices = |quads: &Vec<text::Quad>| {
             let mut verts = Vec::with_capacity(quads.len() * 6);
 
@@ -2090,6 +2107,13 @@ where
                 verts.push(Vertex::new(p0, p1, quad.s0, quad.t0));
                 verts.push(Vertex::new(p6, p7, quad.s0, quad.t1));
                 verts.push(Vertex::new(p4, p5, quad.s1, quad.t1));
+                if mirrored {
+                    // A mirroring transform turns the triangles to face away, and the
+                    // renderers cull those: wind them the other way.
+                    let count = verts.len();
+                    verts.swap(count - 5, count - 4);
+                    verts.swap(count - 2, count - 1);
+                }
             }
             verts
         };
@@ -2346,6 +2370,12 @@ where
         normalized_coords: &[i16],
         render_mode: RenderMode,
     ) -> Result<(), ErrorKind> {
+        // A size of zero or less, infinite or not a number draws nothing on any route, color
+        // glyphs included.
+        if !paint.text.font_size.is_finite() || paint.text.font_size <= 0.0 {
+            return Ok(());
+        }
+
         // TODO: Early out if text is outside the canvas bounds, or maybe even check for each character in layout.
 
         let text_context = self.text_context.clone();
@@ -2354,12 +2384,17 @@ where
         // Classify the canvas transform. 1e-3 epsilon: tight enough to catch any
         // intentional transform, loose enough to tolerate matrix-op drift. Some(scale)
         // draws from the atlas, rasterized at `scale`; None draws outlines.
-        let atlas_scale = match self.state().transform.as_uniform_scale_translation(1e-3) {
+        let uniform_scale = self
+            .state()
+            .transform
+            .as_uniform_scale_translation(1e-3)
+            .map(|(scale, _, _)| scale);
+        let atlas_scale = match uniform_scale {
             // Rotation / skew / non-uniform / negative scale: outline rendering.
             None => None,
-            Some((true_scale, _, _)) => {
+            Some(true_scale) => {
                 // Masks are made at the size they are drawn at: a step of 1/32 drew a scale of
-                // 0.33 4 % too large, with 8 % more ink. The atlas keys a size to 0.1 px and
+                // 0.33 4 % too large, with 8 % more ink. The atlas keys a size to 1/64 px and
                 // starts its oldest texture over when a zoom fills it.
                 let scale = true_scale;
                 // Past 92 px the cached bitmap would be too large. Gradient and image paints
@@ -2506,62 +2541,96 @@ where
                 render_mode,
                 normalized_coords,
                 foreground,
+                true,
             )?
         };
 
-        if !color_glyphs.is_empty() {
+        // Color glyphs are images, baked at their size on the device whatever the route, so the
+        // strike is resized once and not again by the transform. Under a scale and a translation
+        // they are placed in device space like the atlas glyphs above. Under any other transform
+        // they are baked at the larger of its two axis scales and drawn through what is left of
+        // it, unsnapped: the longer axis keeps the bitmap's detail and size, and only the shorter
+        // one is minified. Baked at the smaller scale, the bitmap's whole-pixel size and snap
+        // were magnified by the aspect ratio.
+        let color_scale = atlas_scale.or(uniform_scale).unwrap_or_else(|| {
+            let [a, b, c, d, ..] = transform.0;
+            a.hypot(b).max(c.hypot(d))
+        });
+        let color_font_size = match (atlas_scale, uniform_scale) {
+            // The scale the atlas bakes is quantized, which can take a bitmap's size to the
+            // next whole pixel. So a scaled bitmap is sized from the scale itself, at a whole
+            // pixel: a changing scale then leaves one atlas entry for each pixel of size.
+            (Some(atlas_scale), Some(scale)) if atlas_scale != 1.0 => (paint.text.font_size * scale).round().max(1.0),
+            _ => paint.text.font_size * color_scale,
+        };
+        let quad_transform = if uniform_scale.is_some() {
+            Transform2D::identity()
+        } else {
+            let [a, b, c, d, e, f] = transform.0;
+            let k = 1.0 / color_scale;
+            Transform2D([a * k, b * k, c * k, d * k, e, f])
+        };
+
+        // A transform that collapses the glyphs to nothing leaves no color glyph to draw.
+        if !color_glyphs.is_empty() && color_scale.is_normal() {
             let color_commands = {
+                // Past the atlas route the glyphs' sizes follow the transform, so they go to an
+                // atlas of their own that lasts while frames draw from it. Its quads can lie anywhere
+                // between pixels, so it is sampled linearly; the glyph atlas stays NEAREST.
                 let atlas = if need_direct_rendering {
                     self.ephemeral_glyph_atlas
-                        .get_or_insert_with(|| Rc::new(GlyphAtlas::new(&self.text_context)))
+                        .get_or_insert_with(|| Rc::new(GlyphAtlas::new_linear(&self.text_context)))
                         .clone()
                 } else {
                     self.glyph_atlas.clone()
                 };
 
                 // A bitmap glyph is drawn at a whole pixel: neither rasterizer shifts it by the
-                // fraction of x. Flooring x, as render_atlas() does to place the quad, gives the
-                // glyph one atlas entry instead of one for each subpixel offset.
-                let whole_pixel = |g: PositionedGlyph| PositionedGlyph { x: g.x.floor(), ..g };
+                // fraction of x, and one atlas entry serves every offset. Skia rounds the pen to
+                // a quarter pixel and CoreText rounds the bitmap's corner from there, a tie to
+                // the right: together, x moves right from a fraction of 3/8.
+                let baked = |g: &PositionedGlyph| {
+                    let g = if uniform_scale.is_some() {
+                        to_device(g)
+                    } else {
+                        PositionedGlyph {
+                            x: g.x * color_scale,
+                            y: g.y * color_scale,
+                            glyph_id: g.glyph_id,
+                        }
+                    };
+                    if uniform_scale.is_some() {
+                        PositionedGlyph {
+                            x: (g.x + 0.625).floor(),
+                            ..g
+                        }
+                    } else {
+                        g
+                    }
+                };
 
-                // Color glyphs on the atlas path follow the same scale baking.
-                // On the direct path we leave them at the original font_size —
-                // that already matches today's behavior.
-                if need_direct_rendering {
-                    atlas.render_atlas(
-                        self,
-                        font_id,
-                        font,
-                        &font_face,
-                        color_glyphs.into_iter().map(whole_pixel),
-                        paint.text.font_size,
-                        stroke.line_width,
-                        render_mode,
-                        normalized_coords,
-                        foreground,
-                    )?
-                } else {
-                    atlas.render_atlas(
-                        self,
-                        font_id,
-                        font,
-                        &font_face,
-                        color_glyphs.iter().map(to_device).map(whole_pixel),
-                        effective_font_size,
-                        stroke.line_width,
-                        render_mode,
-                        normalized_coords,
-                        foreground,
-                    )?
-                }
+                atlas.render_atlas(
+                    self,
+                    font_id,
+                    font,
+                    &font_face,
+                    color_glyphs.iter().map(baked),
+                    color_font_size,
+                    stroke.line_width,
+                    render_mode,
+                    normalized_coords,
+                    foreground,
+                    uniform_scale.is_some(),
+                )?
             };
 
             draw_commands.alpha_glyphs.extend(color_commands.alpha_glyphs);
             draw_commands.color_glyphs.extend(color_commands.color_glyphs);
         }
 
+        // On the direct route only color glyphs have quads: the outlines are drawn already.
         if need_direct_rendering {
-            self.draw_glyph_commands(draw_commands, paint);
+            self.draw_glyph_quads(draw_commands, paint, quad_transform);
         } else {
             self.draw_glyph_quads(draw_commands, paint, Transform2D::identity());
         }
@@ -2683,10 +2752,8 @@ where
             .release_old_gradients(&mut self.images, &mut self.renderer);
         self.release_transient_images();
         self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
-        if let Some(atlas) = self.ephemeral_glyph_atlas.take() {
-            atlas.clear(self);
-        }
-        self.glyph_atlas.end_frame();
+        self.release_ephemeral_glyph_atlas();
+        self.glyph_atlas.next_frame();
         self.reissue_render_target_after_flush();
     }
 }
@@ -2735,6 +2802,8 @@ pub struct RecordingRenderer {
     pub image_allocation_attempts: usize,
     /// Number of backend images released.
     pub image_deletion_count: usize,
+    /// Number of image updates that succeeded.
+    pub image_update_count: usize,
     /// When true, each image stores the pixels of every RGBA or gray `update_image` call it
     /// receives.
     pub retain_image_updates: bool,
@@ -2799,6 +2868,7 @@ impl Renderer for RecordingRenderer {
         if self.fail_image_updates {
             return Err(ErrorKind::UnknownError);
         }
+        self.image_update_count += 1;
         match (self.retain_image_updates, data) {
             (true, crate::ImageSource::Rgba(pixels)) => {
                 let (pixels, width, height) = pixels.to_contiguous_buf();
@@ -5371,19 +5441,167 @@ fn png_glyphs_drawn_directly_use_an_ephemeral_atlas() {
                 canvas.stroke_glyph_run(font, &[], [glyph.clone()], &paint).unwrap();
             }
             canvas.flush_to_output(());
-            assert!(canvas.ephemeral_glyph_atlas.is_none(), "{case}");
 
             // Every fill and stroke draws the bitmap, which takes `swash` or
             // `image-loading` to decode.
             if cfg!(any(feature = "swash", feature = "image-loading")) {
+                // The atlas outlives the flush of a frame that drew from it, so the next frame
+                // draws the glyph without decoding it again.
+                assert!(canvas.ephemeral_glyph_atlas.is_some(), "{case}");
                 let commands = recorded_commands.borrow();
                 let color_draws = commands
                     .iter()
                     .filter(|command| matches!(command.glyph_texture, GlyphTexture::ColorTexture(_)));
                 let fills_and_strokes = 2 * fills_per_frame;
                 assert_eq!(color_draws.count(), fills_and_strokes, "{case}");
+                // One entry for the fill and one for the stroke, placed by the first frame.
+                let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap();
+                assert_eq!(atlas.rendered_glyphs.borrow().len(), 2, "{case}");
+                assert_eq!(atlas.glyph_textures.borrow().len(), 1, "{case}");
             }
         }
+
+        // A frame that draws nothing from the atlas releases it.
+        canvas.flush_to_output(());
+        assert!(canvas.ephemeral_glyph_atlas.is_none(), "{case}");
+    }
+}
+
+/// Uploads per new atlas texture besides its glyphs: with `debug_inspector`, debug builds fill
+/// each new glyph texture with red first.
+#[cfg(all(test, any(feature = "swash", all(feature = "textlayout", feature = "image-loading"))))]
+const UPLOADS_PER_NEW_TEXTURE: usize = if cfg!(all(feature = "debug_inspector", debug_assertions)) {
+    1
+} else {
+    0
+};
+
+/// A canvas with the PNG glyph font, and a function that fills its glyph at each of `sizes`
+/// font sizes in px and ends the frame. Each size above 256 px takes an atlas texture (1 MiB)
+/// of its own in the atlas of directly drawn color glyphs.
+#[cfg(all(test, any(feature = "swash", all(feature = "textlayout", feature = "image-loading"))))]
+fn png_glyph_frames() -> (
+    Canvas<RecordingRenderer>,
+    impl Fn(&mut Canvas<RecordingRenderer>, &[f32]),
+) {
+    let text_context = TextContext::default();
+    let font = text_context
+        .add_font_mem(&crate::text::test_fonts::png_glyph_font())
+        .unwrap();
+    let mut canvas = Canvas::new_with_text_context(RecordingRenderer::default(), text_context).unwrap();
+    canvas.set_size(400, 400, 1.0);
+    let frame = move |canvas: &mut Canvas<RecordingRenderer>, sizes: &[f32]| {
+        for &size in sizes {
+            let paint = Paint::color(Color::black()).with_font_size(size);
+            let glyph = PositionedGlyph {
+                x: 10.0,
+                y: 100.0,
+                glyph_id: 0,
+            };
+            canvas.fill_glyph_run(font, &[], [glyph], &paint).unwrap();
+        }
+        canvas.flush_to_output(());
+    };
+    (canvas, frame)
+}
+
+/// A frame that draws the large color glyphs the frame before it drew bakes none of them
+/// again, however many atlas textures they take: each is decoded, resized and uploaded once.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn a_steady_frame_of_large_color_glyphs_bakes_none_again() {
+    let (mut canvas, frame) = png_glyph_frames();
+    let sizes: Vec<f32> = (0..12).map(|glyph| 300.0 + glyph as f32).collect();
+    for _frame in 0..3 {
+        frame(&mut canvas, &sizes);
+        let atlas = canvas
+            .ephemeral_glyph_atlas
+            .as_ref()
+            .expect("the atlas outlives the frame");
+        assert_eq!(atlas.glyph_textures.borrow().len(), sizes.len());
+        // Each size takes a texture of its own.
+        assert_eq!(
+            canvas.renderer.image_update_count,
+            sizes.len() * (1 + UPLOADS_PER_NEW_TEXTURE),
+            "bitmaps uploaded"
+        );
+        assert_eq!(canvas.renderer.image_allocation_attempts, sizes.len(), "textures made");
+        assert_eq!(canvas.renderer.image_deletion_count, 0);
+    }
+}
+
+/// A scale that changes with every frame bakes a size in every frame. The atlas holds what
+/// the last frame drew from: the sizes before it go when a frame no longer draws them.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn the_ephemeral_atlas_drops_the_textures_a_frame_no_longer_draws_from() {
+    use crate::paint::GlyphTexture;
+
+    let (mut canvas, frame) = png_glyph_frames();
+    let still = 300.0;
+    for step in 0..8 {
+        let growing = 310.0 + step as f32;
+        frame(&mut canvas, &[still, growing]);
+        let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap();
+        assert_eq!(atlas.glyph_textures.borrow().len(), 2, "step {step}");
+        assert_eq!(atlas.rendered_glyphs.borrow().len(), 2, "step {step}");
+        // The still glyph is baked once, the growing one in each frame, and each frame
+        // releases the texture of the size before it.
+        assert_eq!(
+            canvas.renderer.image_update_count,
+            (2 + step) * (1 + UPLOADS_PER_NEW_TEXTURE),
+            "step {step}"
+        );
+        assert_eq!(canvas.renderer.image_deletion_count, step, "step {step}");
+        // Each glyph keeps drawing from its own texture, whose index moved.
+        let mut drawn: Vec<ImageId> = canvas
+            .renderer
+            .last_commands
+            .borrow()
+            .iter()
+            .filter_map(|command| match command.glyph_texture {
+                GlyphTexture::ColorTexture(image) => Some(image),
+                _ => None,
+            })
+            .collect();
+        let mut held: Vec<ImageId> = atlas.glyph_textures.borrow().iter().map(|t| t.image_id).collect();
+        drawn.sort_by_key(|image| format!("{image:?}"));
+        held.sort_by_key(|image| format!("{image:?}"));
+        assert_eq!(drawn, held, "step {step}");
+        assert!(held.iter().all(|&image| canvas.images.info(image).is_some()));
+    }
+
+    // A frame that draws nothing from the atlas releases it.
+    canvas.flush_to_output(());
+    assert!(canvas.ephemeral_glyph_atlas.is_none());
+    assert_eq!(
+        canvas.renderer.image_deletion_count,
+        canvas.renderer.image_allocation_attempts
+    );
+}
+
+/// The atlas keeps at most EPHEMERAL_ATLAS_BYTES past a flush. A frame that draws from more
+/// has its newest textures released, and the next frame bakes only their glyphs again.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+#[test]
+fn the_ephemeral_atlas_keeps_no_more_than_its_byte_limit_past_a_flush() {
+    use crate::text::TEXTURE_SIZE;
+
+    let texture_bytes = TEXTURE_SIZE * TEXTURE_SIZE * 4;
+    let most_textures = EPHEMERAL_ATLAS_BYTES / texture_bytes;
+    let over = 3;
+    let (mut canvas, frame) = png_glyph_frames();
+    let sizes: Vec<f32> = (0..most_textures + over).map(|glyph| 300.0 + glyph as f32).collect();
+    for frames in 1..=3 {
+        frame(&mut canvas, &sizes);
+        let atlas = canvas.ephemeral_glyph_atlas.as_ref().unwrap();
+        assert_eq!(atlas.glyph_textures.borrow().len(), most_textures);
+        assert_eq!(atlas.rendered_glyphs.borrow().len(), most_textures);
+        assert_eq!(
+            canvas.renderer.image_update_count,
+            (most_textures + frames * over) * (1 + UPLOADS_PER_NEW_TEXTURE)
+        );
+        assert_eq!(canvas.renderer.image_deletion_count, frames * over);
     }
 }
 
@@ -5518,6 +5736,101 @@ fn png_glyphs_too_large_for_the_atlas_are_drawn_at_the_font_size() {
                 assert!(
                     (actual - wanted).abs() <= tolerance + 0.01,
                     "{case}: the bitmap is drawn at {drawn:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A font size of zero or less, infinite or not a number draws nothing, whatever the transform:
+/// under a scale the color glyph was baked at the 1 px floor and drawn, and an infinite size drew.
+#[cfg(any(feature = "swash", feature = "image-loading"))]
+#[test]
+fn a_font_size_of_zero_or_less_draws_no_glyph() {
+    use crate::text::test_fonts::png_glyph_font;
+
+    for font_size in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        for scale in [1.0, 2.0] {
+            let renderer = RecordingRenderer::default();
+            let recorded_commands = renderer.last_commands.clone();
+            let text_context = TextContext::default();
+            let font = text_context.add_font_mem(&png_glyph_font()).unwrap();
+            let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+            canvas.set_size(400, 400, 1.0);
+            canvas.scale(scale, scale);
+            let paint = Paint::color(Color::black()).with_font_size(font_size);
+            let glyph = [PositionedGlyph {
+                x: 50.0,
+                y: 100.0,
+                glyph_id: 0,
+            }];
+            canvas.fill_glyph_run(font, &[], glyph, &paint).unwrap();
+            canvas.flush_to_output(());
+            let draws = recorded_commands
+                .borrow()
+                .iter()
+                .filter(|command| command.triangles_verts.is_some())
+                .count();
+            assert_eq!(draws, 0, "font size {font_size} under scale {scale}");
+        }
+    }
+}
+
+/// Under a non-uniform scale a PNG glyph keeps its size on both axes and follows the baseline
+/// pixel for pixel: it is baked at the larger axis scale and drawn unsnapped. Baked at the
+/// smaller one, its whole-pixel size and snap were stretched by the aspect ratio: under
+/// `scale(0.05, 5)` the bitmap moved in steps of 100 px.
+#[cfg(any(feature = "swash", feature = "image-loading"))]
+#[test]
+fn png_glyphs_under_a_non_uniform_scale_keep_their_size_and_follow_the_baseline() {
+    use crate::paint::GlyphTexture;
+    use crate::text::test_fonts::png_glyph_font;
+    use crate::text::TEXTURE_SIZE;
+
+    // The 24 ppem strike's bitmap is 24 by 24 pixels with its bottom left corner at the origin.
+    let font_size = 24.0;
+    for (sx, sy) in [(0.5, 2.0), (0.25, 4.0), (0.05, 5.0), (3.0, 0.5)] {
+        let draw = |y: f32| {
+            let renderer = RecordingRenderer::default();
+            let recorded_commands = renderer.last_commands.clone();
+            let recorded_verts = renderer.last_verts.clone();
+            let text_context = TextContext::default();
+            let font = text_context.add_font_mem(&png_glyph_font()).unwrap();
+            let mut canvas = Canvas::new_with_text_context(renderer, text_context).unwrap();
+            canvas.set_size(2000, 2000, 1.0);
+            canvas.scale(sx, sy);
+            let paint = Paint::color(Color::black()).with_font_size(font_size);
+            let glyph = [PositionedGlyph {
+                x: 50.0,
+                y,
+                glyph_id: 0,
+            }];
+            canvas.fill_glyph_run(font, &[], glyph, &paint).unwrap();
+            canvas.flush_to_output(());
+            let commands = recorded_commands.borrow();
+            let (offset, count) = commands
+                .iter()
+                .filter(|command| matches!(command.glyph_texture, GlyphTexture::ColorTexture(_)))
+                .find_map(|command| command.triangles_verts)
+                .expect("the glyph is drawn");
+            assert_eq!(count, 6);
+            let verts = &recorded_verts.borrow()[offset..offset + count];
+            // The quad's top left and bottom right corners, inset by its one texel of padding.
+            let (left, top, right, bottom) = (verts[0].x, verts[0].y, verts[1].x, verts[1].y);
+            let texels = [
+                (verts[1].u - verts[0].u) * TEXTURE_SIZE as f32,
+                (verts[1].v - verts[0].v) * TEXTURE_SIZE as f32,
+            ];
+            let texel = [(right - left) / texels[0], (bottom - top) / texels[1]];
+            [left + texel[0], top + texel[1], right - texel[0], bottom - texel[1]]
+        };
+        for y in [100.0, 100.3, 101.0] {
+            let drawn = draw(y);
+            let expected = [50.0 * sx, (y - font_size) * sy, (50.0 + font_size) * sx, y * sy];
+            for (actual, wanted) in drawn.into_iter().zip(expected) {
+                assert!(
+                    (actual - wanted).abs() < 0.01,
+                    "scale({sx}, {sy}), baseline {y}: the bitmap is drawn at {drawn:?}, expected {expected:?}"
                 );
             }
         }

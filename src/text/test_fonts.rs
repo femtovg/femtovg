@@ -122,6 +122,42 @@ pub(crate) fn offset_png_glyph_font() -> Vec<u8> {
     font_with_png_glyph(&[(24, &png(36, 24))], (3, -5), Vec::new())
 }
 
+/// Like [`png_glyph_font`], with a `name` table that gives `family` as its family name and
+/// 800 units per em, as Apple Color Emoji has.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+pub(crate) fn png_glyph_font_named(family: &str) -> Vec<u8> {
+    let string: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let mut name = Vec::new();
+    push_u16(&mut name, 0); // version
+    push_u16(&mut name, 1); // count
+    push_u16(&mut name, 6 + 12); // storageOffset: after this header and one record
+    push_u16(&mut name, 3); // platformID: Windows
+    push_u16(&mut name, 1); // encodingID: Unicode BMP
+    push_u16(&mut name, 0x0409); // languageID: en-US
+    push_u16(&mut name, 1); // nameID: family
+    push_u16(&mut name, string.len() as u16); // length
+    push_u16(&mut name, 0); // stringOffset
+    name.extend_from_slice(&string);
+    let mut font = font_with_png_glyph(&[(24, &png(24, 24))], (0, 0), vec![(*b"name", name)]);
+    // `head` is the first table of the four, sorted by tag: its record follows the 12-byte
+    // header, with the table's offset 8 bytes in. unitsPerEm is 18 bytes into the table.
+    assert_eq!(&font[12..16], b"head");
+    let head = u32::from_be_bytes(font[20..24].try_into().unwrap()) as usize;
+    font[head + 18..head + 20].copy_from_slice(&800u16.to_be_bytes());
+    font
+}
+
+/// Builds a font whose only glyph is a 24 by 24 PNG bitmap in an `sbix` strike at 24 ppem: its
+/// left half is opaque, its right half transparent.
+#[cfg(any(feature = "swash", all(feature = "textlayout", feature = "image-loading")))]
+pub(crate) fn half_opaque_png_glyph_font() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    ::image::RgbaImage::from_fn(24, 24, |x, _| ::image::Rgba([255, 0, 64, if x < 12 { 255 } else { 0 }]))
+        .write_to(&mut png, ::image::ImageFormat::Png)
+        .unwrap();
+    font_with_png_glyph(&[(24, &png.into_inner())], (0, 0), Vec::new())
+}
+
 /// Builds a font whose only glyph has a PNG in two `sbix` strikes that cover
 /// different fractions of the em: 600 pixels square at 512 ppem, and 1024
 /// pixels square at 1024 ppem.

@@ -352,3 +352,33 @@ fn random_glyph_runs_from_seed(
         }
     }
 }
+
+/// A bitmap glyph takes the smallest strike that is not below its size, as FreeType and Skia
+/// choose it (Chromium on Linux and Android): at 20.05 px the 24 ppem strike, while CoreText
+/// rounds the size first and takes the 20. A size within a 64th above a strike is that size.
+#[test]
+fn a_bitmap_glyph_takes_the_smallest_strike_not_below_its_size() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    // The strikes of multi_strike_png_glyph_font(), by color.
+    let (s20, s24, s32) = ([0, 160, 64], [0, 64, 255], [255, 160, 0]);
+    for (size, strike) in [(20.0, s20), (20.005, s20), (20.05, s24), (23.9, s24), (24.05, s32)] {
+        let draw = Draw {
+            face: Face::Strikes,
+            size,
+            mode: Mode::Fill,
+            x: 10.0,
+            scale: 1.0,
+            rotation: 0.0,
+            weight: 0,
+            reload: false,
+            dpr: 1.0,
+        };
+        let frame = &draw_in_turn(&device, &queue, &[draw])[0];
+        // The em square stands on the baseline at y = 44 from x = 10: its centre.
+        let (x, y) = ((10.0 + size / 2.0) as usize, (44.0 - size / 2.0) as usize);
+        let i = (y * W as usize + x) * 4;
+        assert_eq!(frame[i..i + 3], strike, "at {size} px");
+    }
+}
