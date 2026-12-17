@@ -6,7 +6,7 @@ without recreating the canvas, so a step can inherit state from the zooms before
 fresh canvas at that zoom and with the browser reference of that zoom (made now when missing), and written as an
 animation of femtovg | reference | difference, enlarged `scale` times with nearest neighbour: OUT/zoom/<KEY>.gif
 and a lossless animated .webp (or out=PATH.gif). The table has per step the pixels that differ from the fresh
-canvas (state carried over), the pixels beyond 8/255 and the share beyond 20/255 of the reference; a step is near
+canvas (state carried over), the pixels beyond 8/255 and the share beyond 16/255 of the reference; a step is near
 when at most `near` pixels are beyond 8/255. FILE is a path, a corpus key or a unique key substring.
 """
 import glob, os, shutil, subprocess, sys

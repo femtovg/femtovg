@@ -29,6 +29,8 @@ use gl_texture::GlTexture;
 mod framebuffer;
 use framebuffer::Framebuffer;
 
+mod coverage;
+
 mod uniform_array;
 use uniform_array::UniformArray;
 
@@ -73,6 +75,11 @@ pub struct OpenGl {
     screen_copy: Option<GlTexture>,
     // Blurs run every frame, so a skipped one logs once, not per frame.
     warned_blur_skipped: bool,
+    coverage_scratch: (crate::clip::Coverage, Vec<u8>),
+    // The coverage masks' GPU draws, built on the first frame with masks; `Some(None)` where
+    // the context cannot do them and the masks are rasterized on the CPU.
+    coverage: Option<Option<coverage::CoveragePass>>,
+    cpu_coverage_masks: bool,
 }
 
 /// The texture parameters a blur's first draw reads an image target
@@ -230,6 +237,9 @@ impl OpenGl {
             max_texture_size,
             screen_copy: None,
             warned_blur_skipped: false,
+            coverage_scratch: Default::default(),
+            coverage: None,
+            cpu_coverage_masks: false,
         };
 
         unsafe {
@@ -1229,6 +1239,63 @@ impl OpenGl {
 
     /// Scissors the draws that follow to `bounds` - x, y, width and height
     /// from the target's top left - or lifts the scissor.
+    /// Whether glyph masks and other coverage masks are rasterized on the CPU and uploaded,
+    /// instead of drawn in two draws for each image a frame. The default is the GPU where the
+    /// context has a half-float render target and instanced draws.
+    pub fn set_cpu_coverage_masks(&mut self, cpu: bool) {
+        self.cpu_coverage_masks = cpu;
+    }
+
+    /// Whether coverage masks are rasterized on the CPU: by [`Self::set_cpu_coverage_masks`],
+    /// on OpenGL ES 2, or because the first frame with masks found the context unable to draw
+    /// them.
+    pub fn cpu_coverage_masks(&self) -> bool {
+        self.cpu_coverage_masks || self.is_opengles_2_0 || matches!(self.coverage, Some(None))
+    }
+
+    /// Writes the frame's coverage masks into their images, before anything of the frame is
+    /// drawn: nothing earlier in it reads their texels. Leaves the render target bound.
+    fn coverage_masks(&mut self, images: &mut ImageStore<GlTexture>, commands: &[Command]) {
+        // Whether the GPU path was tried: making the pass binds a framebuffer of its own even
+        // when it fails, so the target is bound again after it either way.
+        let mut tried = false;
+        for command in commands {
+            let CommandType::CoverageMasks { image, masks } = &command.cmd_type else {
+                continue;
+            };
+            let Some(image) = images.get_mut(*image) else {
+                continue;
+            };
+            let gpu = !self.cpu_coverage_masks && !self.is_opengles_2_0 && image.info().format() == PixelFormat::Gray8;
+            if gpu {
+                tried = true;
+                let context = &self.context;
+                let pass = self.coverage.get_or_insert_with(|| {
+                    coverage::CoveragePass::new(context)
+                        .map_err(|error| log::info!("femtovg: coverage masks are rasterized on the CPU: {error:?}"))
+                        .ok()
+                });
+                // A target the float sums cannot match leaves the masks to the CPU.
+                if pass.as_mut().is_some_and(|pass| pass.draw(image, masks)) {
+                    continue;
+                }
+            }
+            let (scratch, mask) = &mut self.coverage_scratch;
+            for cell in &masks.cells {
+                masks.rasterize(cell, scratch, mask);
+                let [x, y, width, height] = cell.rect.map(usize::from);
+                let source = imgref::Img::new(rgb::FromSlice::as_gray(&mask[..]), width, height);
+                if let Err(error) = image.update(&self.context, source.into(), x, y, self.is_opengles_2_0) {
+                    log::warn!("femtovg: a coverage mask was not uploaded: {error:?}");
+                }
+            }
+        }
+        if tried {
+            self.set_target(images, self.current_render_target);
+            self.check_error("coverage masks");
+        }
+    }
+
     fn set_clip_bounds(&mut self, bounds: Option<[u32; 4]>) {
         if self.current_clip_bounds == bounds {
             return;
@@ -1396,6 +1463,7 @@ impl Renderer for OpenGl {
         verts: &[Vertex],
         commands: Vec<Command>,
     ) {
+        self.coverage_masks(images, &commands);
         self.current_program = 0;
         self.current_program_clips = (false, false);
         self.main_program().bind();
@@ -1462,6 +1530,8 @@ impl Renderer for OpenGl {
             let fans = self.fan_index_buff.map(|_| self.fan_indices.firsts[index]);
 
             match cmd.cmd_type {
+                // Written before the frame's first draw.
+                CommandType::CoverageMasks { .. } => {}
                 CommandType::ConvexFill { ref params } => self.convex_fill(images, &cmd, fans, params),
                 CommandType::ConcaveFill {
                     ref stencil_params,
@@ -1692,5 +1762,120 @@ mod transient_cost_tests {
         assert_eq!(opengl_transient_image_cost(rgba), pixels * 5);
         assert_eq!(opengl_transient_image_cost(rgb), pixels * 5);
         assert_eq!(opengl_transient_image_cost(gray), pixels * 2);
+    }
+}
+
+/// Masks whose image the float target cannot match are rasterized on the CPU, not left blank:
+/// here the pass's 512 px probe completes and its target for a 1024 px wide image does not.
+#[cfg(all(test, target_os = "linux"))]
+mod coverage_fallback_tests {
+    use std::{cell::Cell, ffi::c_void};
+
+    use glow::HasContext;
+    use glutin::{
+        api::egl::{device::Device, display::Display},
+        config::{ConfigSurfaceTypes, ConfigTemplateBuilder},
+        context::{ContextApi, ContextAttributesBuilder},
+        display::GlDisplay,
+    };
+
+    use super::OpenGl;
+    use crate::{renderer::CoverageCell, Canvas, FillRule, ImageFlags, PixelFormat};
+
+    thread_local! {
+        /// The driver's `glCheckFramebufferStatus`.
+        static CHECK_STATUS: Cell<usize> = const { Cell::new(0) };
+        /// The calls to answer truly before the rest fail.
+        static TRUE_ANSWERS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    extern "system" fn failing_check_status(target: u32) -> u32 {
+        let real: extern "system" fn(u32) -> u32 = unsafe { std::mem::transmute(CHECK_STATUS.get()) };
+        match TRUE_ANSWERS.get() {
+            Some(0) => glow::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+            Some(left) => {
+                TRUE_ANSWERS.set(Some(left - 1));
+                real(target)
+            }
+            None => real(target),
+        }
+    }
+
+    #[test]
+    fn masks_the_float_target_cannot_hold_are_rasterized_on_the_cpu() {
+        let found = Device::query_devices().ok().and_then(|mut devices| {
+            devices.find_map(|device| unsafe {
+                let display = Display::with_device(&device, None).ok()?;
+                let template = ConfigTemplateBuilder::new()
+                    .with_surface_type(ConfigSurfaceTypes::empty())
+                    .build();
+                let config = display.find_configs(template).ok()?.next()?;
+                let attributes = ContextAttributesBuilder::new()
+                    .with_context_api(ContextApi::OpenGl(None))
+                    .build(None);
+                let context = display.create_context(&config, &attributes).ok()?;
+                Some((display, context.make_current_surfaceless().ok()?))
+            })
+        });
+        let Some((display, _context)) = found else {
+            let require = std::env::var("FEMTOVG_REQUIRE_GPU").unwrap_or_default();
+            assert!(
+                !require.trim().eq_ignore_ascii_case("gl"),
+                "FEMTOVG_REQUIRE_GPU=gl but no EGL device was found"
+            );
+            eprintln!("skipping: no EGL device");
+            return;
+        };
+        let gl = unsafe { glow::Context::from_loader_function_cstr(|name| display.get_proc_address(name)) };
+        let renderer = unsafe {
+            OpenGl::new_from_function_cstr(|name| {
+                let real = display.get_proc_address(name);
+                if name.to_bytes() == b"glCheckFramebufferStatus" {
+                    CHECK_STATUS.set(real as usize);
+                    return failing_check_status as *const c_void;
+                }
+                real
+            })
+        }
+        .expect("renderer");
+        let mut canvas = Canvas::new(renderer).expect("canvas");
+        canvas.set_size(64, 64, 1.0);
+
+        const WIDTH: usize = 1024;
+        const HEIGHT: usize = 16;
+        let image = canvas
+            .create_image_empty(WIDTH, HEIGHT, PixelFormat::Gray8, ImageFlags::empty())
+            .expect("image");
+        // A square from (4, 4) to (12, 12) in a cell at x = 600, past the probe's 512 px.
+        let masks = canvas.coverage_masks(image);
+        let corners = [[4.0, 4.0], [4.0, 12.0], [12.0, 12.0], [12.0, 4.0]];
+        for i in 0..4 {
+            masks.edge(corners[i], corners[(i + 1) % 4]);
+        }
+        masks.cells.push(CoverageCell {
+            rect: [600, 0, 16, 16],
+            edges: (0, masks.edges.len() as u32),
+            fill_rule: FillRule::NonZero,
+        });
+        // The probe completes; the target for the image does not.
+        TRUE_ANSWERS.set(Some(1));
+        canvas.flush();
+        TRUE_ANSWERS.set(None);
+
+        let texture = canvas.images.get(image).expect("the image").id();
+        let mut texels = vec![0u8; WIDTH * HEIGHT];
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+            gl.get_tex_image(
+                glow::TEXTURE_2D,
+                0,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut texels)),
+            );
+        }
+        let at = |x: usize, y: usize| texels[y * WIDTH + x];
+        assert_eq!((at(608, 8), at(601, 1), at(614, 14)), (255, 0, 0));
     }
 }
