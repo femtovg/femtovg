@@ -2345,9 +2345,9 @@ where
         normalized_coords: &[i16],
         render_mode: RenderMode,
     ) -> Result<(), ErrorKind> {
-        // A size of zero or less, or not a number, draws nothing on any route, color glyphs
-        // included.
-        if paint.text.font_size.is_nan() || paint.text.font_size <= 0.0 {
+        // A size of zero or less, infinite or not a number draws nothing on any route, color
+        // glyphs included.
+        if !paint.text.font_size.is_finite() || paint.text.font_size <= 0.0 {
             return Ok(());
         }
 
@@ -5706,14 +5706,14 @@ fn png_glyphs_too_large_for_the_atlas_are_drawn_at_the_font_size() {
     }
 }
 
-/// A font size of zero or less draws nothing, whatever the transform: under a scale the color
-/// glyph was baked at the 1 px floor and drawn.
+/// A font size of zero or less, infinite or not a number draws nothing, whatever the transform:
+/// under a scale the color glyph was baked at the 1 px floor and drawn, and an infinite size drew.
 #[cfg(any(feature = "swash", feature = "image-loading"))]
 #[test]
 fn a_font_size_of_zero_or_less_draws_no_glyph() {
     use crate::text::test_fonts::png_glyph_font;
 
-    for font_size in [0.0, -1.0, f32::NAN] {
+    for font_size in [0.0, -1.0, f32::NAN, f32::INFINITY] {
         for scale in [1.0, 2.0] {
             let renderer = RecordingRenderer::default();
             let recorded_commands = renderer.last_commands.clone();
