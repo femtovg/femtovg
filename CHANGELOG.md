@@ -16,8 +16,23 @@ All notable changes to this project will be documented in this file.
 - `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
   to the first draw, and returns the error of the first that fails to build: call
   it after `new` to fall back to another renderer, or to build them ahead of time.
+- `LayerEffects::with_content_bounds` promises where a layer's content stays, as
+  Skia's `saveLayer` bounds do: its store, filter images and filter work then span
+  the content and its filters' reach rather than the scissor. A blurred shape
+  under an SVG filter region as large as the canvas costs its own size.
+- `Canvas::degraded_effects` counts the filters, blend modes, shadows and layers a
+  budget or the texture limit left out, by kind, so a caller can tell a frame
+  that drew in full from one that did not.
 
 ### Changed
+
+- Transient layer, filter, mask and shadow images are kept for the next frames
+  instead of deleted at every flush: a frame like the one before reuses them
+  rather than allocating them again. One unused for 3 flushes is deleted, as
+  are kept ones an allocation needs room for under the transient image budget,
+  all of them on a resize, and any past a lowered budget. On OpenGL the
+  allocations were most of the CPU time of filtered frames: a filtered UI page
+  drew in 14 ms instead of 77 ms on an Adreno 740.
 
 - `OpenGl::new` builds 3 shader programs instead of 27. Each other program is
   built by the first draw that needs it, in the frame that draws it: start-up is
@@ -31,6 +46,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- OpenGL: a frame of many layers no longer holds a store's worth of driver memory
+  for every layer on deferred (tiled) GPUs. The renderer finishes the queued
+  passes once their targets pass the transient image budget: 100 blurred layers
+  at 1080p held 0.7 GB on a Mali-G52. `Canvas::set_pass_memory_budget` (384 MiB
+  by default, 256 MiB on Mali under Vulkan) bounds what the driver keeps for a
+  frame's render passes on wgpu:
+  on Metal (about 2.4 MiB a pass) a frame past it is submitted in slices, each
+  once the GPU has finished the one before, and 1,465 passes that held 4 GB on
+  an M4 hold under 1 GB; on Vulkan, which keeps a pass's memory until the frame
+  is done, filters past it are left out and counted.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 - Text drawn from the glyph atlas no longer depends on the text drawn before it.

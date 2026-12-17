@@ -73,6 +73,40 @@ pub struct OpenGl {
     screen_copy: Option<GlTexture>,
     // Blurs run every frame, so a skipped one logs once, not per frame.
     warned_blur_skipped: bool,
+    queued_targets: QueuedTargets,
+}
+
+/// The offscreen passes a frame has issued since the driver last finished,
+/// as the bytes of their targets, against the transient image budget.
+///
+/// A deferred renderer queues the passes it is given and keeps each one's
+/// target contents until the pass has run: a pooled store that the next
+/// layer clears and draws into while an earlier pass still reads it gets
+/// new backing memory, and the old stays until the queue drains. A frame of
+/// many layers then holds a store's worth for every layer, however few the
+/// transient pool holds at once: on a Mali-G52, 5.7 MiB for each of 100
+/// blurred 1.4-megapixel layers where the pool held 81 MiB, and the
+/// process's memory came back only with `glFinish` (`glFlush` kept it).
+/// Finishing once the queued targets pass the budget bounds that; a frame
+/// that stays under it, as every frame without offscreen passes does, never
+/// waits.
+#[derive(Debug)]
+struct QueuedTargets {
+    bytes: usize,
+    budget: usize,
+}
+
+impl QueuedTargets {
+    /// Counts a pass into a target of `bytes`; true when the driver should
+    /// finish what is queued before it starts.
+    fn admit(&mut self, bytes: usize) -> bool {
+        let drain = self.bytes > 0 && self.bytes.saturating_add(bytes) > self.budget;
+        if drain {
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        drain
+    }
 }
 
 /// The texture parameters a blur's first draw reads an image target
@@ -230,6 +264,10 @@ impl OpenGl {
             max_texture_size,
             screen_copy: None,
             warned_blur_skipped: false,
+            queued_targets: QueuedTargets {
+                bytes: 0,
+                budget: crate::transient::DEFAULT_BUDGET,
+            },
         };
 
         unsafe {
@@ -865,7 +903,23 @@ impl OpenGl {
         }
     }
 
+    /// Starts a pass into `target`, bounding what the frame has queued in
+    /// the driver first (see [`QueuedTargets`]).
     fn set_target(&mut self, images: &ImageStore<GlTexture>, target: RenderTarget) {
+        if let RenderTarget::Image(id) = target {
+            let bytes = images
+                .get(id)
+                .map_or(0, |texture| opengl_transient_image_cost(texture.info()));
+            if self.queued_targets.admit(bytes) {
+                unsafe { self.context.finish() };
+            }
+        }
+        self.bind_target(images, target);
+    }
+
+    /// Binds `target` and sets the view to it, without counting a pass:
+    /// going back to the target a filter pass interrupted.
+    fn bind_target(&mut self, images: &ImageStore<GlTexture>, target: RenderTarget) {
         self.current_render_target = target;
         match (target, &self.screen_target) {
             (RenderTarget::Screen, None) => unsafe {
@@ -1011,7 +1065,7 @@ impl OpenGl {
         }
         self.end_crop(cmd.crop);
 
-        self.set_target(images, original_render_target);
+        self.bind_target(images, original_render_target);
         self.main_program().set_view(self.view);
     }
 
@@ -1106,7 +1160,7 @@ impl OpenGl {
         self.end_crop(cmd.crop);
 
         // restore previous render target and view
-        self.set_target(images, original_render_target);
+        self.bind_target(images, original_render_target);
         self.main_program().set_view(self.view);
     }
 
@@ -1184,7 +1238,7 @@ impl OpenGl {
         }
         self.check_error("start_blur");
 
-        self.set_target(images, original_render_target);
+        self.bind_target(images, original_render_target);
         self.main_program().set_view(self.view);
         true
     }
@@ -1454,6 +1508,9 @@ impl Renderer for OpenGl {
 
         self.check_error("render prepare");
 
+        // The frame before this one was presented or finished by the caller.
+        self.queued_targets.bytes = 0;
+
         // Whether the last `StartBlur` drew.
         let mut sampled = false;
         for (index, cmd) in commands.into_iter().enumerate() {
@@ -1599,6 +1656,10 @@ impl Renderer for OpenGl {
         opengl_transient_image_cost(info)
     }
 
+    fn set_transient_image_budget(&mut self, bytes: usize) {
+        self.queued_targets.budget = bytes;
+    }
+
     fn screenshot(&mut self) -> Result<ImgVec<RGBA8>, ErrorKind> {
         //let mut image = image::RgbaImage::new(self.view[0] as u32, self.view[1] as u32);
         let w = self.view[0] as usize;
@@ -1679,7 +1740,23 @@ impl Drop for OpenGl {
 
 #[cfg(test)]
 mod transient_cost_tests {
-    use super::opengl_transient_image_cost;
+    use super::{opengl_transient_image_cost, QueuedTargets};
+
+    /// The queue drains before the pass that would take it past the budget,
+    /// never for a first pass however large, and counts from that pass on.
+    #[test]
+    fn queued_targets_drain_before_the_pass_that_passes_the_budget() {
+        let mut queued = QueuedTargets { bytes: 0, budget: 100 };
+        assert!(!queued.admit(250), "nothing is queued before the first pass");
+        assert!(queued.admit(10), "the first pass alone is past the budget");
+        assert_eq!(queued.bytes, 10);
+        assert!(!queued.admit(90));
+        assert!(queued.admit(1));
+        assert_eq!(queued.bytes, 1);
+        queued.budget = usize::MAX;
+        assert!(!queued.admit(usize::MAX), "a lifted budget never drains");
+        assert!(!queued.admit(usize::MAX));
+    }
     use crate::{ImageFlags, ImageInfo, PixelFormat};
 
     #[test]

@@ -72,6 +72,45 @@ const UNIFORM_BYTES: u64 = (UNIFORMARRAY_SIZE * 4 * 4) as u64;
 // A concave fill and a stencil stroke record two sets of params, every other command one.
 const UNIFORM_SLOTS_PER_COMMAND: u64 = 2;
 
+/// Driver memory a render pass holds until its submission completes, charged
+/// against the pass memory budget (see `PassMemory`). Measured as the growth
+/// of the process's graphics memory with a frame's passes, 71 to 1,465
+/// passes of blurred layers at 1080p: 2.4 MiB a pass on an M4 Max and 2.8 MiB
+/// on an iPhone 12 (A14), released when the submission completes. A backend
+/// not measured is charged as Metal is.
+const METAL_PASS_BYTES: u64 = 3 << 20;
+
+/// Vulkan's per-pass memory, which the canvas charges instead (see
+/// `Renderer::retained_pass_cost`), kept in the command pool of the encoder
+/// that recorded it. wgpu-hal resets pools without releasing their memory, so
+/// each pooled encoder keeps the most it ever recorded, and slicing a frame
+/// spread that over more encoders: a 1,465-pass frame went from 0.61 to
+/// 1.65 GB on an Adreno 740 when sliced, and ran 5.7 times slower in the
+/// kernel's GPU address allocator. So Vulkan frames are not sliced.
+///
+/// Measured: 0.14 MiB a pass on a Mali-G52, 0.10 on an Adreno 540, 0.40 on an
+/// Adreno 740; charged a little above, and 0.5 MiB on any other GPU.
+fn vulkan_pass_bytes(info: &wgpu::AdapterInfo) -> usize {
+    const KIB: usize = 1 << 10;
+    let name = info.name.to_ascii_lowercase();
+    if name.contains("mali") {
+        return 160 * KIB;
+    }
+    if let Some(model) = name.split("adreno").nth(1) {
+        let digits: String = model
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        match digits.as_bytes() {
+            [b'5', _, _] => return 128 * KIB,
+            [b'7', _, _] => return 448 * KIB,
+            _ => {}
+        }
+    }
+    512 * KIB
+}
+
 /// Submits each frame in slices of render passes instead of one command
 /// buffer holding every pass; see [`WGPURenderer::set_submission_slicing`].
 ///
@@ -304,6 +343,18 @@ impl UniformArray {
             self.0[crate::renderer::params::GRADIENT_PREMULTIPLIED_INDEX] = 1.0;
         }
     }
+
+    /// See [`DITHER_ORIGIN_INDICES`](crate::renderer::params::DITHER_ORIGIN_INDICES).
+    /// Out of line: only the draws in a cropped layer have an origin.
+    #[cold]
+    #[inline(never)]
+    pub fn set_dither_origin(&mut self, shader_type: ShaderType, origin: [f32; 2]) {
+        if shader_type.dithers() {
+            for (index, value) in crate::renderer::params::DITHER_ORIGIN_INDICES.into_iter().zip(origin) {
+                self.0[index] = value;
+            }
+        }
+    }
 }
 
 impl From<&Params> for UniformArray {
@@ -333,6 +384,9 @@ impl From<&Params> for UniformArray {
         arr.set_clip_mask(params.clip_mask.as_ref());
         arr.set_image_transfer(params.image_transfer);
         arr.set_gradient_premultiplied(params.gradient_premultiplied);
+        if params.dither_origin != [0.0; 2] {
+            arr.set_dither_origin(params.shader_type, params.dither_origin);
+        }
 
         arr
     }
@@ -814,6 +868,10 @@ pub struct WGPURenderer {
     viewport_bind_groups: ViewportBindGroups,
     slicing: Option<SubmissionSlicing>,
     last_frame_slices: Vec<u32>,
+    /// What the driver keeps for each render pass of a submission until it
+    /// completes, and how much of it a frame may queue (see `PassMemory`).
+    pass_memory: PassMemory,
+    last_frame_waits: u32,
     /// Built on the first upload of an image with `GENERATE_MIPMAPS`.
     mipmaps: Option<MipmapGenerator>,
     flush_count: u64,
@@ -1019,6 +1077,7 @@ impl WGPURenderer {
         let memoryless_stencil = device.adapter_info().transient_saves_memory == Some(true);
         let staging_belt = wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES);
         let viewport_bind_groups = ViewportBindGroups::new(context.viewport.clone());
+        let pass_memory = PassMemory::for_adapter(&device.adapter_info());
 
         Self {
             context,
@@ -1041,6 +1100,8 @@ impl WGPURenderer {
             viewport_bind_groups,
             slicing: None,
             last_frame_slices: Vec::new(),
+            pass_memory,
+            last_frame_waits: 0,
             mipmaps: None,
             flush_count: 0,
             render_target_reader: RenderTargetReader::default(),
@@ -1325,6 +1386,17 @@ impl WGPURenderer {
     pub fn last_frame_slices(&self) -> &[u32] {
         &self.last_frame_slices
     }
+
+    /// How many times the last frame waited for the GPU because the render
+    /// passes it had queued passed the pass memory budget; see
+    /// [`Canvas::set_pass_memory_budget`](crate::Canvas::set_pass_memory_budget).
+    /// On Metal such a frame is submitted in slices, the budget's worth of
+    /// passes each, and [`Self::last_frame_slices`] lists them; it waits for
+    /// a slice before submitting the next, so a frame within twice the budget
+    /// does not wait. 0 for any frame within the budget, and on Vulkan.
+    pub fn last_frame_waits(&self) -> u32 {
+        self.last_frame_waits
+    }
 }
 
 /// What a blur's first draw reads the render target through, and
@@ -1556,6 +1628,10 @@ impl Renderer for WGPURenderer {
             slicing: self.slicing,
             slices: Vec::new(),
             passes: 0,
+            pass_memory: self.pass_memory,
+            queued: 0,
+            in_flight: None,
+            waits: 0,
         };
         let mut render_pass_builder = RenderPassBuilder::new(
             self.context.device.clone(),
@@ -1776,8 +1852,9 @@ impl Renderer for WGPURenderer {
             }
         }
 
-        let (command_buffer, slices) = render_pass_builder.finish();
+        let (command_buffer, slices, waits) = render_pass_builder.finish();
         self.last_frame_slices = slices;
+        self.last_frame_waits = waits;
 
         self.viewport_bind_groups.evict(self.flush_count);
         self.shared_stencils.evict(self.flush_count);
@@ -1991,6 +2068,18 @@ impl Renderer for WGPURenderer {
         wgpu_transient_image_cost(info, self.memoryless_stencil)
     }
 
+    fn set_pass_memory_budget(&mut self, bytes: usize) {
+        self.pass_memory.budget = bytes as u64;
+    }
+
+    fn retained_pass_cost(&self) -> usize {
+        self.pass_memory.retained
+    }
+
+    fn default_pass_memory_budget(&self) -> usize {
+        self.pass_memory.default_budget
+    }
+
     fn persistent_clip_cost(&self, info: crate::ImageInfo) -> usize {
         if self.memoryless_stencil {
             info.width().saturating_mul(info.height())
@@ -2037,6 +2126,79 @@ mod transient_cost_tests {
     }
 }
 
+/// The memory the driver keeps for each render pass of a submission until
+/// the GPU has finished it, and how much of it a frame may queue before the
+/// renderer submits and waits: the pass memory budget. On
+/// Metal wgpu opens a command buffer for every pass (gfx-rs/wgpu#5738), and
+/// without a wait a frame of many passes holds them all: measured in
+/// `per_pass` below.
+#[derive(Clone, Copy, Debug)]
+struct PassMemory {
+    /// Charged per pass by the renderer, which slices the frame past the budget.
+    per_pass: u64,
+    /// Charged per pass by the canvas, which leaves filters out past it.
+    retained: usize,
+    budget: u64,
+    default_budget: usize,
+}
+
+impl PassMemory {
+    fn for_adapter(info: &wgpu::AdapterInfo) -> Self {
+        let (per_pass, retained) = match info.backend {
+            wgpu::Backend::Vulkan => (0, vulkan_pass_bytes(info)),
+            _ => (METAL_PASS_BYTES, 0),
+        };
+        // A Mali under Vulkan (Redmi 9, 4 GB) held more than master at the
+        // larger budget on 800 blurred layers; it draws every portrait filter
+        // at 256 MiB.
+        let mali = info.backend == wgpu::Backend::Vulkan && info.name.to_ascii_lowercase().contains("mali");
+        let default_budget = if mali {
+            256 << 20
+        } else {
+            crate::budgets::DEFAULT_PASS_MEMORY_BUDGET
+        };
+        Self {
+            per_pass,
+            retained,
+            budget: default_budget as u64,
+            default_budget,
+        }
+    }
+}
+
+#[test]
+fn vulkan_pass_costs_follow_the_measured_gpus() {
+    let cost = |name: &str| {
+        vulkan_pass_bytes(&wgpu::AdapterInfo {
+            name: name.into(),
+            backend: wgpu::Backend::Vulkan,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Vulkan)
+        })
+    };
+    assert_eq!(cost("Mali-G52 MC2"), 160 << 10);
+    assert_eq!(cost("Adreno (TM) 540"), 128 << 10);
+    assert_eq!(cost("Adreno (TM) 740"), 448 << 10);
+    for other in [
+        "Adreno (TM) 650",
+        "Adreno (TM) 8 Gen 3",
+        "PowerVR B-Series",
+        "llvmpipe",
+        "",
+    ] {
+        assert_eq!(cost(other), 512 << 10, "{other}");
+    }
+    let budget = |name: &str, backend| {
+        PassMemory::for_adapter(&wgpu::AdapterInfo {
+            name: name.into(),
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, backend)
+        })
+        .default_budget
+    };
+    assert_eq!(budget("Mali-G52 MC2", wgpu::Backend::Vulkan), 256 << 20);
+    assert_eq!(budget("Adreno (TM) 740", wgpu::Backend::Vulkan), 384 << 20);
+    assert_eq!(budget("Apple A14 GPU", wgpu::Backend::Metal), 384 << 20);
+}
+
 /// The render-loop state an image-filter pass draws through: the images,
 /// the target it must restore when done, the open pass builder and the
 /// pipeline mapper.
@@ -2057,6 +2219,15 @@ struct FrameEncoder<'a> {
     slices: Vec<u32>,
     /// Render passes begun on the current encoder.
     passes: u32,
+    pass_memory: PassMemory,
+    /// The driver memory of the passes recorded on the current encoder, as
+    /// `pass_memory` charges it.
+    queued: u64,
+    /// The slice the budget made the frame submit last, which may still be
+    /// running: before the next one is submitted the GPU finishes it.
+    in_flight: Option<wgpu::SubmissionIndex>,
+    /// The waits for a slice the budget made the frame submit.
+    waits: u32,
 }
 
 /// Where a frame stages its uniform slots.
@@ -2074,15 +2245,50 @@ impl FrameEncoder<'_> {
     /// no open pass; with slicing on, an encoder that already holds the
     /// configured passes is submitted first.
     fn begin_pass(&mut self) {
-        if let Some(slicing) = self.slicing {
+        if self.queued > 0 && self.queued.saturating_add(self.pass_memory.per_pass) > self.pass_memory.budget {
+            self.submit_bounded();
+        } else if let Some(slicing) = self.slicing {
             if self.passes >= slicing.passes.max(1) {
                 self.submit_slice();
             }
         }
         self.passes += 1;
+        self.queued = self.queued.saturating_add(self.pass_memory.per_pass);
     }
 
-    fn submit_slice(&mut self) {
+    /// Submits what is recorded, the budget's worth of passes, once the GPU
+    /// has finished the slice submitted before: the driver lets go of a
+    /// slice's memory when it completes, so the frame holds at most two
+    /// slices' worth, and the GPU runs one while the next is recorded. The
+    /// frame goes on in slices, its uniform slots uploaded through the queue
+    /// from here on as a sliced frame's are. Only a frame whose passes pass
+    /// the budget comes here, as on OpenGL only such a frame calls
+    /// `glFinish`.
+    fn submit_bounded(&mut self) {
+        let mapped = match &self.uniforms {
+            FrameUniforms::Mapped { bytes, .. } => Some(*bytes),
+            FrameUniforms::Staged { .. } => None,
+        };
+        if let Some(bytes) = mapped {
+            // The view goes before the belt unmaps its chunk; the slots
+            // written so far reach the uniform buffer through the copy the
+            // encoder recorded first, the rest through the queue.
+            self.uniforms = FrameUniforms::Staged {
+                staging: vec![0; bytes],
+                written: bytes,
+            };
+        }
+        if let Some(index) = self.in_flight.take() {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            });
+            self.waits += 1;
+        }
+        self.in_flight = self.submit_slice();
+    }
+
+    fn submit_slice(&mut self) -> Option<wgpu::SubmissionIndex> {
         let encoder = std::mem::replace(
             &mut self.encoder,
             self.device
@@ -2092,9 +2298,11 @@ impl FrameEncoder<'_> {
         // The first slice copies the image uploads staged while slicing was
         // off from the belt; its chunks come back once the slice has run.
         self.staging_belt.finish_and_recall_on_submit(&encoder);
-        self.queue.submit(Some(encoder.finish()));
+        let index = self.queue.submit(Some(encoder.finish()));
         self.slices.push(self.passes);
         self.passes = 0;
+        self.queued = 0;
+        index
     }
 
     /// Stages one uniform slot.
@@ -2145,7 +2353,7 @@ impl FrameEncoder<'_> {
 
     /// Finishes the frame's last command buffer, and lists the passes of
     /// every command buffer, that one last.
-    fn finish(mut self) -> (wgpu::CommandBuffer, Vec<u32>) {
+    fn finish(mut self) -> (wgpu::CommandBuffer, Vec<u32>, u32) {
         self.write_uniforms();
         // The view goes before the belt unmaps its chunk, which comes back for
         // reuse once the command buffer has been submitted and run.
@@ -2155,7 +2363,7 @@ impl FrameEncoder<'_> {
         };
         self.staging_belt.finish_and_recall_on_submit(&self.encoder);
         self.slices.push(self.passes);
-        (self.encoder.finish(), self.slices)
+        (self.encoder.finish(), self.slices, self.waits)
     }
 }
 
@@ -3850,7 +4058,7 @@ impl<'a> RenderPassBuilder<'a> {
     }
 
     /// Finishes the frame's last command buffer; see `FrameEncoder::finish`.
-    fn finish(mut self) -> (wgpu::CommandBuffer, Vec<u32>) {
+    fn finish(mut self) -> (wgpu::CommandBuffer, Vec<u32>, u32) {
         self.end_pass();
         self.frame.finish()
     }

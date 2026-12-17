@@ -104,6 +104,10 @@ impl StoreSpan {
         Self { x0, y0, x1, y1 }
     }
 
+    pub(crate) fn is_finite(&self) -> bool {
+        [self.x0, self.y0, self.x1, self.y1].iter().all(|v| v.is_finite())
+    }
+
     /// The store: ends rounded outward to whole pixels, size rounded up to
     /// `granularity`.
     pub(crate) fn store(self, granularity: usize) -> StorePlan {
@@ -125,12 +129,87 @@ pub(crate) struct StorePlan {
 }
 
 impl StorePlan {
+    /// The part of the store that holds `span`, in whole steps of
+    /// `granularity` from the store's origin, so that a filter pyramid,
+    /// which halves an image from its origin, keeps its texel grid. Never
+    /// empty: one step at the origin when `span` lies outside the store.
+    ///
+    /// Each side is at least [`CROP_MIN_SIDE`], or the whole side when that
+    /// is no larger, so that small crops share sizes, and stores, with the
+    /// layers around them (see [`StorePlan::placed_in`]).
+    pub(crate) fn cropped_to(self, span: StoreSpan, granularity: usize) -> Self {
+        let step = granularity as f32;
+        let axis = |origin: f32, size: usize, lo: f32, hi: f32| {
+            let end = origin + size as f32;
+            let (lo, hi) = (lo.floor().max(origin), hi.ceil().min(end));
+            let (lo, hi) = if hi <= lo { (origin, origin) } else { (lo, hi) };
+            let start = origin + ((lo - origin) / step).floor() * step;
+            let side = transient::round_up(((hi - start) as usize).max(1), granularity).max(CROP_MIN_SIDE);
+            if side >= size {
+                return (origin, size);
+            }
+            // Moved back to stay within the store, on its grid: still holds
+            // lo..hi, since the side is at least what that needs.
+            let start = origin + ((start.min(end - side as f32) - origin) / step).floor() * step;
+            (start, side)
+        };
+        let (x, width) = axis(self.origin.0, self.width, span.x0, span.x1);
+        let (y, height) = axis(self.origin.1, self.height, span.y0, span.y1);
+        Self {
+            origin: (x, y),
+            width,
+            height,
+        }
+    }
+
+    /// This crop of `parent` grown to `size`, a free store's: still within
+    /// `parent`, on its grid and holding the crop, or `None` when no such
+    /// place exists. A crop as large as a store the pool already holds draws
+    /// the same pixels and takes that store instead of a new one.
+    pub(crate) fn placed_in(self, parent: StorePlan, size: [usize; 2], granularity: usize) -> Option<Self> {
+        let step = granularity as f32;
+        let axis = |origin: f32, parent_size: usize, start: f32, len: usize, side: usize| {
+            let end = origin + parent_size as f32;
+            let side_f = side as f32;
+            if side > parent_size {
+                return None;
+            }
+            let at = origin + ((start.min(end - side_f) - origin) / step).floor() * step;
+            (at >= origin && at + side_f >= start + len as f32).then_some(at)
+        };
+        let x = axis(parent.origin.0, parent.width, self.origin.0, self.width, size[0])?;
+        let y = axis(parent.origin.1, parent.height, self.origin.1, self.height, size[1])?;
+        Some(Self {
+            origin: (x, y),
+            width: size[0],
+            height: size[1],
+        })
+    }
+
     /// Whether the backend can hold it: non-empty and within its texture
     /// `limit`.
     pub(crate) fn fits(&self, limit: usize) -> bool {
         self.width > 0 && self.height > 0 && self.width <= limit && self.height <= limit
     }
 }
+
+/// The default pass memory budget ([`Canvas::set_pass_memory_budget`]). An
+/// iPhone 12 was jetsammed near 2.1 GB of footprint, at 2.8 MiB a Metal pass;
+/// sliced past this, 128 passes a slice, a frame holds at most twice it in
+/// passes. Vulkan passes are charged 0.125 to 0.5 MiB (see the wgpu renderer):
+/// 768 to 3,072 passes a frame, which leaves out no filter of a frame that the
+/// work budget lets through on any device measured, BuseyBench portraits
+/// included, and keeps memory bounded as layers grow past that.
+pub(crate) const DEFAULT_PASS_MEMORY_BUDGET: usize = 384 << 20;
+
+/// The smallest side a cropped store takes. Crops of small shapes then share
+/// a few sizes, and with them their filter images, instead of each taking a
+/// set of its own; on qwen4-max at 1080p, 64 px left 77 allocations a frame
+/// against 33 at 512 px; master, whose stores all span the canvas, made 28.
+pub(crate) const CROP_MIN_SIDE: usize = 512;
+
+/// How many times its own area a crop may grow to take a free store.
+pub(crate) const CROP_REUSE_WASTE: usize = 4;
 
 /// `lo..hi` grown by up to `before` and `after` and rounded outward, as
 /// far as a store of `limit` pixels leaves room; short of room, each side
@@ -157,6 +236,40 @@ fn reach_within(lo: f32, hi: f32, before: f32, after: f32, limit: usize) -> (f32
 pub(crate) const MAX_STATE_DEPTH: usize = 16 * 1024;
 
 pub(crate) const DEFAULT_FILTER_WORK_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
+
+/// What the canvas left out because a budget or the backend's texture limit
+/// had no room for it, counted since the canvas was created; see
+/// [`Canvas::degraded_effects`]. Each is the documented fallback of its
+/// operation - the frame still draws - so nothing else reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DegradedEffects {
+    /// Layers without a store, whose content drew straight onto the target
+    /// with none of their effects but an approximate opacity:
+    /// [`Canvas::begin_layer`] returned `false`.
+    pub layers_passed_through: u64,
+    /// Layers whose content was dropped because a mask or a filter that
+    /// replaces its source could not be applied.
+    pub layers_suppressed: u64,
+    /// Layer filter chains left out for the filter work budget
+    /// ([`Canvas::set_filter_work_budget`]): the layer composited unfiltered.
+    pub filters_omitted_for_work: u64,
+    /// Layer filter chains left out because their images did not fit the
+    /// transient image budget ([`Canvas::set_transient_image_budget`]).
+    pub filters_omitted_for_memory: u64,
+    /// Layer blend modes left out for either budget: the layer composited
+    /// source-over.
+    pub blends_omitted: u64,
+    /// Shadows not drawn for either budget or the texture limit.
+    pub shadows_omitted: u64,
+}
+
+impl DegradedEffects {
+    /// Whether nothing was left out.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 impl<T> Canvas<T>
 where
@@ -282,6 +395,59 @@ where
     /// platform-appropriate value.
     pub fn set_transient_image_budget(&mut self, bytes: usize) {
         self.transients.set_budget(bytes);
+        self.transients.fit_budget(&mut self.images, &mut self.renderer);
+        self.renderer.set_transient_image_budget(bytes);
+    }
+
+    /// Deletes the free transients the pool keeps across flushes.
+    #[cfg(test)]
+    pub(crate) fn purge_transients(&mut self) {
+        self.transients.purge(&mut self.images, &mut self.renderer);
+    }
+
+    /// Caps the driver memory a frame's render passes may hold. On Metal the
+    /// wgpu renderer submits a frame past it in slices, waiting for the GPU
+    /// between them; on Vulkan, whose drivers keep a pass's memory until the
+    /// frame has finished, a layer whose filters would pass it composites
+    /// unfiltered, counted in [`DegradedEffects::filters_omitted_for_memory`].
+    /// On OpenGL it has no effect: the transient image budget bounds the
+    /// passes there.
+    ///
+    /// The default, 384 MiB, leaves every filter of the BuseyBench portraits
+    /// in; Mali GPUs under Vulkan get 256 MiB, where a 4 GB phone peaked lower.
+    pub fn set_pass_memory_budget(&mut self, bytes: usize) {
+        self.pass_memory_budget = Some(bytes);
+        self.renderer.set_pass_memory_budget(bytes);
+    }
+
+    /// Charges `passes` render passes that draw whatever the budget: a
+    /// layer's capture and composite.
+    pub(crate) fn charge_passes(&mut self, passes: usize) {
+        let bytes = passes.saturating_mul(self.renderer.retained_pass_cost());
+        self.pass_memory = self.pass_memory.saturating_add(bytes);
+    }
+
+    /// Charges `passes` render passes against the pass memory budget, or
+    /// returns `false`, charging nothing, when they would pass it.
+    pub(crate) fn reserve_passes(&mut self, passes: usize) -> bool {
+        let bytes = passes.saturating_mul(self.renderer.retained_pass_cost());
+        let budget = self
+            .pass_memory_budget
+            .unwrap_or_else(|| self.renderer.default_pass_memory_budget());
+        if bytes > 0 && self.pass_memory.saturating_add(bytes) > budget {
+            return false;
+        }
+        self.pass_memory = self.pass_memory.saturating_add(bytes);
+        true
+    }
+
+    /// What layers and shadows have left out so far for the transient image
+    /// budget, the filter work budget or the texture limit. The counts only
+    /// grow: compare them before and after a frame to learn whether it drew
+    /// in full, and which budget to raise or which effect to simplify when
+    /// it did not.
+    pub fn degraded_effects(&self) -> DegradedEffects {
+        self.degraded
     }
 
     /// Caps texture-sampling work recorded between flushes by filter chains,
@@ -702,4 +868,25 @@ fn a_store_span_rounds_clamps_and_reaches() {
     );
     assert!(reached.store(64).fits(2048));
     assert!(!StoreSpan::padded(0.0, 0.0, 2049.0, 10.0, [0.0; 2]).store(64).fits(2048));
+}
+
+/// A crop spans its span on the store's grid, at least [`CROP_MIN_SIDE`]
+/// a side, moved back to end within the store, and the whole side where
+/// that is no larger.
+#[test]
+fn crops_hold_their_span_on_the_grid_at_least_the_minimum_side() {
+    let store = StoreSpan::padded(0.0, 0.0, 1920.0, 1080.0, [0.0; 2]).store(64);
+    let small = store.cropped_to(StoreSpan::padded(100.0, 50.0, 140.0, 90.0, [0.0; 2]), 64);
+    assert_eq!((small.origin, small.width, small.height), ((64.0, 0.0), 512, 512));
+    let wide = store.cropped_to(StoreSpan::padded(70.0, 30.0, 700.0, 60.0, [0.0; 2]), 64);
+    assert_eq!((wide.origin, wide.width, wide.height), ((64.0, 0.0), 640, 512));
+    // 1700..1900 takes 512 px, moved back on the grid to end within the store.
+    let edge = store.cropped_to(StoreSpan::padded(1700.0, 900.0, 1900.0, 1000.0, [0.0; 2]), 64);
+    assert_eq!((edge.origin, edge.width, edge.height), ((1408.0, 576.0), 512, 512));
+    // Taller than the store less a step: the store's side.
+    let tall = store.cropped_to(StoreSpan::padded(10.0, 10.0, 60.0, 1050.0, [0.0; 2]), 64);
+    assert_eq!((tall.origin, tall.width, tall.height), ((0.0, 0.0), 512, 1088));
+    // A span outside the store: the minimum side at its origin.
+    let outside = store.cropped_to(StoreSpan::padded(3000.0, 10.0, 3100.0, 20.0, [0.0; 2]), 64);
+    assert_eq!((outside.origin, outside.width), ((0.0, 0.0), 512));
 }
