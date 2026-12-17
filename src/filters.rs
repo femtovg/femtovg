@@ -62,7 +62,9 @@ impl FilterScratchImages {
 /// What a filter pass's command carries besides its filter and images.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PassDraw {
-    /// A blend's placed backdrop and the pass's inputs beyond its mode.
+    /// The second image a blend or a composite reads - a placed backdrop,
+    /// or for a composite the chain's source - and the pass's inputs beyond
+    /// its mode.
     pub(crate) backdrop: Option<(ImageId, BlendPass)>,
     /// The matrices a two-draw filter carries in its draws.
     pub(crate) fused: Fused,
@@ -263,6 +265,10 @@ pub(crate) const MAX_FILTER_PASSES: usize = 257;
 /// backdrop, and placing the backdrop clears the scratch and draws into it.
 pub(crate) const BLEND_SAMPLES: u64 = 4;
 
+/// What a composite charges per pixel: the image and its second input,
+/// which a flood is without a sample.
+pub(crate) const COMPOSITE_SAMPLES: u64 = 2;
+
 /// The work a layer's blend mode charges: one blend pass over the store,
 /// the copy of the backdrop included.
 pub(crate) fn blend_work(width: usize, height: usize) -> u64 {
@@ -280,6 +286,9 @@ pub(crate) fn filter_work(passes: &[Pass], width: usize, height: usize) -> u64 {
             ImageFilter::Morphology { radius_x, radius_y, .. } => morphology_taps(radius_x) + morphology_taps(radius_y),
             ImageFilter::Turbulence { num_octaves, .. } => (8 * u64::from(num_octaves.min(10))).max(1),
             ImageFilter::Blend { .. } => BLEND_SAMPLES,
+            // An image placed first is cleared and drawn, as a backdrop is.
+            ImageFilter::Composite { .. } if pass.filter.placed_input().is_some() => BLEND_SAMPLES,
+            ImageFilter::Composite { .. } => COMPOSITE_SAMPLES,
             _ => 1,
         };
         let (w, h) = pass.size(width, height);
@@ -503,9 +512,13 @@ where
     /// Unsafe in-place sampling filters, over-budget work and a blur that
     /// cannot reserve its transient scratch leave the target unchanged.
     pub fn filter_image(&mut self, target_image: ImageId, filter: ImageFilter, source_image: ImageId) {
-        if matches!(filter, ImageFilter::Blend { .. } | ImageFilter::Crop { .. }) {
-            // A blend places its backdrop in a scratch first, and a crop is
-            // the rect a pass of the plan draws inside: the chain owns both,
+        if matches!(
+            filter,
+            ImageFilter::Blend { .. } | ImageFilter::Composite { .. } | ImageFilter::Crop { .. }
+        ) {
+            // A blend places its backdrop in a scratch first, a composite
+            // reads a second input the chain resolves, and a crop is the
+            // rect a pass of the plan draws inside: the chain owns them,
             // and a chain of the one filter is the one pass.
             let _ = self.filter_image_chain(target_image, std::slice::from_ref(&filter), source_image);
             return;
@@ -574,7 +587,10 @@ where
         draw: PassDraw,
     ) -> bool {
         debug_assert_eq!(filter.two_pass(), blur_scratch.is_some());
-        debug_assert_eq!(matches!(filter, ImageFilter::Blend { .. }), draw.backdrop.is_some());
+        debug_assert!(
+            draw.backdrop.is_none() || matches!(filter, ImageFilter::Blend { .. } | ImageFilter::Composite { .. })
+        );
+        debug_assert!(!matches!(filter, ImageFilter::Blend { .. }) || draw.backdrop.is_some());
         debug_assert!(
             target_image != source_image || filter.two_pass() || matches!(filter, ImageFilter::Turbulence { .. })
         );
@@ -761,8 +777,12 @@ where
             passes.push(Pass::at(ImageFilter::identity(), FULL));
         }
         for pass in &passes {
-            if let ImageFilter::Blend { backdrop, .. } = pass.filter {
-                self.image_info(backdrop)?;
+            if let Some((placed, _)) = pass.filter.placed_input() {
+                self.image_info(placed)?;
+            }
+            // In place, the pass that writes the target would read it too.
+            if target_image == source_image && pass.filter.reads_chain_source() {
+                return Err(ErrorKind::UnsupportedOperation);
             }
         }
         let work = filter_work(&passes, width, height);
@@ -1061,9 +1081,7 @@ where
         let full = passes.iter().filter(|pass| pass.level == FULL).count();
         let chain = full.saturating_sub(1).min(chain_limit);
         let two_pass = passes.iter().any(|pass| pass.level == FULL && is_two_pass(pass));
-        let blend = passes
-            .iter()
-            .any(|pass| matches!(pass.filter, ImageFilter::Blend { .. }));
+        let blend = passes.iter().any(|pass| pass.filter.placed_input().is_some());
         // Each level in use, in plan order, and whether a blur runs there.
         let mut levels: Vec<(Level, bool)> = Vec::new();
         for pass in passes.iter().filter(|pass| pass.level != FULL) {
@@ -1203,27 +1221,59 @@ where
             // An offset is given for an upright image; the source may be
             // stored the other way up at this point of the chain.
             let filter = &pass.filter.oriented(src_flipped);
-            let backdrop = match filter {
-                ImageFilter::Blend {
-                    backdrop,
-                    x,
-                    y,
-                    width,
-                    height,
-                    ..
+            let filter = &match *filter {
+                // A flood's region in the pixels this pass reads its image
+                // at: rounded out, cut to the image, and counted from the
+                // other end when that image is stored bottom up.
+                ImageFilter::Composite {
+                    operator,
+                    other:
+                        CompositeInput::Flood {
+                            color,
+                            region: Some([x, y, width, height]),
+                        },
+                    other_first,
                 } => {
-                    let placed = scratch.blend.expect("a blend scratch was reserved");
-                    self.place_blend_backdrop(placed, *backdrop, (x - origin.0, y - origin.1, *width, *height));
-                    // The placement is a draw into an image: stored the way
-                    // a render target is, so upside down against an upright
-                    // source at this pass.
-                    let pass = BlendPass {
-                        backdrop_flipped: !src_flipped,
-                        ..BlendPass::default()
-                    };
-                    Some((placed, pass))
+                    let (image_width, image_height) = self.image_size(dst).unwrap_or((0, 0));
+                    let (image_width, image_height) = (image_width as f32, image_height as f32);
+                    let left = (x - origin.0).floor().max(0.0).min(image_width);
+                    let top = (y - origin.1).floor().max(0.0).min(image_height);
+                    let right = (x + width - origin.0).ceil().max(left).min(image_width);
+                    let bottom = (y + height - origin.1).ceil().max(top).min(image_height);
+                    let first_row = if src_flipped { image_height - bottom } else { top };
+                    ImageFilter::Composite {
+                        operator,
+                        other: CompositeInput::Flood {
+                            color,
+                            region: Some([left, first_row, right - left, bottom - top]),
+                        },
+                        other_first,
+                    }
                 }
-                _ => None,
+                other => other,
+            };
+            let backdrop = if let Some((image, [x, y, width, height])) = filter.placed_input() {
+                let placed = scratch.blend.expect("a scratch was reserved for a placed input");
+                self.place_blend_backdrop(placed, image, (x - origin.0, y - origin.1, width, height));
+                // The placement is a draw into an image: stored the way
+                // a render target is, so upside down against an upright
+                // source at this pass.
+                let pass = BlendPass {
+                    backdrop_flipped: !src_flipped,
+                    ..BlendPass::default()
+                };
+                Some((placed, pass))
+            } else if filter.reads_chain_source() {
+                // The chain's source, read where it is: upside down
+                // against the image when the passes so far turned that
+                // over an odd number of times.
+                let pass = BlendPass {
+                    backdrop_flipped: src_flipped != source_flipped,
+                    ..BlendPass::default()
+                };
+                Some((source_image, pass))
+            } else {
+                None
             };
             // The crop in the rows the pass's result is stored in, rounded
             // out to whole pixels and cut to the image.
@@ -2462,4 +2512,126 @@ fn a_path_blur_is_unsupported_inside_a_layer() {
     ));
     canvas.end_layer();
     assert!(canvas.blur_path(&path, FillRule::NonZero, 4.0).is_ok());
+}
+
+/// What a composite costs beside the chain it joins: with the chain's
+/// source or a flood as its second input, one pass and no image - the
+/// source is sampled where it is, a flood samples nothing - and with a
+/// placed image the scratch and the placement a blend's backdrop takes.
+#[test]
+fn a_composite_with_the_source_or_a_flood_adds_one_pass_and_no_image() {
+    use crate::{CompositeInput, CompositeOperator, ImageFilter};
+    let blur = ImageFilter::gaussian_blur(2.0);
+    let offset = ImageFilter::Offset { dx: 2.0, dy: 2.0 };
+    let composite = |other: CompositeInput| ImageFilter::Composite {
+        operator: CompositeOperator::Arithmetic {
+            k1: 0.0,
+            k2: -1.0,
+            k3: 1.0,
+            k4: 0.0,
+        },
+        other,
+        other_first: false,
+    };
+    // Passes recorded, images acquired, and what the composite's pass samples beside its image.
+    let run = |filters: &[ImageFilter]| -> (usize, usize, Option<ImageId>) {
+        let renderer = RecordingRenderer::default();
+        let recorded = renderer.last_commands.clone();
+        let mut canvas = Canvas::new(renderer).unwrap();
+        canvas.set_size(64, 64, 1.0);
+        assert!(canvas.begin_layer(&LayerEffects::new().with_filters(filters)));
+        let capture = canvas.layers.last().unwrap().image.unwrap();
+        canvas.end_layer();
+        let images = canvas.transients.images.len();
+        canvas.flush_to_output(());
+        let commands = recorded.borrow();
+        let passes: Vec<_> = commands
+            .iter()
+            .filter(|command| matches!(command.cmd_type, CommandType::RenderFilteredImage { .. }))
+            .collect();
+        let second = passes
+            .iter()
+            .find(|command| {
+                matches!(
+                    command.cmd_type,
+                    CommandType::RenderFilteredImage {
+                        filter: ImageFilter::Composite { .. },
+                        ..
+                    }
+                )
+            })
+            .and_then(|command| match command.glyph_texture {
+                GlyphTexture::ColorTexture(image) => Some(image),
+                _ => None,
+            });
+        // The source a composite reads is the layer's capture itself.
+        assert!(second.is_none_or(|image| image == capture) || filters.iter().any(|f| f.placed_input().is_some()));
+        (passes.len(), images, second)
+    };
+    let (passes, images, _) = run(&[offset, blur]);
+    let (with_source, source_images, source_texture) =
+        run(&[offset, blur, composite(CompositeInput::SourceAlpha { gain: 1.0 })]);
+    assert_eq!(with_source, passes + 1);
+    assert_eq!(source_images, images, "the capture is read in place");
+    assert!(source_texture.is_some());
+    let (with_flood, flood_images, flood_texture) = run(&[
+        offset,
+        blur,
+        composite(CompositeInput::Flood {
+            color: Color::black(),
+            region: None,
+        }),
+    ]);
+    assert_eq!(with_flood, passes + 1);
+    assert_eq!(flood_images, images);
+    assert!(flood_texture.is_none(), "a flood is a color in the uniforms");
+    assert_eq!(
+        filter_work(
+            &filter_passes(&[composite(CompositeInput::Source { to_linear_rgb: false })]).unwrap(),
+            10,
+            10
+        ),
+        200
+    );
+}
+
+/// A chain that reads its source cannot write over it, and a composite
+/// with a placed image needs that image.
+#[test]
+fn a_source_composite_in_place_and_a_missing_image_are_errors() {
+    use crate::{CompositeInput, CompositeOperator, ImageFilter};
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    canvas.set_size(64, 64, 1.0);
+    let image = |canvas: &mut Canvas<RecordingRenderer>| {
+        canvas
+            .create_image_empty(16, 16, PixelFormat::Rgba8, ImageFlags::PREMULTIPLIED)
+            .unwrap()
+    };
+    let (source, target, other) = (image(&mut canvas), image(&mut canvas), image(&mut canvas));
+    let over = |other: CompositeInput| ImageFilter::Composite {
+        operator: CompositeOperator::Over,
+        other,
+        other_first: false,
+    };
+    let source_alpha = over(CompositeInput::SourceAlpha { gain: 1.0 });
+    assert!(matches!(
+        canvas.filter_image_chain(source, &[ImageFilter::identity(), source_alpha], source),
+        Err(ErrorKind::UnsupportedOperation)
+    ));
+    assert!(canvas.filter_image_chain(target, &[source_alpha], source).is_ok());
+    let placed = over(CompositeInput::Image {
+        image: other,
+        x: 0.0,
+        y: 0.0,
+        width: 16.0,
+        height: 16.0,
+    });
+    assert!(canvas.filter_image_chain(target, &[placed], source).is_ok());
+    canvas.flush_to_output(());
+    canvas.delete_image(other);
+    canvas.flush_to_output(());
+    assert!(matches!(
+        canvas.filter_image_chain(target, &[placed], source),
+        Err(ErrorKind::ImageIdNotFound)
+    ));
 }

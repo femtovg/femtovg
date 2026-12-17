@@ -58,8 +58,13 @@ FRAMINGS = {f.name: f for f in [
                                  ('z3', 3.0), ('z4', 4.0)]),
     # About the top-centre band of the box, for wide artwork that a centre pivot zooms past.
     _zoomed('zt2', 2.0, pivot=(230, 48)), _zoomed('zt4', 4.0, pivot=(230, 48)),
-    # 1080p and 240p: the box as tall as the frame, centred.
+    # 1080p, 480p and 240p: the box as tall as the frame, centred; the first two also zoomed about the centre.
     Framing('hd', frame=(1920, 1080), box=(1080, 420, 0)),
+    Framing('hdz2', frame=(1920, 1080), box=(1080, 420, 0), zoom=2.0),
+    Framing('hdz4', frame=(1920, 1080), box=(1080, 420, 0), zoom=4.0),
+    Framing('p480', frame=(854, 480), box=(480, 187, 0)),
+    Framing('p480z2', frame=(854, 480), box=(480, 187, 0), zoom=2.0),
+    Framing('p480z4', frame=(854, 480), box=(480, 187, 0), zoom=4.0),
     Framing('p240', frame=(426, 240), box=(240, 93, 0)),
 ]}
 DEFAULT_FRAMINGS = ['z1', 'z2', 'z4', 'hd']

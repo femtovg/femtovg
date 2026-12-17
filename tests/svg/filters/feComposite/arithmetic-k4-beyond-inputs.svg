@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+  <!-- Firefox layout/reftests/svg/filters/feComposite-1.svg, filter f7 ("the tricky case where the arithmetic
+       operator leads to drawing outside the bounding box of the source images"), moved up by 100: k4 = 1 fills the
+       primitive subregion with opaque white although the filtered group draws nothing. -->
+  <filter id="f7" filterUnits="userSpaceOnUse" primitiveUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+    <feComposite x="10" y="10" width="80" height="80" style="color-interpolation-filters:sRGB" in="SourceGraphic" operator="arithmetic" in2="SourceGraphic" k4="1"/>
+  </filter>
+  <rect x="0" y="0" width="100" height="100" fill="#000000"/>
+  <g filter="url(#f7)">
+  </g>
+</svg>

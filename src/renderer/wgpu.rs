@@ -718,7 +718,7 @@ mod pipeline_eviction_tests {
 /// Opaque handle to device-level WGPU resources shared across [`WGPURenderer`]
 /// instances created for the same [`wgpu::Device`] and [`wgpu::Queue`].
 ///
-/// Holds the [`wgpu::Device`], [`wgpu::Queue`], compiled shader module,
+/// Holds the [`wgpu::Device`], [`wgpu::Queue`], compiled shader modules,
 /// viewport and draw bind group layouts, pipeline layouts, and render pipeline
 /// cache. Cloning is cheap (reference counted) and the handle can be shared
 /// across threads.
@@ -740,7 +740,7 @@ impl WGPUDeviceContext {
 struct DeviceContextInner {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    shader: wgpu::ShaderModule,
+    shaders: ShaderModules,
     viewport: wgpu::BindGroupLayout,
     layouts: [DrawLayout; 2],
     cache: Mutex<HashMap<PipelineState, CachedPipeline>>,
@@ -760,7 +760,10 @@ impl DeviceContextInner {
                 .into(),
             ),
         };
-        let shader = device.create_shader_module(module);
+        let shaders = ShaderModules {
+            main: device.create_shader_module(module),
+            composite: OnceLock::new(),
+        };
         let viewport = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Bind Group Layout for Viewport uniform"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -779,7 +782,7 @@ impl DeviceContextInner {
         Self {
             device,
             queue,
-            shader,
+            shaders,
             viewport,
             layouts,
             cache: Default::default(),
@@ -946,7 +949,7 @@ impl WGPURenderer {
     }
 
     /// Creates a new renderer for the device with its own unshared shader
-    /// module, bind group layouts, and render pipeline cache.
+    /// modules, bind group layouts, and render pipeline cache.
     ///
     /// To share those resources across multiple renderers on the same device,
     /// use [`Self::new_with_device_context`].
@@ -956,7 +959,7 @@ impl WGPURenderer {
     }
 
     /// Creates a new renderer sharing the device, queue, compiled shader
-    /// module, bind group and pipeline layouts, and render pipeline cache from
+    /// modules, bind group and pipeline layouts, and render pipeline cache from
     /// `context`.
     pub fn new_with_device_context(context: &WGPUDeviceContext) -> Self {
         let context = Arc::clone(&context.0);
@@ -2455,6 +2458,9 @@ fn single_pass_filter(
     let target_info = images.get(target_image).unwrap().info;
     params.shader_type = shader_type;
     let mut slots = slots;
+    if shader_type == ShaderType::FilterImageComposite {
+        slots[6] = f32::from(u8::from(command.blend_pass.backdrop_flipped));
+    }
     if shader_type == ShaderType::FilterImageBlend {
         let pass = command.blend_pass;
         slots[1] = f32::from(u8::from(pass.backdrop_flipped));
@@ -3166,6 +3172,34 @@ fn clip_guard(active: bool) -> StencilTest {
     }
 }
 
+/// The module every draw's pipeline is made from, and the composite pass's,
+/// made when the first composite is drawn.
+#[derive(Debug)]
+struct ShaderModules {
+    main: wgpu::ShaderModule,
+    composite: OnceLock<wgpu::ShaderModule>,
+}
+
+impl ShaderModules {
+    fn composite(&self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+        self.composite.get_or_init(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("femtovg composite"),
+                source: wgpu::ShaderSource::Wgsl(
+                    concat!(
+                        include_str!("wgpu/shader.wgsl"),
+                        "\n",
+                        include_str!("wgpu/filters.wgsl"),
+                        "\n",
+                        include_str!("wgpu/composite.wgsl")
+                    )
+                    .into(),
+                ),
+            })
+        })
+    }
+}
+
 // Only what materialize() reads belongs in the key; anything else would split the cache for nothing.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct PipelineState {
@@ -3174,10 +3208,27 @@ struct PipelineState {
     primitive_topology: wgpu::PrimitiveTopology,
     cull_mode: Option<wgpu::Face>,
     stencil_state: Option<wgpu::StencilState>,
-    /// The draw is under a clip shape, which only its fragment entry point evaluates.
-    clip_shape: bool,
-    /// The draw is under a coverage mask, which only its fragment entry point reads.
-    clip_mask: bool,
+    /// The fragment entry point: one byte, as the key is hashed at every
+    /// pipeline change.
+    fragment: FragmentEntry,
+}
+
+/// A draw under a clip shape or a coverage mask has an entry point that
+/// evaluates or reads it, which no other draw does, and a composite pass has
+/// one of its own in another module.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum FragmentEntry {
+    Main,
+    Clip,
+    Mask,
+    ClipMask,
+    Composite,
+}
+
+impl FragmentEntry {
+    fn reads_clip_mask(self) -> bool {
+        matches!(self, Self::Mask | Self::ClipMask)
+    }
 }
 
 impl PipelineState {
@@ -3223,8 +3274,7 @@ impl PipelineState {
             primitive_topology,
             cull_mode,
             stencil_state: has_stencil_buffer.then_some(stencil_state),
-            clip_shape: false,
-            clip_mask: false,
+            fragment: FragmentEntry::Main,
         }
     }
 
@@ -3242,19 +3292,19 @@ impl PipelineState {
             primitive_topology,
             cull_mode,
             stencil_state,
-            clip_shape,
-            clip_mask,
+            fragment,
         } = self;
         let vertex_entry_point = if *render_to_texture {
             "vs_main_texture"
         } else {
             "vs_main"
         };
-        let fragment_entry_point = match (*clip_shape, *clip_mask) {
-            (false, false) => "fs_main",
-            (true, false) => "fs_main_clip",
-            (false, true) => "fs_main_mask",
-            (true, true) => "fs_main_clip_mask",
+        let fragment_entry_point = match fragment {
+            FragmentEntry::Main => "fs_main",
+            FragmentEntry::Clip => "fs_main_clip",
+            FragmentEntry::Mask => "fs_main_mask",
+            FragmentEntry::ClipMask => "fs_main_clip_mask",
+            FragmentEntry::Composite => "fs_composite",
         };
 
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -4338,15 +4388,26 @@ impl CommandToPipelineAndBindGroupMapper {
         );
         // Set in place: a copy of the state with the flags changed was slower
         // to hash, by 1.3 % of the time 600 unclipped fills take to encode.
-        pipeline_state.clip_shape = params.clip.is_some();
-        pipeline_state.clip_mask = params.clip_mask.is_some();
+        pipeline_state.fragment = match (params.clip.is_some(), params.clip_mask.is_some()) {
+            // A filter pass draws under no clip.
+            _ if params.shader_type == ShaderType::FilterImageComposite => FragmentEntry::Composite,
+            (false, false) => FragmentEntry::Main,
+            (true, false) => FragmentEntry::Clip,
+            (false, true) => FragmentEntry::Mask,
+            (true, true) => FragmentEntry::ClipMask,
+        };
 
         // An unchanged pipeline was looked up, and stamped with this flush, when it was bound.
         if render_pass_builder.current_pipeline_state.as_ref() != Some(&pipeline_state) {
             let pipeline_cell = pipeline_cache_entry(&self.context.cache, &pipeline_state, self.epoch);
             let pipeline = pipeline_cell.get_or_init(|| {
-                let layout = &self.context.layouts[usize::from(pipeline_state.clip_mask)].pipeline;
-                pipeline_state.materialize(&self.context.device, layout, &self.context.shader)
+                let layout = &self.context.layouts[usize::from(pipeline_state.fragment.reads_clip_mask())].pipeline;
+                let module = if pipeline_state.fragment == FragmentEntry::Composite {
+                    self.context.shaders.composite(&self.context.device)
+                } else {
+                    &self.context.shaders.main
+                };
+                pipeline_state.materialize(&self.context.device, layout, module)
             });
             render_pass.set_pipeline(pipeline);
             render_pass_builder.current_pipeline_state = Some(pipeline_state);

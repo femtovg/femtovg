@@ -42,10 +42,10 @@ pub struct OpenGl {
     view: [f32; 2],
     screen_view: [f32; 2],
     // The programs of draws with no clip, by shader type, each built when first drawn with (`Some(None)` if that
-    // failed): a canvas draws few of the 19 types, and some drivers take 100 ms or more to build one.
-    main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 19],
+    // failed): a canvas draws few of the 20 types, and some drivers take 100 ms or more to build one.
+    main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 20],
     // Same shader programs but with has_glyph_texture being false
-    main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 19],
+    main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 20],
     // The programs of draws under a clip shape, by shader type and glyph texture use, each built when first drawn
     // with (None if that failed): no other program evaluates a shape, and few of them are ever drawn under one.
     clip_programs: FnvHashMap<(u8, bool, (bool, bool)), Option<MainProgram>>,
@@ -73,6 +73,10 @@ pub struct OpenGl {
     screen_copy: Option<GlTexture>,
     // Blurs run every frame, so a skipped one logs once, not per frame.
     warned_blur_skipped: bool,
+    // A NEAREST sampler object a composite pass binds over its two inputs, on
+    // GL 3.3 and GLES 3.0 and later: two binds instead of setting and
+    // restoring each texture's filters. None before those (GLES 2, WebGL 1).
+    texel_sampler: Option<<glow::Context as glow::HasContext>::Sampler>,
 }
 
 /// The texture parameters a blur's first draw reads an image target
@@ -85,7 +89,7 @@ const RECT_BLUR_SAMPLING: [(u32, u32); 4] = [
 ];
 
 /// The programs a draw with no clip can use, as shader type and glyph texture use.
-const MAIN_PROGRAMS: [(ShaderType, bool); 26] = [
+const MAIN_PROGRAMS: [(ShaderType, bool); 28] = [
     (ShaderType::FillGradient, false),
     (ShaderType::FillGradient, true),
     (ShaderType::FillImage, false),
@@ -109,6 +113,8 @@ const MAIN_PROGRAMS: [(ShaderType, bool); 26] = [
     (ShaderType::FilterImageTurbulence, false),
     (ShaderType::FilterImageTransfer, false),
     (ShaderType::FilterImageBlend, true),
+    (ShaderType::FilterImageComposite, false),
+    (ShaderType::FilterImageComposite, true),
     (ShaderType::FilterImageMorphology, false),
     (ShaderType::FilterImageOffset, false),
     (ShaderType::FillBlur, false),
@@ -188,9 +194,9 @@ impl OpenGl {
         // `render` binds program 0 before any draw selects one.
         let fill_gradient =
             |with_glyph_texture| MainProgram::new(&context, antialias, ShaderType::FillGradient, with_glyph_texture);
-        let mut main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 19] = Default::default();
+        let mut main_programs_with_glyph_texture: [Option<Option<MainProgram>>; 20] = Default::default();
         main_programs_with_glyph_texture[ShaderType::FillGradient.to_u8() as usize] = Some(Some(fill_gradient(true)?));
-        let mut main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 19] = Default::default();
+        let mut main_programs_without_glyph_texture: [Option<Option<MainProgram>>; 20] = Default::default();
         main_programs_without_glyph_texture[ShaderType::FillGradient.to_u8() as usize] =
             Some(Some(fill_gradient(false)?));
         // One of them now: a driver that cannot build the clip shape's code fails here, not at a draw.
@@ -230,6 +236,7 @@ impl OpenGl {
             max_texture_size,
             screen_copy: None,
             warned_blur_skipped: false,
+            texel_sampler: None,
         };
 
         unsafe {
@@ -239,6 +246,22 @@ impl OpenGl {
             opengl.vert_buff = opengl.context.create_buffer().ok();
             if indexed_fans {
                 opengl.fan_index_buff = opengl.context.create_buffer().ok();
+            }
+            let version = opengl.context.version();
+            let samplers = if version.is_embedded {
+                version.major >= 3
+            } else {
+                (version.major, version.minor) >= (3, 3)
+            };
+            if samplers {
+                opengl.texel_sampler = opengl.context.create_sampler().ok();
+                if let Some(sampler) = opengl.texel_sampler {
+                    let context = &opengl.context;
+                    context.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+                    context.sampler_parameter_i32(sampler, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+                    context.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                    context.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                }
             }
         }
 
@@ -980,6 +1003,9 @@ impl OpenGl {
         );
         params.shader_type = shader_type;
         let mut slots = slots;
+        if shader_type == ShaderType::FilterImageComposite {
+            slots[6] = f32::from(u8::from(cmd.blend_pass.backdrop_flipped));
+        }
         if shader_type == ShaderType::FilterImageBlend {
             let pass = cmd.blend_pass;
             slots[1] = f32::from(u8::from(pass.backdrop_flipped));
@@ -1006,13 +1032,52 @@ impl OpenGl {
             Color::rgbaf(0., 0., 0., 0.),
             false,
         );
+        // A composite reads both inputs 1:1. A bilinear lookup at a texel
+        // center is exact only where the coordinate is: Mali and Adreno keep
+        // 8 bits of the weight, so a center computed a millionth of a texel
+        // off takes 1/256 of the neighbor.
+        let texel_reads = shader_type == ShaderType::FilterImageComposite;
+        if texel_reads {
+            self.set_texel_reads(images, &cmd, true);
+        }
         if self.begin_crop(cmd.crop) {
             self.triangles(images, &cmd, &params);
         }
         self.end_crop(cmd.crop);
+        if texel_reads {
+            self.set_texel_reads(images, &cmd, false);
+        }
 
         self.set_target(images, original_render_target);
         self.main_program().set_view(self.view);
+    }
+
+    /// Makes the lookups of the command's image and of the texture in its
+    /// glyph slot take one texel each, or filter again as their flags ask.
+    /// With a sampler object, binds it over units 0 and 1 (the image and the
+    /// glyph slot) for an internal texture there, or unbinds it.
+    fn set_texel_reads(&self, images: &ImageStore<GlTexture>, cmd: &Command, texel_reads: bool) {
+        if let Some(sampler) = self.texel_sampler {
+            for (unit, image) in [cmd.image, cmd.glyph_texture.image_id()].into_iter().enumerate() {
+                if image
+                    .and_then(|id| images.get(id))
+                    .is_some_and(|texture| !texture.external)
+                {
+                    unsafe {
+                        self.context.bind_sampler(unit as u32, texel_reads.then_some(sampler));
+                    }
+                }
+            }
+            return;
+        }
+        unsafe {
+            self.context.active_texture(glow::TEXTURE0);
+        }
+        for image in [cmd.image, cmd.glyph_texture.image_id()].into_iter().flatten() {
+            if let Some(texture) = images.get(image) {
+                texture.set_texel_reads(&self.context, texel_reads);
+            }
+        }
     }
 
     /// A filter of two draws along the axes: the horizontal one, with the
@@ -1673,6 +1738,11 @@ impl Drop for OpenGl {
         }
         if let Some(copy) = self.screen_copy.take() {
             copy.delete(&self.context);
+        }
+        if let Some(sampler) = self.texel_sampler.take() {
+            unsafe {
+                self.context.delete_sampler(sampler);
+            }
         }
     }
 }

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300" viewBox="90 20 300 300" shape-rendering="crispEdges">
+  <!-- Firefox layout/reftests/svg/filters/feComposite-paint-01-ref.svg. -->
+  <rect transform="translate(100 30)" fill="lime" width="120" height="120"/>
+  <rect transform="translate(249 29)" width="122" height="122" fill="#80FF80"/>
+  <rect transform="translate(99 179)" width="122" height="122" fill="#666"/>
+  <rect transform="translate(249 179)" width="122" height="122" fill="rgb(0,255,255)"/>
+</svg>
