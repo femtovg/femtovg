@@ -66,6 +66,12 @@ All notable changes to this project will be documented in this file.
   renderer does. A translucent clear stored the straight color, which drew too
   bright when the target was composited (rgba(128, 128, 128, 0.5) over white
   gave 255 instead of 191).
+- Variable fonts whose `avar` table is not the identity: `fill_glyph_run` and
+  `stroke_glyph_run` outline glyphs at the normalized coordinates they are
+  given. They mapped the coordinates through `avar` a second time, so a glyph
+  run drew another weight or optical size than `fill_text` at the same
+  variations, and whichever of the two outlined a glyph first decided what
+  both drew.
 
 ## [0.29.1] - 2026-12-05
 
