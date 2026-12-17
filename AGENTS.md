@@ -139,7 +139,7 @@ python3 reftests.py before after "$group"          # pairs judged in Chromium, F
   reference PNGs after changing browsers, inputs, fonts or framing. A new version stamp can accompany old PNGs.
 - **Five columns, every time.** Each accuracy or conformance claim carries the sheet:
   - Columns: before | after | reference | before vs reference | after vs reference.
-  - Diff panels mark pixels more than 20/255 off in red and 1–20/255 in orange.
+  - Diff panels mark pixels more than 16/255 off in red and 1–16/255 in orange.
   - Name the reference and framing. Generate one sheet per relevant reference with
     `python3 sheet.py out.png before after KEY@z1 KEY@hd refs=webkitgtk zoom=8` (substitute the reference).
   - Keep the sheets in the PR description and regenerate them after rendering-relevant revisions.

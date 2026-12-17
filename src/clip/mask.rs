@@ -14,7 +14,10 @@ use std::{
 };
 
 use super::coverage::{self, Coverage, SUBPIXELS};
-use crate::{FillRule, ImageId};
+use crate::{
+    renderer::{CoverageCell, CoverageMasks},
+    FillRule, ImageId,
+};
 
 /// A map keyed by a mask's outline or a request for one: words, a few
 /// kilobytes of them, hashed eight bytes at a time as rustc's FxHasher does.
@@ -207,6 +210,44 @@ impl MaskKey {
         mask.fill(0);
         mask.resize(width * height, 0);
         self.rasterize_onto(coverage, mask);
+    }
+
+    /// Adds the outline to `masks` as the mask of the texels at `at`, for a renderer that
+    /// draws it: the edges are the ones [`Self::rasterize`] sums. `false`, adding nothing,
+    /// for an outline of several children, whose union one fill rule does not fold.
+    pub(crate) fn draw(&self, masks: &mut CoverageMasks, at: [u32; 2]) -> bool {
+        let mut words = self.outline.iter().copied();
+        let (rule, contours) = (words.next().unwrap_or(0), words.next().unwrap_or(0));
+        let first = masks.edges.len();
+        for _ in 0..contours {
+            let points = words.next().unwrap_or(0);
+            let mut point = || Some([words.next()? as f32 / SUBPIXELS, words.next()? as f32 / SUBPIXELS]);
+            let Some(start) = point() else {
+                continue;
+            };
+            let mut from = start;
+            for _ in 1..points {
+                if let Some(to) = point() {
+                    masks.edge(from, to);
+                    from = to;
+                }
+            }
+            masks.edge(from, start);
+        }
+        if words.next().is_some() {
+            masks.edges.truncate(first);
+            return false;
+        }
+        masks.cells.push(CoverageCell {
+            rect: [at[0] as u16, at[1] as u16, self.size[0] as u16, self.size[1] as u16],
+            edges: (first as u32, (masks.edges.len() - first) as u32),
+            fill_rule: if rule == 0 {
+                FillRule::NonZero
+            } else {
+                FillRule::EvenOdd
+            },
+        });
+        true
     }
 
     fn rasterize_onto(&self, coverage: &mut Coverage, mask: &mut [u8]) {

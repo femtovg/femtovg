@@ -152,6 +152,8 @@ impl Params {
             GlyphTexture::None => 0,
             GlyphTexture::AlphaMask(_) => 1,
             GlyphTexture::ColorTexture(_) => 2,
+            GlyphTexture::CoverageSums { even_odd: false, .. } => 3,
+            GlyphTexture::CoverageSums { even_odd: true, .. } => 4,
         };
 
         let inv_transform;

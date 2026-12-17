@@ -246,6 +246,12 @@ fn shade(vertex: VertexOutput, clip: f32) -> vec4<f32> {
 
         if (params.glyph_texture_type == 1) {
             mask = vec4<f32>(mask.x);
+        } else if (params.glyph_texture_type >= 3) {
+            // Coverage sums, folded by the fill rule here: 3 is nonzero, 4 even-odd.
+            let winding = abs(mask.x);
+            let folded = winding - 2.0 * floor(0.5 * winding);
+            let even_odd = select(folded, 2.0 - folded, folded > 1.0);
+            mask = vec4<f32>(select(min(winding, 1.0), even_odd, params.glyph_texture_type == 4));
         } else {
             // A color glyph keeps its own colors and takes the paint's opacity. The texture holds
             // premultiplied colors.
