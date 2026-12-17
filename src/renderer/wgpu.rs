@@ -1101,8 +1101,11 @@ impl WGPURenderer {
                 continue;
             };
             let target = match &image.texture {
+                // A caller's texture may not be one the pass can draw to.
                 Texture::Internal(texture)
-                    if !self.cpu_coverage_masks && texture.format() == wgpu::TextureFormat::R8Unorm =>
+                    if !self.cpu_coverage_masks
+                        && texture.format() == wgpu::TextureFormat::R8Unorm
+                        && texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) =>
                 {
                     Some(texture.clone())
                 }
@@ -4539,6 +4542,105 @@ fn a_zoom_leaves_the_staging_belt_at_most_two_chunks() {
     // Once the size settles, the chunk for it is reused and the one before goes.
     assert_eq!(frame(&mut belt, 6), 1, "{belt:?}");
     assert_eq!(frame(&mut belt, 6), 1, "{belt:?}");
+}
+
+/// Masks for a caller's texture that cannot be drawn to are rasterized on the CPU and uploaded:
+/// the pass would have drawn to it, which wgpu rejects.
+#[cfg(test)]
+#[test]
+fn masks_for_a_texture_that_cannot_be_drawn_to_are_uploaded() {
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        eprintln!("skipping: no wgpu adapter available");
+        return;
+    };
+    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+        eprintln!("skipping: no wgpu device available");
+        return;
+    };
+    let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = errors.clone();
+    device.on_uncaptured_error(std::sync::Arc::new(move |error| {
+        sink.lock().unwrap().push(error.to_string());
+    }));
+    const SIDE: u32 = 16;
+    let size = wgpu::Extent3d {
+        width: SIDE,
+        height: SIDE,
+        depth_or_array_layers: 1,
+    };
+    let texture = |format, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let masked = texture(
+        wgpu::TextureFormat::R8Unorm,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+    );
+    let screen = texture(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT);
+
+    let mut canvas = crate::Canvas::new(WGPURenderer::new(device.clone(), queue.clone())).unwrap();
+    canvas.set_size(SIDE, SIDE, 1.0);
+    let info = crate::ImageInfo::new(
+        crate::ImageFlags::empty(),
+        SIDE as usize,
+        SIDE as usize,
+        crate::PixelFormat::Gray8,
+    );
+    let image = canvas.create_image_from_native_texture(masked.clone(), info).unwrap();
+    // A square from (4, 4) to (12, 12), its edges closing.
+    let masks = canvas.coverage_masks(image);
+    let corners = [[4.0, 4.0], [4.0, 12.0], [12.0, 12.0], [12.0, 4.0]];
+    for i in 0..4 {
+        masks.edge(corners[i], corners[(i + 1) % 4]);
+    }
+    masks.cells.push(super::CoverageCell {
+        rect: [0, 0, SIDE as u16, SIDE as u16],
+        edges: (0, masks.edges.len() as u32),
+        fill_rule: crate::FillRule::NonZero,
+    });
+    if let Some(commands) = canvas.flush_to_output(&screen) {
+        queue.submit([commands]);
+    }
+
+    let row = 256;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * SIDE),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        masked.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("the device is there");
+    let texels = readback.slice(..).get_mapped_range().unwrap().to_vec();
+    assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+    let at = |x: u32, y: u32| texels[(y * row + x) as usize];
+    assert_eq!((at(8, 8), at(1, 1), at(14, 14)), (255, 0, 0));
 }
 
 #[cfg(test)]

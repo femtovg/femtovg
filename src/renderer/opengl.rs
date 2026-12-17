@@ -1275,8 +1275,8 @@ impl OpenGl {
                         .map_err(|error| log::info!("femtovg: coverage masks are rasterized on the CPU: {error:?}"))
                         .ok()
                 });
-                if let Some(pass) = pass {
-                    pass.draw(image, masks);
+                // A target the float sums cannot match leaves the masks to the CPU.
+                if pass.as_mut().is_some_and(|pass| pass.draw(image, masks)) {
                     continue;
                 }
             }

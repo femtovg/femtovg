@@ -235,9 +235,10 @@ impl CoveragePass {
         complete
     }
 
-    /// Writes `masks` into `image` in two draws. Leaves the blend, the viewport, the
-    /// framebuffer, the program, the vertex array and texture unit 0 changed.
-    pub(super) fn draw(&mut self, image: &GlTexture, masks: &CoverageMasks) {
+    /// Writes `masks` into `image` in two draws; false, with nothing written, if the float target
+    /// cannot be made that large. Leaves the blend, the viewport, the framebuffer, the program, the
+    /// vertex array and texture unit 0 changed.
+    pub(super) fn draw(&mut self, image: &GlTexture, masks: &CoverageMasks) -> bool {
         self.staged.clear();
         for cell in &masks.cells {
             let (start, count) = cell.edges;
@@ -254,8 +255,8 @@ impl CoveragePass {
         let stride = size_of::<Instance>() as i32;
         unsafe {
             if !self.size_sums(size) {
-                log::warn!("femtovg: coverage masks were not drawn: the half-float target of {size:?} is incomplete");
-                return;
+                log::info!("femtovg: coverage masks are rasterized on the CPU: the half-float target of {size:?} is incomplete");
+                return false;
             }
             let context = &self.context;
             context.disable(glow::CULL_FACE);
@@ -316,6 +317,7 @@ impl CoveragePass {
             context.bind_texture(glow::TEXTURE_2D, None);
             context.bind_vertex_array(None);
         }
+        true
     }
 }
 
