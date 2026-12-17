@@ -8,7 +8,7 @@ use slotmap::{DefaultKey, SlotMap};
 use crate::{
     geometry::Transform2D,
     paint::{FontVariations, PaintFlavor, StrokeSettings},
-    renderer::{Command, CommandType, CoverageCell, CoverageMasks},
+    renderer::CoverageCell,
     Canvas, ErrorKind, FillRule, ImageFlags, ImageId, ImageInfo, Paint, PixelFormat, PositionedGlyph, Renderer,
 };
 
@@ -574,8 +574,6 @@ impl GlyphAtlas {
 
         let mut alpha_cmd_map = FnvHashMap::default();
         let mut color_cmd_map = FnvHashMap::default();
-        // The masks of the run's new glyphs, by the texture they are written to.
-        let mut masks = FnvHashMap::default();
 
         let line_width_offset = if mode == RenderMode::Stroke {
             (line_width / 2.0).ceil()
@@ -583,10 +581,7 @@ impl GlyphAtlas {
             0.0
         };
 
-        let mut add_glyph = |canvas: &mut Canvas<T>,
-                             masks: &mut FnvHashMap<ImageId, CoverageMasks>,
-                             glyph: PositionedGlyph|
-         -> Result<(), ErrorKind> {
+        let mut add_glyph = |canvas: &mut Canvas<T>, glyph: PositionedGlyph| -> Result<(), ErrorKind> {
             // The quad is placed at the whole pixel `left` and the glyph drawn the rest of x right
             // of it, in steps of 1/SUBPIXEL_STEPS px; a rest that rounds to a whole pixel moves the
             // quad.
@@ -629,7 +624,6 @@ impl GlyphAtlas {
                         f32::from(subpixel_location) / f32::from(SUBPIXEL_STEPS),
                         normalized_coords,
                         foreground,
-                        masks,
                     )?;
                     if let Some(rendered) = &placed {
                         // Only a mask texture starts over and reads the list.
@@ -690,13 +684,7 @@ impl GlyphAtlas {
             Ok(())
         };
 
-        let result = glyphs.try_for_each(|glyph| add_glyph(canvas, &mut masks, glyph));
-        // The new glyphs are known from here on, so their masks are written whether or not a
-        // later glyph of the run failed. The command changes no state and no render target.
-        for (image, masks) in masks {
-            canvas.append_cmd(Command::new(CommandType::CoverageMasks { image, masks }));
-        }
-        result?;
+        glyphs.try_for_each(|glyph| add_glyph(canvas, glyph))?;
 
         Ok(GlyphDrawCommands {
             alpha_glyphs: alpha_cmd_map.drain().map(|(_, cmd)| cmd).collect(),
@@ -706,7 +694,7 @@ impl GlyphAtlas {
 
     // Reserves a cell in the atlas for the glyph and returns its RenderedGlyph.
     // Image glyphs are uploaded here. A path glyph is not drawn here: its outline's edges are
-    // added to `masks`, which the caller queues as one command for each texture. This
+    // added to the frame's masks for the texture, `canvas.coverage_masks()`. This
     // function does not change the canvas state or render target.
     // Returns Ok(None) if there exists no path or image for the glyph in the font (missing glyph).
     #[allow(clippy::too_many_arguments)]
@@ -722,7 +710,6 @@ impl GlyphAtlas {
         subpixel_x: f32,
         normalized_coords: &[i16],
         _foreground: Option<[u8; 3]>,
-        masks: &mut FnvHashMap<ImageId, CoverageMasks>,
     ) -> Result<Option<RenderedGlyph>, ErrorKind> {
         let (bitmap_glyph, maybe_glyph_metrics) = font
             .glyph(font_face, glyph_id, normalized_coords)
@@ -852,21 +839,20 @@ impl GlyphAtlas {
                     padding as f32 + line_width_offset - rendered_bearing_x + shift,
                     padding as f32 + line_width_offset + rendered_bearing_y,
                 ]);
-                let masks = masks.entry(dst_image_id).or_default();
+                let (tess_tol, dist_tol) = (canvas.tess_tol, canvas.dist_tol);
+                let masks = canvas.coverage_masks(dst_image_id);
                 let first = masks.edges.len();
                 if mode == RenderMode::Stroke {
-                    let mut cache =
-                        crate::path::PathCache::new(path.verbs(), &to_cell, canvas.tess_tol, canvas.dist_tol);
+                    let mut cache = crate::path::PathCache::new(path.verbs(), &to_cell, tess_tol, dist_tol);
                     let stroke = StrokeSettings {
                         line_width,
                         ..Default::default()
                     };
-                    cache.expand_stroke(&stroke, line_width, 0.0, canvas.tess_tol);
+                    cache.expand_stroke(&stroke, line_width, 0.0, tess_tol);
                     for contour in &cache.contours {
                         masks.strip(&contour.stroke);
                     }
                 } else {
-                    let (tess_tol, dist_tol) = (canvas.tess_tol, canvas.dist_tol);
                     crate::path::outline_edges(path.verbs(), &to_cell, tess_tol, dist_tol, |from, to| {
                         masks.edge(from, to);
                     });

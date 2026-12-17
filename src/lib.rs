@@ -897,49 +897,41 @@ where
         std::mem::take(&mut self.commands)
     }
 
+    /// Returns the frame's masks for `image`, queuing their command if there is none yet. An image
+    /// gets one command a frame because each costs the renderer passes. A glyph is known once it is
+    /// placed, so the command is queued even when `append_cmd` would drop the draw.
+    fn coverage_masks(&mut self, image: ImageId) -> &mut renderer::CoverageMasks {
+        let commands = &mut self.commands;
+        let index = *self.mask_commands.entry(image).or_insert_with(|| {
+            commands.push(Command::new(CommandType::CoverageMasks {
+                image,
+                masks: renderer::CoverageMasks::default(),
+            }));
+            commands.len() - 1
+        });
+        match &mut commands[index].cmd_type {
+            CommandType::CoverageMasks { masks, .. } => masks,
+            _ => unreachable!("mask_commands holds the indices of CoverageMasks commands"),
+        }
+    }
+
     fn append_cmd(&mut self, cmd: Command) {
         if self.commands_suppressed()
             && !matches!(
                 &cmd.cmd_type,
-                // A glyph is known once it is placed, so its mask is written even when the
-                // draw that placed it is dropped.
-                CommandType::SetRenderTarget(_)
-                    | CommandType::RenderFilteredImage { .. }
-                    | CommandType::CoverageMasks { .. }
+                CommandType::SetRenderTarget(_) | CommandType::RenderFilteredImage { .. }
             )
         {
             return;
         }
         let mut cmd = cmd;
-        // One command an image and frame: each costs the renderer passes, and a frame of text has one
-        // for every run that brought a new glyph.
-        if let CommandType::CoverageMasks { image, .. } = &cmd.cmd_type {
-            let earlier = self
-                .mask_commands
-                .get(image)
-                .and_then(|&index| self.commands.get_mut(index));
-            if let Some(Command {
-                cmd_type: CommandType::CoverageMasks { masks: earlier, .. },
-                ..
-            }) = earlier
-            {
-                if let CommandType::CoverageMasks { masks, .. } = cmd.cmd_type {
-                    earlier.append(masks);
-                }
-                return;
-            }
-            self.mask_commands.insert(*image, self.commands.len());
-        }
         match cmd.cmd_type {
             CommandType::SetRenderTarget(_)
             | CommandType::RenderFilteredImage { .. }
             | CommandType::StartBlur { .. } => {
                 self.end_clip_pass();
             }
-            CommandType::ClipFill
-            | CommandType::ClipReset { .. }
-            | CommandType::ClearRect { .. }
-            | CommandType::CoverageMasks { .. } => {}
+            CommandType::ClipFill | CommandType::ClipReset { .. } | CommandType::ClearRect { .. } => {}
             _ => {
                 if let Some(&plane) = self.clip_planes.get(&self.current_render_target) {
                     cmd.clip_active = plane.count != 0;

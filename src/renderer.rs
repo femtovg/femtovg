@@ -136,16 +136,6 @@ impl CoverageMasks {
         }
     }
 
-    /// Adds the masks of `other`, which go into the same image.
-    pub(crate) fn append(&mut self, other: Self) {
-        let shift = self.edges.len() as u32;
-        self.edges.extend_from_slice(&other.edges);
-        self.cells.extend(other.cells.into_iter().map(|cell| CoverageCell {
-            edges: (cell.edges.0 + shift, cell.edges.1),
-            ..cell
-        }));
-    }
-
     /// Adds one edge of a closed contour.
     pub(crate) fn edge(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2]) {
         // A horizontal edge sweeps no area to its right.
