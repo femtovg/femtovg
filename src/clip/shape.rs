@@ -76,6 +76,19 @@ const MIN_HALF_EXTENT: f32 = 0.5;
 /// GLSL ES guarantees a highp float (2^62).
 const NO_CORNERS: f32 = 1e18;
 
+/// How far in from a box's corner the middle of its arc lies, as a share of
+/// the radius: one less the cosine of 45 degrees.
+const ARC_MIDDLE_INSET: f32 = 1.0 - std::f32::consts::FRAC_1_SQRT_2;
+
+/// How near, in fringe widths, the middles of two corners' arcs lie when
+/// the two are one corner: rounding apart, as the boxes they come from meet.
+const CORNER_MATCH: f32 = 1.0 / 64.0;
+
+/// How near, in fringe widths, the distances an outline strays at the four
+/// corners of its box are when they are taken as one, the largest: a 256th
+/// of a pixel, a quarter of the slack a draw has ([`DRAW_SLACK`]).
+const STRAYS_MATCH: f32 = 1.0 / 256.0;
+
 /// A box's corners in order around it, as the signs of their coordinates.
 const CORNERS: [[f32; 2]; 4] = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]];
 
@@ -120,7 +133,55 @@ pub(crate) struct ClipCoverage {
     /// How far outside the box's round corners, in fringe widths, the
     /// outline it was fitted to strays ([`RoundedBox::fit_outline`]): a
     /// draw that goes no further there is inside the clip as it was given.
-    pub(crate) strays: f32,
+    pub(crate) strays: Strays,
+}
+
+/// How far an outline strays outside the round corners of the box fitted to
+/// it: one distance for all four, as for nearly every clip, so that the tests
+/// a draw meets need not find which corner a point is off, or one for each
+/// corner in the order of [`CORNERS`], where nested clips leave the corners
+/// of both.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum Strays {
+    Uniform(f32),
+    PerCorner([f32; 4]),
+}
+
+impl Default for Strays {
+    fn default() -> Self {
+        Self::Uniform(0.0)
+    }
+}
+
+impl Strays {
+    /// The distances for the corners, in the order of [`CORNERS`], as one
+    /// when they are one within [`STRAYS_MATCH`]: four corners of one shape
+    /// sampled at different coordinates differ by rounding.
+    pub(crate) fn new(corners: [f32; 4]) -> Self {
+        let most = corners.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        let least = corners.into_iter().fold(f32::INFINITY, f32::min);
+        if most - least <= STRAYS_MATCH {
+            Self::Uniform(most)
+        } else {
+            Self::PerCorner(corners)
+        }
+    }
+
+    /// The distance at each corner, in the order of [`CORNERS`].
+    pub(crate) fn corners(self) -> [f32; 4] {
+        match self {
+            Self::Uniform(strays) => [strays; 4],
+            Self::PerCorner(corners) => corners,
+        }
+    }
+
+    /// The farthest of the four.
+    fn most(self) -> f32 {
+        match self {
+            Self::Uniform(strays) => strays,
+            Self::PerCorner(corners) => corners.into_iter().fold(0.0, f32::max),
+        }
+    }
 }
 
 enum Segment {
@@ -141,7 +202,7 @@ impl RoundedBox {
     /// and for corners drawn as Bezier curves what those are off an ellipse
     /// by - 0.03 % of the radius for the usual cubic, 0.3 % for a quadratic
     /// an eighth of the way around.
-    pub(crate) fn fit_outline(path: &Path) -> Option<(Self, f32)> {
+    pub(crate) fn fit_outline(path: &Path) -> Option<(Self, [f32; 4])> {
         match Self::fit_with_cut(path)? {
             (shape, strays, None) => Some((shape, strays)),
             _ => None,
@@ -153,10 +214,10 @@ impl RoundedBox {
     /// the two corners of one side only - a tab, a sheet, a window's title
     /// bar - a rounded box that runs on past the square side and the
     /// rectangle with square corners that cuts it there.
-    pub(crate) fn fit_with_cut(path: &Path) -> Option<(Self, f32, Option<Self>)> {
+    pub(crate) fn fit_with_cut(path: &Path) -> Option<(Self, [f32; 4], Option<Self>)> {
         let (start, segments) = contour(path)?;
         if segments.iter().all(|segment| matches!(segment, Segment::Line(_))) {
-            return Self::parallelogram(start, &segments).map(|shape| (shape, 0.0, None));
+            return Self::parallelogram(start, &segments).map(|shape| (shape, [0.0; 4], None));
         }
         Self::rounded(start, &segments)
     }
@@ -206,7 +267,7 @@ impl RoundedBox {
         })
     }
 
-    fn rounded(start: [f32; 2], segments: &[Segment]) -> Option<(Self, f32, Option<Self>)> {
+    fn rounded(start: [f32; 2], segments: &[Segment]) -> Option<(Self, [f32; 4], Option<Self>)> {
         // The outline in order - each segment's interior samples, then its
         // end - and the segment ends alone, where straight sides meet corners.
         let mut outline = vec![start];
@@ -309,16 +370,18 @@ impl RoundedBox {
         if !square(radii) && !round(radii) {
             return None;
         }
+        // Which of the box's corners, in the order of CORNERS, a point is nearest.
+        let quadrant = |p: &[f32; 2]| match (p[0] >= center[0], p[1] >= center[1]) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
         let corner_radii = |p: &[f32; 2]| {
             let Some(side) = cut else {
                 return radii;
             };
-            let quadrant = match (p[0] >= center[0], p[1] >= center[1]) {
-                (true, true) => 0,
-                (false, true) => 1,
-                (false, false) => 2,
-                (true, false) => 3,
-            };
+            let quadrant = quadrant(p);
             if quadrant == side || quadrant == (side + 1) % 4 {
                 [0.0, 0.0]
             } else {
@@ -326,10 +389,10 @@ impl RoundedBox {
             }
         };
 
-        // How far outside the box the outline's samples lie, to first order
-        // at a corner; the curve between two samples may reach a little
-        // further, which the tenth on top allows for.
-        let mut strays = 0.0f32;
+        // How far outside the box the outline's samples lie, near each
+        // corner, to first order at a corner; the curve between two samples
+        // may reach a little further, which the tenth on top allows for.
+        let (mut strays, mut sides) = ([0.0f32; 4], 0.0f32);
         let on_box = outline.iter().all(|p| {
             let side = [
                 (p[0] - center[0]).abs() - extent[0],
@@ -340,10 +403,11 @@ impl RoundedBox {
             if radii[0] > 0.0 && corner[0] > 0.0 && corner[1] > 0.0 {
                 let k = [corner[0] / radii[0], corner[1] / radii[1]];
                 let k1 = k[0].hypot(k[1]);
-                strays = strays.max((k1 - 1.0) * k1 / (k[0] / radii[0]).hypot(k[1] / radii[1]));
+                let strays = &mut strays[quadrant(p)];
+                *strays = strays.max((k1 - 1.0) * k1 / (k[0] / radii[0]).hypot(k[1] / radii[1]));
                 (k1 - 1.0).abs() <= FIT_TOLERANCE
             } else {
-                strays = strays.max(side[0].max(side[1]));
+                sides = sides.max(side[0].max(side[1]));
                 side[0].max(side[1]).abs() <= slack
             }
         });
@@ -374,7 +438,8 @@ impl RoundedBox {
             radii,
         };
         let Some(side) = cut else {
-            return Some((shape, strays * 1.1, None));
+            // A side strays at the corners it runs between.
+            return Some((shape, strays.map(|strays| strays.max(sides) * 1.1), None));
         };
         // The rounded box runs on past the square side by twice its radius
         // there, so that its far corners lie well outside the cut.
@@ -389,7 +454,8 @@ impl RoundedBox {
             radii: [0.0, 0.0],
             ..shape
         };
-        Some((rounded, strays * 1.1, Some(cut)))
+        // Its round corners are on the same sides of the center as before.
+        Some((rounded, strays.map(|strays| strays.max(sides) * 1.1), Some(cut)))
     }
 
     /// The box under `transform`: its frame carried along.
@@ -429,7 +495,7 @@ impl RoundedBox {
             offset: [ix / per_unit[0], iy / per_unit[1]],
             extent,
             radii,
-            strays: 0.0,
+            strays: Strays::Uniform(0.0),
         })
     }
 
@@ -695,6 +761,30 @@ impl RoundedBox {
         path
     }
 
+    /// How far the outline of what two clips leave together strays outside
+    /// each of this box's corners, in the order of [`CORNERS`], when this box
+    /// is what they leave: a corner takes the allowance of the clip it is a
+    /// corner of, and of two it is a corner of both the smaller, since the
+    /// nearer outline is the one left. A corner is a clip's when the middles
+    /// of their arcs meet, which takes no distance to an ellipse to find.
+    pub(crate) fn corner_strays(&self, clips: [&ClipCoverage; 2]) -> [f32; 4] {
+        let middle = [
+            self.extent[0] - self.radii[0] * ARC_MIDDLE_INSET,
+            self.extent[1] - self.radii[1] * ARC_MIDDLE_INSET,
+        ];
+        CORNERS.map(|[sx, sy]| {
+            let (x, y) = self.frame.transform_point(middle[0] * sx, middle[1] * sy);
+            let [one, other] = clips.map(|clip| clip.corner_at([x, y]).map(|corner| clip.strays.corners()[corner]));
+            match (one, other) {
+                (Some(one), Some(other)) => one.min(other),
+                (Some(one), None) | (None, Some(one)) => one,
+                // Within the slack of what the two leave but a corner of
+                // neither: either may be the outline there.
+                (None, None) => clips[0].strays.most().max(clips[1].strays.most()),
+            }
+        })
+    }
+
     /// The box's corners in the space its frame maps to.
     #[cfg(test)]
     fn corners(&self) -> [[f32; 2]; 4] {
@@ -728,13 +818,16 @@ impl ClipCoverage {
         offset: [0.0; 2],
         extent: [1.0; 2],
         radii: [0.0; 2],
-        strays: 0.0,
+        strays: Strays::Uniform(0.0),
     };
 
     /// The coverage of a box whose fitted outline strays `strays` fringe
-    /// widths outside its round corners.
-    pub(crate) fn straying(self, strays: f32) -> Self {
-        Self { strays, ..self }
+    /// widths outside its round corners, each in the order of [`CORNERS`].
+    pub(crate) fn straying(self, strays: [f32; 4]) -> Self {
+        Self {
+            strays: Strays::new(strays),
+            ..self
+        }
     }
 
     /// The ten floats both backends' shaders read (`clipMask`): where the
@@ -795,6 +888,46 @@ impl ClipCoverage {
         }
     }
 
+    /// Which of the box's corners, in the order of [`CORNERS`], a position
+    /// in its frame is nearest.
+    fn nearest_corner([x, y]: [f32; 2]) -> usize {
+        match (x >= 0.0, y >= 0.0) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        }
+    }
+
+    /// A device position in the box's frame, in fringe widths.
+    fn frame_position(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [
+            self.linear[0] * x + self.linear[1] * y + self.offset[0],
+            self.linear[2] * x + self.linear[3] * y + self.offset[1],
+        ]
+    }
+
+    /// The corner whose arc has its middle at a device position, within
+    /// [`CORNER_MATCH`].
+    fn corner_at(&self, point: [f32; 2]) -> Option<usize> {
+        let u = self.frame_position(point);
+        let middle = [
+            self.extent[0] - self.radii[0] * ARC_MIDDLE_INSET,
+            self.extent[1] - self.radii[1] * ARC_MIDDLE_INSET,
+        ];
+        let meets = (u[0].abs() - middle[0]).abs() <= CORNER_MATCH && (u[1].abs() - middle[1]).abs() <= CORNER_MATCH;
+        meets.then(|| Self::nearest_corner(u))
+    }
+
+    /// Of `corners`, the distance at the corner a device position is off:
+    /// kept out of [`Self::outside`], which nearly every clip passes with one
+    /// distance for all four.
+    #[cold]
+    #[inline(never)]
+    fn strays_off(&self, corners: [f32; 4], point: [f32; 2]) -> f32 {
+        corners[Self::nearest_corner(self.frame_position(point))]
+    }
+
     /// How far a device position is outside the clip as it was given, in
     /// fringe widths: its [`Self::distance`] from the box, less off a round
     /// corner what the outline the box was fitted to strays outside it and
@@ -802,7 +935,11 @@ impl ClipCoverage {
     fn outside(&self, point: [f32; 2], straddle: f32) -> f32 {
         let (distance, round) = self.locate(point);
         if round {
-            distance - self.strays - straddle
+            let strays = match self.strays {
+                Strays::Uniform(strays) => strays,
+                Strays::PerCorner(corners) => self.strays_off(corners, point),
+            };
+            distance - strays - straddle
         } else {
             distance
         }
@@ -890,7 +1027,7 @@ impl ClipCoverage {
         straddle: f32,
     ) -> bool {
         // The draw's bounds come from its points, so they stand out as far.
-        let Some(own) = self.bounds(DRAW_SLACK + self.strays + straddle) else {
+        let Some(own) = self.bounds(DRAW_SLACK + self.strays.most() + straddle) else {
             return true;
         };
         let [a, b, c, d] = self.linear;
@@ -1124,6 +1261,24 @@ mod tests {
         assert!(away.cut_outline(square.into_iter()).is_empty(), "nothing inside");
     }
 
+    /// The corners of one shape stray alike, but for rounding: a clip takes
+    /// one distance for all four, and the tests a draw meets look up none.
+    /// Nested clips that leave corners of both take one for each.
+    #[test]
+    fn a_shapes_corners_stray_as_one() {
+        for (x, y, w, h, r) in [(6.0, 6.0, 90.0, 96.0, 12.0), (13.3, 7.7, 123.4, 56.7, 9.9)] {
+            let mut path = Path::new();
+            path.rounded_rect(x, y, w, h, r);
+            let (shape, strays) = RoundedBox::fit_outline(&path).unwrap();
+            let coverage = shape.coverage(0.5).unwrap().straying(strays.map(|strays| strays / 0.5));
+            assert!(matches!(coverage.strays, Strays::Uniform(_)), "{:?}", coverage.strays);
+        }
+        assert_eq!(
+            Strays::new([0.02, 0.02, 0.2, 0.2]),
+            Strays::PerCorner([0.02, 0.02, 0.2, 0.2])
+        );
+    }
+
     /// The fit tells how far the outline strays outside the box it found:
     /// nothing for straight sides, 0.03 % of the radius for corners drawn as
     /// the usual cubics and 0.3 % for an ellipse of eight quadratics - and a
@@ -1132,13 +1287,19 @@ mod tests {
     fn a_fit_tells_how_far_the_outline_strays_outside_the_box() {
         let mut rect = Path::new();
         rect.rect(10.0, 20.0, 30.0, 40.0);
-        assert_eq!(RoundedBox::fit_outline(&rect).unwrap().1, 0.0);
+        assert_eq!(RoundedBox::fit_outline(&rect).unwrap().1, [0.0; 4]);
         let mut rounded = Path::new();
         rounded.rounded_rect(10.0, 20.0, 300.0, 400.0, 100.0);
         let (_, cubic) = RoundedBox::fit_outline(&rounded).unwrap();
-        assert!((0.02..0.04).contains(&cubic), "{cubic} of a radius of 100");
+        assert!(
+            cubic.iter().all(|cubic| (0.02..0.04).contains(cubic)),
+            "{cubic:?} of a radius of 100"
+        );
         let (shape, quadratic) = RoundedBox::fit_outline(&quad_ellipse(200.0, 150.0, 100.0, 100.0)).unwrap();
-        assert!((0.3..0.4).contains(&quadratic), "{quadratic} of a radius of 100");
+        assert!(
+            quadratic.iter().all(|quadratic| (0.3..0.4).contains(quadratic)),
+            "{quadratic:?} of a radius of 100"
+        );
 
         // The quadratics' own points, flattened: outside the circle by more
         // than the slack every draw has, and held once the coverage knows.
@@ -1279,7 +1440,7 @@ mod tests {
                 extent: [20.0, 12.5],
                 radii,
             };
-            let coverage = shape.coverage(1.0).unwrap().straying(0.5);
+            let coverage = shape.coverage(1.0).unwrap().straying([0.5; 4]);
             assert!(!coverage.holds(&past_a_side), "{radii:?}");
             // Nor do points between chords take their straddle there.
             for (between_chords, straddle) in [(false, 0.0), (true, 0.5)] {
@@ -1317,7 +1478,7 @@ mod tests {
                 !coverage.holds_outline(&bounds, points.map(|point| (point, false)).into_iter(), 0.0, 0.0),
                 "{point:?}"
             );
-            let knowing = coverage.straying(0.5);
+            let knowing = coverage.straying([0.5; 4]);
             assert!(
                 knowing.holds_outline(&bounds, points.map(|point| (point, false)).into_iter(), 0.0, 0.0),
                 "{point:?}"
