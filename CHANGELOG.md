@@ -56,6 +56,11 @@ All notable changes to this project will be documented in this file.
   once the GPU has finished the one before, and 1,465 passes that held 4 GB on
   an M4 hold under 1 GB; on Vulkan, which keeps a pass's memory until the frame
   is done, filters past it are left out and counted.
+- OpenGL: after a frame that drew a layer, the next frame's first draws with
+  a gradient no longer land in the wrong place. The program they draw with
+  kept the view size of the last target it drew to, often the layer's; on
+  OpenGL ES phones a gradient background under any filtered element went
+  missing from the second frame on.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 - Text drawn from the glyph atlas no longer depends on the text drawn before it.
