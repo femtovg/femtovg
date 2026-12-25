@@ -718,7 +718,7 @@ mod pipeline_eviction_tests {
 /// Opaque handle to device-level WGPU resources shared across [`WGPURenderer`]
 /// instances created for the same [`wgpu::Device`] and [`wgpu::Queue`].
 ///
-/// Holds the [`wgpu::Device`], [`wgpu::Queue`], compiled shader module,
+/// Holds the [`wgpu::Device`], [`wgpu::Queue`], compiled shader modules,
 /// viewport and draw bind group layouts, pipeline layouts, and render pipeline
 /// cache. Cloning is cheap (reference counted) and the handle can be shared
 /// across threads.
@@ -740,7 +740,7 @@ impl WGPUDeviceContext {
 struct DeviceContextInner {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    shader: wgpu::ShaderModule,
+    shaders: ShaderModules,
     viewport: wgpu::BindGroupLayout,
     layouts: [DrawLayout; 2],
     cache: Mutex<HashMap<PipelineState, CachedPipeline>>,
@@ -749,18 +749,7 @@ struct DeviceContextInner {
 
 impl DeviceContextInner {
     fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        let module = wgpu::ShaderModuleDescriptor {
-            label: Some("femtovg"),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("wgpu/shader.wgsl"),
-                    "\n",
-                    include_str!("wgpu/filters.wgsl")
-                )
-                .into(),
-            ),
-        };
-        let shader = device.create_shader_module(module);
+        let shaders = ShaderModules::new(&device);
         let viewport = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Bind Group Layout for Viewport uniform"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -779,7 +768,7 @@ impl DeviceContextInner {
         Self {
             device,
             queue,
-            shader,
+            shaders,
             viewport,
             layouts,
             cache: Default::default(),
@@ -946,7 +935,7 @@ impl WGPURenderer {
     }
 
     /// Creates a new renderer for the device with its own unshared shader
-    /// module, bind group layouts, and render pipeline cache.
+    /// modules, bind group layouts, and render pipeline cache.
     ///
     /// To share those resources across multiple renderers on the same device,
     /// use [`Self::new_with_device_context`].
@@ -956,7 +945,7 @@ impl WGPURenderer {
     }
 
     /// Creates a new renderer sharing the device, queue, compiled shader
-    /// module, bind group and pipeline layouts, and render pipeline cache from
+    /// modules, bind group and pipeline layouts, and render pipeline cache from
     /// `context`.
     pub fn new_with_device_context(context: &WGPUDeviceContext) -> Self {
         let context = Arc::clone(&context.0);
@@ -3166,9 +3155,77 @@ fn clip_guard(active: bool) -> StencilTest {
     }
 }
 
+/// The shader module for ordinary paints (fills, strokes, text, images,
+/// gradients, stencils) and the lazily created shader module for image filter
+/// and blur passes.
+///
+/// Keeping filter code out of the ordinary-paint module ensures Naga and
+/// downstream GPU compilers do not compile the multi-tap filter sampling loops
+/// (`blurAt`, `renderMorphology`, `renderTurbulence`, etc.) into basic paint
+/// pipelines.
+#[derive(Debug)]
+struct ShaderModules {
+    main: wgpu::ShaderModule,
+    filters: OnceLock<wgpu::ShaderModule>,
+}
+
+impl ShaderModules {
+    fn new(device: &wgpu::Device) -> Self {
+        let main = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("femtovg"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("wgpu/shader.wgsl").into()),
+        });
+        Self {
+            main,
+            filters: OnceLock::new(),
+        }
+    }
+
+    fn filters(&self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+        self.filters.get_or_init(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("femtovg filters"),
+                source: wgpu::ShaderSource::Wgsl(
+                    concat!(
+                        include_str!("wgpu/shader.wgsl"),
+                        "\n",
+                        include_str!("wgpu/filters.wgsl")
+                    )
+                    .into(),
+                ),
+            })
+        })
+    }
+}
+
+fn uses_filter_shader(shader_type: ShaderType) -> bool {
+    match shader_type {
+        ShaderType::FillColor
+        | ShaderType::FillColorUnclipped
+        | ShaderType::FillImage
+        | ShaderType::TextureCopyUnclipped
+        | ShaderType::Stencil
+        | ShaderType::FillGradient
+        | ShaderType::FillImageGradient
+        | ShaderType::FillGradientConic
+        | ShaderType::FillImageGradientConic
+        | ShaderType::FillGradientTwoPointRadial
+        | ShaderType::FillImageGradientTwoPointRadial => false,
+        ShaderType::FilterImage
+        | ShaderType::FilterImageColorMatrix
+        | ShaderType::FilterImageTurbulence
+        | ShaderType::FilterImageTransfer
+        | ShaderType::FilterImageBlend
+        | ShaderType::FilterImageMorphology
+        | ShaderType::FilterImageOffset
+        | ShaderType::FillBlur => true,
+    }
+}
+
 // Only what materialize() reads belongs in the key; anything else would split the cache for nothing.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct PipelineState {
+    image_effects: bool,
     render_to_texture: bool,
     color_target_state: wgpu::ColorTargetState,
     primitive_topology: wgpu::PrimitiveTopology,
@@ -3218,6 +3275,7 @@ impl PipelineState {
             ),
         };
         Self {
+            image_effects: false,
             render_to_texture,
             color_target_state,
             primitive_topology,
@@ -3233,10 +3291,11 @@ impl PipelineState {
         &self,
         device: &wgpu::Device,
         pipeline_layout: &wgpu::PipelineLayout,
-        shader_module: &wgpu::ShaderModule,
+        shader_modules: &ShaderModules,
     ) -> wgpu::RenderPipeline {
         // Exhaustively bind the key so adding a field or leaving one unused here is a compile error.
         let Self {
+            image_effects,
             render_to_texture,
             color_target_state,
             primitive_topology,
@@ -3250,18 +3309,29 @@ impl PipelineState {
         } else {
             "vs_main"
         };
-        let fragment_entry_point = match (*clip_shape, *clip_mask) {
-            (false, false) => "fs_main",
-            (true, false) => "fs_main_clip",
-            (false, true) => "fs_main_mask",
-            (true, true) => "fs_main_clip_mask",
+        let (fragment_module, fragment_entry_point) = if *image_effects {
+            let entry = match (*clip_shape, *clip_mask) {
+                (false, false) => "fs_filter",
+                (true, false) => "fs_filter_clip",
+                (false, true) => "fs_filter_mask",
+                (true, true) => "fs_filter_clip_mask",
+            };
+            (shader_modules.filters(device), entry)
+        } else {
+            let entry = match (*clip_shape, *clip_mask) {
+                (false, false) => "fs_main",
+                (true, false) => "fs_main_clip",
+                (false, true) => "fs_main_mask",
+                (true, true) => "fs_main_clip_mask",
+            };
+            (&shader_modules.main, entry)
         };
 
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: None,
             layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
-                module: shader_module,
+                module: &shader_modules.main,
                 entry_point: Some(vertex_entry_point),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
@@ -3271,7 +3341,7 @@ impl PipelineState {
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: shader_module,
+                module: fragment_module,
                 entry_point: Some(fragment_entry_point),
                 compilation_options: Default::default(),
                 targets: &[Some(color_target_state.clone())],
@@ -4340,13 +4410,16 @@ impl CommandToPipelineAndBindGroupMapper {
         // to hash, by 1.3 % of the time 600 unclipped fills take to encode.
         pipeline_state.clip_shape = params.clip.is_some();
         pipeline_state.clip_mask = params.clip_mask.is_some();
+        // Share one ordinary-paint module across text, images, gradients and stencil draws;
+        // image filters and blurs lazily compile their own shader module on first use.
+        pipeline_state.image_effects = uses_filter_shader(params.shader_type);
 
         // An unchanged pipeline was looked up, and stamped with this flush, when it was bound.
         if render_pass_builder.current_pipeline_state.as_ref() != Some(&pipeline_state) {
             let pipeline_cell = pipeline_cache_entry(&self.context.cache, &pipeline_state, self.epoch);
             let pipeline = pipeline_cell.get_or_init(|| {
                 let layout = &self.context.layouts[usize::from(pipeline_state.clip_mask)].pipeline;
-                pipeline_state.materialize(&self.context.device, layout, &self.context.shader)
+                pipeline_state.materialize(&self.context.device, layout, &self.context.shaders)
             });
             render_pass.set_pipeline(pipeline);
             render_pass_builder.current_pipeline_state = Some(pipeline_state);
@@ -4382,6 +4455,197 @@ fn blend_factor(factor: BlendFactor) -> wgpu::BlendFactor {
         BlendFactor::DstAlpha => wgpu::BlendFactor::DstAlpha,
         BlendFactor::OneMinusDstAlpha => wgpu::BlendFactor::OneMinusDstAlpha,
         BlendFactor::SrcAlphaSaturate => wgpu::BlendFactor::SrcAlphaSaturated,
+    }
+}
+
+#[cfg(test)]
+mod filter_shader_module_tests {
+    use super::*;
+
+    fn test_device_and_target() -> Option<(wgpu::Device, wgpu::Queue, wgpu::Texture)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .ok()?;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("filter shader laziness test target"),
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        Some((device, queue, target))
+    }
+
+    #[test]
+    fn ordinary_paint_wgsl_excludes_filter_implementations() {
+        let main_wgsl = include_str!("wgpu/shader.wgsl");
+        for symbol in [
+            "fn blurTap(",
+            "fn blurAt(",
+            "fn renderFilteredImage(",
+            "fn renderFillBlur(",
+            "fn renderColorMatrix(",
+            "fn renderTurbulence(",
+            "fn renderTransfer(",
+            "fn renderBlend(",
+            "fn renderMorphology(",
+            "fn renderOffset(",
+        ] {
+            assert!(
+                !main_wgsl.contains(symbol),
+                "ordinary paint shader.wgsl must not contain filter function `{symbol}`"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_shader_module_is_lazily_initialized_only_on_filter_draw() {
+        let Some((device, queue, target)) = test_device_and_target() else {
+            return;
+        };
+
+        let mut canvas = crate::Canvas::new(WGPURenderer::new(device.clone(), queue.clone())).expect("canvas");
+        canvas.set_size(32, 32, 1.0);
+        assert!(
+            canvas.renderer().context.shaders.filters.get().is_none(),
+            "filter shader module must not be compiled at WGPURenderer::new"
+        );
+
+        let mut rect = crate::Path::new();
+        rect.rect(4.0, 4.0, 24.0, 24.0);
+        let red = crate::Paint::color(crate::Color::rgb(255, 0, 0));
+        canvas.fill_path(&rect, &red);
+        let cmd = canvas.flush_to_output(&target).expect("flush");
+        queue.submit([cmd]);
+        assert!(
+            canvas.renderer().context.shaders.filters.get().is_none(),
+            "ordinary paints must not initialize the filter shader module"
+        );
+
+        assert!(canvas.begin_layer(
+            &crate::LayerEffects::new().with_filters(&[crate::ImageFilter::GaussianBlur {
+                sigma_x: 2.0,
+                sigma_y: 2.0,
+            }])
+        ));
+        canvas.fill_path(&rect, &red);
+        canvas.end_layer();
+        let cmd = canvas.flush_to_output(&target).expect("filter flush");
+        queue.submit([cmd]);
+        let filter_mod = canvas
+            .renderer()
+            .context
+            .shaders
+            .filters
+            .get()
+            .expect("first filter draw must lazily compile the filter shader module")
+            .clone();
+
+        assert!(canvas.begin_layer(
+            &crate::LayerEffects::new().with_filters(&[crate::ImageFilter::GaussianBlur {
+                sigma_x: 1.5,
+                sigma_y: 1.5,
+            }])
+        ));
+        canvas.fill_path(&rect, &red);
+        canvas.end_layer();
+        let cmd = canvas.flush_to_output(&target).expect("second filter flush");
+        queue.submit([cmd]);
+        assert_eq!(
+            canvas.renderer().context.shaders.filters.get(),
+            Some(&filter_mod),
+            "subsequent filter draws must reuse the same filter shader module"
+        );
+    }
+
+    #[test]
+    fn device_context_shares_lazy_filter_shader_across_renderers() {
+        let Some((device, queue, target)) = test_device_and_target() else {
+            return;
+        };
+
+        let context = WGPUDeviceContext::new(device, queue.clone());
+        let mut canvas_a = crate::Canvas::new(WGPURenderer::new_with_device_context(&context)).expect("canvas_a");
+        let mut canvas_b = crate::Canvas::new(WGPURenderer::new_with_device_context(
+            &canvas_a.renderer().device_context(),
+        ))
+        .expect("canvas_b");
+        canvas_a.set_size(32, 32, 1.0);
+        canvas_b.set_size(32, 32, 1.0);
+
+        assert!(
+            context.0.shaders.filters.get().is_none(),
+            "filter shader module must remain uninitialized until a filter is drawn"
+        );
+
+        let mut rect = crate::Path::new();
+        rect.rect(4.0, 4.0, 24.0, 24.0);
+        let red = crate::Paint::color(crate::Color::rgb(255, 0, 0));
+
+        canvas_a.fill_path(&rect, &red);
+        let cmd = canvas_a.flush_to_output(&target).expect("ordinary flush");
+        queue.submit([cmd]);
+        assert!(
+            context.0.shaders.filters.get().is_none(),
+            "ordinary paints must not initialize the shared filter shader module"
+        );
+
+        assert!(canvas_a.begin_layer(
+            &crate::LayerEffects::new().with_filters(&[crate::ImageFilter::GaussianBlur {
+                sigma_x: 2.0,
+                sigma_y: 2.0,
+            }])
+        ));
+        canvas_a.fill_path(&rect, &red);
+        canvas_a.end_layer();
+        let cmd = canvas_a.flush_to_output(&target).expect("canvas_a filter flush");
+        queue.submit([cmd]);
+        let filter_mod = context
+            .0
+            .shaders
+            .filters
+            .get()
+            .expect("first filter draw must lazily compile the shared filter shader module")
+            .clone();
+        let cached_after_a = context.0.cache.lock().unwrap().len();
+        assert_eq!(
+            canvas_b.renderer().context.shaders.filters.get(),
+            Some(&filter_mod),
+            "second renderer must observe the shared filter shader module immediately"
+        );
+
+        assert!(canvas_b.begin_layer(
+            &crate::LayerEffects::new().with_filters(&[crate::ImageFilter::GaussianBlur {
+                sigma_x: 2.0,
+                sigma_y: 2.0,
+            }])
+        ));
+        canvas_b.fill_path(&rect, &red);
+        canvas_b.end_layer();
+        let cmd = canvas_b.flush_to_output(&target).expect("canvas_b filter flush");
+        queue.submit([cmd]);
+        assert_eq!(
+            canvas_b.renderer().context.shaders.filters.get(),
+            Some(&filter_mod),
+            "second renderer must reuse the shared filter shader module"
+        );
+        assert_eq!(
+            context.0.cache.lock().unwrap().len(),
+            cached_after_a,
+            "second renderer must reuse the cached filter pipelines from the shared device context"
+        );
     }
 }
 
