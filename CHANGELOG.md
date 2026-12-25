@@ -69,6 +69,11 @@ All notable changes to this project will be documented in this file.
   not use if that frame made a new one. The belt kept a chunk for each upload
   that no earlier chunk could hold: frames that each uploaded a little more than
   the last, as a zoom into a page of text does, each left one behind.
+- OpenGL: after a frame that drew a layer, the next frame's first draws with
+  a gradient no longer land in the wrong place. The program they draw with
+  kept the view size of the last target it drew to, often the layer's; on
+  OpenGL ES phones a gradient background under any filtered element went
+  missing from the second frame on.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 - Text drawn from the glyph atlas no longer depends on the text drawn before it.
