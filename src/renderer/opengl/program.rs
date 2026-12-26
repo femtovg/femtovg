@@ -117,7 +117,7 @@ impl Program {
         }
     }
 
-    fn uniform_location(&self, name: &str) -> Option<<glow::Context as glow::HasContext>::UniformLocation> {
+    pub(crate) fn uniform_location(&self, name: &str) -> Option<<glow::Context as glow::HasContext>::UniformLocation> {
         unsafe { self.context.get_uniform_location(self.id, name) }
     }
 }
