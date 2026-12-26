@@ -1396,9 +1396,18 @@ impl Renderer for OpenGl {
         verts: &[Vertex],
         commands: Vec<Command>,
     ) {
+        // Program 0 is bound here without select_main_program, which gives a
+        // program its view and texture units: each program keeps its own
+        // uniforms, so without this the frame's first draws with program 0
+        // read the view of the target it last drew to, often a layer's.
         self.current_program = 0;
         self.current_program_clips = (false, false);
-        self.main_program().bind();
+        let program = self.main_program();
+        program.bind();
+        program.set_tex(0);
+        program.set_glyphtex(1);
+        program.set_cliptex(2);
+        program.set_view(self.view);
 
         unsafe {
             self.context.enable(glow::CULL_FACE);
