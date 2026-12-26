@@ -3,8 +3,8 @@
                [others=R,...] [range=R,...] [diffs-only] [bold]
 
 The evidence sheet: one row per frame of before | after | reference | before vs reference | after vs reference,
-each panel labelled, with the share of pixels beyond 20/255 in the row's caption. A difference panel is white where
-the frames agree, orange 1..20/255 off and red beyond. Frames and references missing are made now.
+each panel labelled, with the share of pixels beyond 16/255 in the row's caption. A difference panel is white where
+the frames agree, orange 1..16/255 off and red beyond. Frames and references missing are made now.
 With BEFORE and AFTER the same build, each row is that build | reference | build vs reference.
 
 ROW is KEY@FRAMING, or a key or unique key substring (then once per framing in framings=), followed by options
@@ -16,7 +16,7 @@ after colons and a note for the caption after a semicolon, e.g. 'gpt-6-astra@hd:
   before=B | after=B  another build for this row
 Sheet options: refs= the references (several give a set of three panels each); zoom= and crop= for every row;
 without crop=, a zoomed row centres its window on where the builds differ, unless `full` keeps the whole frame. At
-zoom 6 and up, panels get a faint pixel grid and the build panels outline the pixels beyond 20/255 of the first
+zoom 6 and up, panels get a faint pixel grid and the build panels outline the pixels beyond 16/255 of the first
 reference. others= adds a panel per renderer against the first reference (what a browser is off by itself); range=
 adds panels for how far each build lies outside the span of those references; diffs-only leaves the reference
 pictures out; bold widens deviating pixels by one, so a one-pixel edge survives shrinking.
