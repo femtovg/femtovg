@@ -255,6 +255,30 @@ vec4 renderBlend() {
     return vec4(contribution + bd.rgb * (1.0 - src.a), src.a + bd.a - src.a * bd.a);
 }
 
+// SVG feComposite; slots and arithmetic as in filters.wgsl. The second input
+// is `glyphtex` in the program built with it - the chain's source or a placed
+// image - and the flood color alone in the one built without.
+vec4 renderComposite() {
+    vec2 uv = fpos.xy / extent;
+    vec4 a = texture2D(tex, uv);
+    vec4 b = vec4(0.0);
+#ifdef ENABLE_GLYPH_TEXTURE
+    vec2 buv = frag[1].z > 0.5 ? vec2(uv.x, 1.0 - uv.y) : uv;
+    vec4 t = texture2D(glyphtex, buv);
+    if (frag[1].w > 0.5) {
+        t = floor(transferColor(t, false) * 255.0 + 0.5) / 255.0;
+    }
+    b = clamp(vec4(t.rgb * frag[2].x, t.a * frag[2].y), 0.0, 1.0);
+#endif
+    vec4 rect = frag[4];
+    float inside = step(rect.x, fpos.x) * step(fpos.x, rect.z) * step(rect.y, fpos.y) * step(fpos.y, rect.w);
+    b += frag[3] * inside;
+    vec4 k = frag[0];
+    vec4 sum = k.x * a * b + k.y * a + k.z * b + vec4(k.w) + frag[1].x * a * b.a + frag[1].y * b * a.a;
+    float alpha = clamp(sum.a, 0.0, 1.0);
+    return vec4(clamp(sum.rgb, vec3(0.0), vec3(alpha)), alpha);
+}
+
 // SVG feMorphology, one axis per draw like the blur: each pixel takes the
 // per-channel maximum (dilate) or minimum (erode) of the premultiplied
 // pixels within the radius along imageBlurFilterDirection, every tap

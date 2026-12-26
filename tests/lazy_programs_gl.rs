@@ -267,8 +267,8 @@ fn build_all_programs_builds_the_rest_and_reports_a_failure() {
         .renderer_mut()
         .build_all_programs()
         .expect("every program builds");
-    // The 26 programs of draws with no clip, but the 2 built by `OpenGl::new`.
-    assert_eq!(LINKS.get() - links, 24, "programs linked");
+    // The 28 programs of draws with no clip, but the 2 built by `OpenGl::new`.
+    assert_eq!(LINKS.get() - links, 26, "programs linked");
     renderer.renderer_mut().build_all_programs().expect("again");
-    assert_eq!(LINKS.get() - links, 24, "programs linked again");
+    assert_eq!(LINKS.get() - links, 26, "programs linked again");
 }

@@ -11,6 +11,9 @@ pub struct Counters {
     pub clip_coverage_layers: usize,
     /// Groups left out because their filter replaces the source graphic and cannot be run.
     pub filters_skipped: usize,
+    /// Groups drawn without their filter because the chain has a primitive, or a wiring of inputs, that is not
+    /// mapped.
+    pub filters_unmapped: usize,
     pub invalid_filter_refs_dropped: usize,
     pub text_femtovg: usize,
     pub text_outlines: usize,
@@ -65,6 +68,7 @@ impl Counters {
             ("layers_passed_through", self.layers_passed_through),
             ("clip_coverage_layers", self.clip_coverage_layers),
             ("filters_skipped", self.filters_skipped),
+            ("filters_unmapped", self.filters_unmapped),
             ("invalid_filter_refs_dropped", self.invalid_filter_refs_dropped),
             ("text_femtovg", self.text_femtovg),
             ("text_outlines", self.text_outlines),
