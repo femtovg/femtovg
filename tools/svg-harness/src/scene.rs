@@ -9,6 +9,7 @@ use femtovg::{
 };
 
 use crate::{
+    extent::{self, Bounds, Extent},
     filters::{self, FilterSpace, Filters, LayerChain, NoisePlan, ShadowChain},
     stats::Counters,
     text::{Fonts, TextMode},
@@ -236,6 +237,7 @@ impl Painter {
         for image in self.frame_images.drain(..) {
             canvas.delete_image(image);
         }
+        self.stats.degraded = canvas.degraded_effects();
     }
 
     pub(crate) fn begin_layer(&mut self, canvas: &mut Canvas, fx: &LayerEffects) {
@@ -277,7 +279,7 @@ impl Painter {
     }
 
     /// The group's filters, or none under `--without filters`.
-    fn filters<'g>(&self, group: &'g usvg::Group) -> &'g Filters {
+    pub(crate) fn filters<'g>(&self, group: &'g usvg::Group) -> &'g Filters {
         if self.opts.without.filters {
             &[]
         } else {
@@ -542,9 +544,22 @@ impl Painter {
             shadow.is_some() || inner.is_some(),
             merge.as_ref().is_some_and(|m| !m.to_merge_space.is_empty()),
         );
+        // What the group's children paint, which bounds the layer they are drawn into: a noise image fills the
+        // filter region instead. The group's own layer receives that, or the result of a chain run inside it. A
+        // group drawn without a layer walks no subtree for it.
+        let drawn = match plan {
+            None if effects.is_some() || inner.is_some() => self.extent(canvas, group.children()),
+            _ => Extent::Anywhere,
+        };
+        let received = if shadow.is_some() || inner.is_some() {
+            extent::spread(group, filters, self.scale).map_or(Extent::Anywhere, |reach| drawn.grown(reach))
+        } else {
+            drawn
+        };
+        let (drawn, received) = (drawn.bounds(canvas), received.bounds(canvas));
         match effects {
             Some(fx) => {
-                self.begin_layer(canvas, &fx);
+                self.begin_layer(canvas, &received.bound(fx));
                 if let (Some(s), Some(m)) = (&shadow, &merge) {
                     // A shadow set before begin_layer is cast once by the layer's result, the Canvas 2D layer rule.
                     let space = FilterSpace::of(group, self.scale);
@@ -553,12 +568,13 @@ impl Painter {
                     canvas.set_shadow_offset(dx, dy);
                     // Canvas shadowBlur is two sigma.
                     canvas.set_shadow_blur(2.0 * space.shadow_sigma(s.sigma));
-                    self.begin_layer(canvas, &LayerEffects::new().with_filters(&m.to_merge_space));
+                    let source = LayerEffects::new().with_filters(&m.to_merge_space);
+                    self.begin_layer(canvas, &drawn.bound(source));
                 }
                 if let Some((source, _)) = region {
                     filters::scissor_to(canvas, source);
                 }
-                self.draw_group_body(canvas, group, plan, inner);
+                self.draw_group_body(canvas, group, plan, inner, drawn);
                 if merge.is_some() {
                     canvas.end_layer();
                 }
@@ -570,7 +586,7 @@ impl Painter {
                         filters::scissor_to(canvas, source);
                     }
                 }
-                self.draw_group_body(canvas, group, plan, inner);
+                self.draw_group_body(canvas, group, plan, inner, drawn);
             }
         }
         canvas.restore();
@@ -650,16 +666,18 @@ impl Painter {
         } else {
             &[]
         };
-        self.begin_layer(
-            canvas,
-            &LayerEffects::new()
-                .with_opacity(group.opacity().get())
-                .with_filters(blur),
-        );
+        let (dx, dy) = space.vector(shadow.dx, shadow.dy);
+        // The copy is the children's extent shifted by the offset.
+        let copy = self
+            .extent(canvas, group.children())
+            .grown([dx.abs().ceil() + 1.0, dy.abs().ceil() + 1.0]);
+        let fx = LayerEffects::new()
+            .with_opacity(group.opacity().get())
+            .with_filters(blur);
+        self.begin_layer(canvas, &copy.bounds(canvas).bound(fx));
         if let Some((source, _)) = region {
             filters::scissor_to(canvas, source);
         }
-        let (dx, dy) = space.vector(shadow.dx, shadow.dy);
         self.shadow_copy = Some(ShadowCopy {
             color: shadow.color,
             dx,
@@ -674,20 +692,22 @@ impl Painter {
 
     /// Draws the group: plainly, or as its chain in an inner layer composited with the group itself under `inner`'s
     /// operator, the layer first and the group over, in, out of, atop or xor it, or the group first and the layer
-    /// composited with it.
+    /// composited with it. `drawn` is where the group's children paint.
     fn draw_group_body(
         &mut self,
         canvas: &mut Canvas,
         group: &usvg::Group,
         plan: Option<NoisePlan>,
         inner: Option<(&[ImageFilter], CompositeOperation, bool)>,
+        drawn: Bounds,
     ) {
         let Some((filters, op, chain_first)) = inner else {
             self.draw_filtered(canvas, group, plan);
             return;
         };
         let chain_layer = |painter: &mut Self, canvas: &mut Canvas, plan: Option<NoisePlan>| {
-            painter.begin_layer(canvas, &LayerEffects::new().with_filters(filters));
+            let fx = LayerEffects::new().with_filters(filters);
+            painter.begin_layer(canvas, &drawn.bound(fx));
             painter.draw_filtered(canvas, group, plan);
             canvas.end_layer();
         };
