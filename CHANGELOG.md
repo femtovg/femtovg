@@ -71,6 +71,11 @@ All notable changes to this project will be documented in this file.
   renderer does. A translucent clear stored the straight color, which drew too
   bright when the target was composited (rgba(128, 128, 128, 0.5) over white
   gave 255 instead of 191).
+- A fill under a rounded clip is clipped by that clip's own fit, not by that
+  of an earlier clip with the same box. Two clip paths that fit one rounded
+  box can stray from it by different amounts (cubic and quadratic corners),
+  and the first clip's amount decided whether a fill at the second's corners
+  was drawn unclipped.
 
 ## [0.29.1] - 2026-12-05
 
