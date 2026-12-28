@@ -8,8 +8,10 @@ use crate::path::PathCache;
 use rgb::FromSlice;
 
 mod coverage;
+mod crossings;
 mod fill;
 mod mask;
+mod nesting;
 mod shape;
 pub(crate) use fill::{is_thin, FillMasks, THIN_FILL_SPAN};
 use fill::{PlacedMask, Placement};

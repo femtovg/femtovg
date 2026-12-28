@@ -31,6 +31,13 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Clip paths that are no box, rounded box or ellipse, and thin fills drawn
+  through coverage masks, now cover the area of their outline where edges cross
+  or nest within a pixel. The mask folded each pixel's mean winding by the fill
+  rule, so a pixel holding windings 0, 1 and 2 came out too dark (up to 115/255
+  at a pentagram's inner vertices) and one holding -1, 0 and 1 too light. Such
+  pixels are now found once a mask and worked out from the windings of the
+  regions the edges cut them into (#431).
 - OpenGL: after a frame that drew a layer, the next frame's first draws with
   a gradient no longer land in the wrong place. The program they draw with
   kept the view size of the last target it drew to, often the layer's; on
