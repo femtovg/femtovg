@@ -161,9 +161,12 @@ pub(crate) struct Boundary {
     out: Vec<[f32; 4]>,
 }
 
-/// The most edges looked at for each edge of the outline: past it the outline is left
+/// The most edges looked at, or put in order, for each edge of the outline: past it the outline is left
 /// as it is, folded by its mean winding.
 const WORK: usize = 64;
+
+/// As many edges more: a knot of few edges crosses itself more often than their number tells.
+const SMALL: usize = 256;
 
 /// What a sweep finds an outline to be.
 enum Outline {
@@ -242,7 +245,7 @@ impl Boundary {
             to = [x1, y1];
         }
         runs.sort_unstable_by(|a, b| a.left.total_cmp(&b.left));
-        let mut work = WORK * outline.len();
+        let mut work = WORK * (outline.len() + SMALL);
         let mut swept = self.sweep_parts(outline, &runs, rule, true, &mut work);
         if swept.is_none() {
             // Two parts that only add up to closed ones: a horizontal edge joins them.
@@ -366,16 +369,22 @@ impl Boundary {
             }
             // In order at the band's top; an edge that must pass another to be in
             // order at its bottom crosses it in between.
-            insert(live, |a, b| (a.ends[0], a.ends[1]) < (b.ends[0], b.ends[1]), |_, _| {});
+            insert(
+                live,
+                work,
+                |a, b| (a.ends[0], a.ends[1]) < (b.ends[0], b.ends[1]),
+                |_, _| {},
+            )?;
             turns.clear();
             insert(
                 live,
+                work,
                 |a, b| a.ends[1] < b.ends[1],
                 |a, b| {
                     let gaps = [b.ends[0] - a.ends[0], a.ends[1] - b.ends[1]];
                     turns.push(top + (bottom - top) * (gaps[0] / (gaps[0] + gaps[1])));
                 },
-            );
+            )?;
             if !turns.is_empty() {
                 turns.retain(|&y| y > top && y < bottom);
                 turns.sort_unstable_by(f32::total_cmp);
@@ -393,7 +402,7 @@ impl Boundary {
                     for edge in live.iter_mut() {
                         edge.ends[0] = edge.at(middle);
                     }
-                    insert(live, |a, b| a.ends[0] < b.ends[0], |_, _| {});
+                    insert(live, work, |a, b| a.ends[0] < b.ends[0], |_, _| {})?;
                 }
                 let mut winding = 0;
                 for edge in live.iter_mut() {
@@ -420,16 +429,24 @@ impl Boundary {
     }
 }
 
-/// Sorts what is nearly in order, telling `passed` each pair taken out of it.
-fn insert(live: &mut [Live], before: impl Fn(&Live, &Live) -> bool, mut passed: impl FnMut(&Live, &Live)) {
+/// Sorts what is nearly in order, telling `passed` each pair taken out of it. `None` once
+/// `work` is used up: strokes that all cross are as many pairs as their number squared.
+fn insert(
+    live: &mut [Live],
+    work: &mut usize,
+    before: impl Fn(&Live, &Live) -> bool,
+    mut passed: impl FnMut(&Live, &Live),
+) -> Option<()> {
     for i in 1..live.len() {
         let mut at = i;
         while at > 0 && before(&live[at], &live[at - 1]) {
+            *work = work.checked_sub(1)?;
             passed(&live[at - 1], &live[at]);
             live.swap(at - 1, at);
             at -= 1;
         }
     }
+    Some(())
 }
 
 #[cfg(test)]
@@ -842,11 +859,15 @@ mod tests {
             .collect();
         let before = edges_of(&[&comb]);
         let mut edges = before.clone();
+        let mut boundary = Boundary::default();
         assert_eq!(
-            Boundary::default().reduce(&mut edges, 0, FillRule::EvenOdd, None),
+            boundary.reduce(&mut edges, 0, FillRule::EvenOdd, None),
             FillRule::EvenOdd
         );
         assert_eq!(edges, before);
+        // Nor is there room taken for its crossings, half as many as its edges squared.
+        let room = boundary.turns.capacity();
+        assert!(room <= 2 * WORK * (edges.len() + SMALL), "room for {room}");
         let star = [[1.0, 1.0], [9.0, 9.0], [1.0, 9.0], [9.0, 1.0]];
         let mut edges = before.clone();
         edges.extend(edges_of(&[&star, &star]));
