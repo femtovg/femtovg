@@ -31,8 +31,8 @@ All notable changes to this project will be documented in this file.
   each filter draw they have in common, where each layer took three to five
   passes of its own. A layer's part of a texture is as large as what is drawn in
   it. An illustration of 499 passes takes 9 and draws in 110 ms instead of
-  1,210 ms on a Mali-G52. `WGPURenderer::set_shared_layer_budget` bounds the
-  texture memory drawn into at once, 16 MiB unless set.
+  1,210 ms on a Mali-G52. `WGPURenderer::set_shared_layer_budget` bounds how
+  much is drawn side by side at once, 16 MiB unless set.
 
 - Transient layer, filter, mask and shadow images are kept for the next frames
   instead of deleted at every flush: a frame like the one before reuses them

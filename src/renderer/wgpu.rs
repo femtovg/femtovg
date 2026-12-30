@@ -1142,8 +1142,9 @@ impl WGPURenderer {
         }
     }
 
-    /// Sets how many bytes of texture the layers, filters and shadows of a
-    /// frame may share, 16 MiB unless set.
+    /// Sets how many bytes of the layers, filters and shadows of a frame may
+    /// draw side by side at once, 16 MiB unless set. The textures that hold
+    /// them take up to about half as much again.
     ///
     /// Those that do not depend on each other draw side by side into shared
     /// textures, in one render pass where each would take one of its own. A

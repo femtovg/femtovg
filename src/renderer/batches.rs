@@ -18,8 +18,9 @@ use fnv::{FnvHashMap, FnvHashSet};
 use super::{Command, CommandType, Params, RenderTarget, ShaderType, Vertex};
 use crate::{BlendFactor, CompositeOperationState, ImageFilter, ImageId};
 
-/// The bytes of page texture the versions drawn together may take. More of
-/// them share a pass the larger it is, and all of it is live at once. Twice
+/// The bytes that the versions drawn together may take, not counting what
+/// their pages leave empty. More of them share a pass the larger it is, and
+/// all of it is live at once. Twice
 /// as much saved a Mali-G52 a few percent and an Apple A14 nothing.
 pub(crate) const PAGE_BUDGET: u64 = 16 << 20;
 
@@ -731,7 +732,8 @@ struct Packed {
     cells: Vec<u32>,
 }
 
-/// Places `nodes` on shelves, on one page or, past `max_size`, on several.
+/// Places `nodes` on one page or, past `max_size`, on several: the highest
+/// first, each as far up as what is above it lets it go.
 fn pack(nodes: &[u32], cells: &mut [Cell], max_size: u32) -> Vec<Packed> {
     let extent = |cells: &[Cell], node: u32| {
         let [left, top, right, bottom] = cells[node as usize].rect;
@@ -748,30 +750,50 @@ fn pack(nodes: &[u32], cells: &mut [Cell], max_size: u32) -> Vec<Packed> {
     }
     let width = step(widest.max((area as f64).sqrt() as u32));
     let mut pages: Vec<Packed> = Vec::new();
-    let (mut x, mut y, mut shelf) = (0, 0, 0);
+    // Where each stretch of the page's width starts, and how far down it is
+    // taken.
+    let mut taken: Vec<[u32; 2]> = Vec::new();
     for node in order {
         let [w, h] = extent(cells, node);
-        if x + w > width {
-            (x, y, shelf) = (0, y + shelf, 0);
-        }
-        if pages.is_empty() || y + h > max_size {
-            (x, y, shelf) = (0, 0, 0);
+        let mut place = highest_place(&taken, w, width);
+        if pages.is_empty() || place[1] + h > max_size {
+            taken = vec![[0, 0]];
+            place = [0, 0];
             pages.push(Packed {
                 size: [0, 0],
                 cells: Vec::new(),
             });
         }
         let page = pages.last_mut().expect("just pushed");
-        cells[node as usize].at = [x, y];
-        x += w;
-        shelf = shelf.max(h);
-        page.size = [page.size[0].max(x), page.size[1].max(y + shelf)];
+        let [x, y] = place;
+        cells[node as usize].at = place;
+        page.size = [page.size[0].max(x + w), page.size[1].max(y + h)];
         page.cells.push(node);
+
+        let first = taken.partition_point(|&[start, _]| start < x);
+        let past = taken.partition_point(|&[start, _]| start <= x + w);
+        let after = taken[past - 1][1];
+        let mut now = vec![[x, y + h]];
+        if x + w < width {
+            now.push([x + w, after]);
+        }
+        taken.splice(first..past, now);
     }
     for page in &mut pages {
         page.size = page.size.map(step);
     }
     pages
+}
+
+/// Where, at the start of a stretch, a box of width `w` goes the least far
+/// down.
+fn highest_place(taken: &[[u32; 2]], w: u32, width: u32) -> [u32; 2] {
+    let places = taken.iter().enumerate().filter(|(_, [x, _])| x + w <= width);
+    let depth = |(at, &[x, _]): (usize, &[u32; 2])| {
+        let under = taken[at..].iter().take_while(|[start, _]| *start < x + w);
+        [x, under.map(|&[_, y]| y).max().unwrap_or(0)]
+    };
+    places.map(depth).min_by_key(|&[_, y]| y).unwrap_or([0, 0])
 }
 
 /// How a draw reads an image pixel for pixel: at its own position, or that
