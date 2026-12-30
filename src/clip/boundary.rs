@@ -11,22 +11,40 @@
 use crate::FillRule;
 use std::cell::Cell;
 
-/// The fill rules under which a path's outline is known to hold no windings but 0 and one
-/// of 1 and -1. That is the outline's shape, the same wherever a transform puts it: it is
-/// told once a path, and a path that moves, turns or grows makes its masks for nothing more.
+/// Under each fill rule, the size in pixels at which a path's outline was last found to hold
+/// no windings but 0 and one of 1 and -1. A path that moves or shrinks makes its masks for
+/// nothing more. One that grows is flattened finer and shows crossings too small to tell
+/// before, so it is swept again at every quarter more: once in some thirty frames of a zoom.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Folds(Cell<[bool; 2]>);
+pub(crate) struct Folds(Cell<[[f32; 2]; 2]>);
 
 impl Folds {
-    pub(crate) fn known(&self, rule: FillRule) -> bool {
-        self.0.get()[usize::from(rule == FillRule::EvenOdd)]
+    fn known(&self, rule: FillRule, size: [f32; 2]) -> bool {
+        let found = self.0.get()[usize::from(rule == FillRule::EvenOdd)];
+        size[0] <= found[0] * 1.25 && size[1] <= found[1] * 1.25
     }
 
-    fn learn(&self, rule: FillRule) {
-        let mut known = self.0.get();
-        known[usize::from(rule == FillRule::EvenOdd)] = true;
-        self.0.set(known);
+    fn learn(&self, rule: FillRule, size: [f32; 2]) {
+        let mut found = self.0.get();
+        found[usize::from(rule == FillRule::EvenOdd)] = size;
+        self.0.set(found);
     }
+}
+
+/// The width and height of what `edges` span.
+fn size(edges: &[[f32; 4]]) -> [f32; 2] {
+    let none = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let [left, top, right, bottom] = edges
+        .iter()
+        .fold(none, |[left, top, right, bottom], &[x0, y0, x1, y1]| {
+            [
+                left.min(x0).min(x1),
+                top.min(y0).min(y1),
+                right.max(x0).max(x1),
+                bottom.max(y0).max(y1),
+            ]
+        });
+    [right - left, bottom - top]
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,7 +126,7 @@ fn live(edges: &[[f32; 4]], index: u32) -> Live {
 
 impl Boundary {
     /// Reduces `edges`, the closed outline from `first` on, each `[x0, y0, x1, y1]` and none
-    /// horizontal, unless its path's `folds` know it needs none. Returns the rule their sum
+    /// horizontal, unless its path's `folds` tell that it needs none. Returns the rule their sum
     /// folds by.
     pub(crate) fn reduce(
         &mut self,
@@ -117,7 +135,8 @@ impl Boundary {
         rule: FillRule,
         folds: Option<&Folds>,
     ) -> FillRule {
-        if folds.is_some_and(|folds| folds.known(rule)) {
+        let folds = folds.map(|folds| (folds, size(&edges[first..])));
+        if folds.is_some_and(|(folds, size)| folds.known(rule, size)) {
             return rule;
         }
         match self.sweep(&edges[first..], rule) {
@@ -128,8 +147,8 @@ impl Boundary {
                 FillRule::NonZero
             }
             Outline::Folds => {
-                if let Some(folds) = folds {
-                    folds.learn(rule);
+                if let Some((folds, size)) = folds {
+                    folds.learn(rule, size);
                 }
                 rule
             }
@@ -653,7 +672,10 @@ mod tests {
             FillRule::EvenOdd
         );
         assert_eq!(edges, ring);
-        assert!(folds.known(FillRule::EvenOdd) && !folds.known(FillRule::NonZero));
+        let asked = size(&ring);
+        assert!(folds.known(FillRule::EvenOdd, asked) && !folds.known(FillRule::NonZero, asked));
+        let grown = [asked[0], asked[1] * 1.3];
+        assert!(!folds.known(FillRule::EvenOdd, grown), "taller by more than a quarter");
 
         let mut edges = edges_of(&[&outer, &inner]);
         let folds = Folds::default();
@@ -666,14 +688,81 @@ mod tests {
             edges_of(&[&outer]).len(),
             "only the outer circle bounds the fill"
         );
-        assert!(!folds.known(FillRule::NonZero));
+        assert!(!folds.known(FillRule::NonZero, [1.0; 2]));
         assert_exact([34, 34], &[&outer, &inner], 1.0, "circles wound alike");
 
         let mut path = crate::Path::new();
         path.rect(0.0, 0.0, 8.0, 8.0);
-        path.folds.learn(FillRule::NonZero);
+        path.folds.learn(FillRule::NonZero, [8.0; 2]);
         path.rect(2.0, 2.0, 8.0, 8.0);
-        assert!(!path.folds.known(FillRule::NonZero), "another outline");
+        assert!(!path.folds.known(FillRule::NonZero, [8.0; 2]), "another outline");
+    }
+
+    /// What a path's mask is does not depend on the sizes it was drawn at before: a path
+    /// drawn from a speck up, and one drawn at sizes in any order, come out as a new one
+    /// does, but for crossings no wider than its flattening and a quarter's growth hide.
+    #[test]
+    fn masks_do_not_depend_on_the_sizes_drawn_before() {
+        let mut state: u64 = 0x1234_5678_9abc_def1;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mask = |path: &crate::Path, scale: f32, rule: FillRule, folds: &Folds| {
+            let to_mask = crate::Transform2D([scale, 0.0, 0.0, scale, 1.0, 1.0]);
+            let mut edges = Vec::new();
+            crate::path::outline_edges(path.verbs(), &to_mask, 0.25, 0.01, |a, b| {
+                let [x0, y0, x1, y1] = [a[0], a[1], b[0], b[1]].map(|v| (v * SUBPIXELS).round() / SUBPIXELS);
+                if y0 != y1 {
+                    edges.push([x0, y0, x1, y1]);
+                }
+            });
+            let rule = Boundary::default().reduce(&mut edges, 0, rule, Some(folds));
+            let mut coverage = Coverage::new(44, 44);
+            for &[x0, y0, x1, y1] in &edges {
+                coverage.edge([x0, y0], [x1, y1]);
+            }
+            let mut mask = vec![0; 44 * 44];
+            coverage.resolve(rule, &mut mask);
+            mask
+        };
+        let mut reswept = 0;
+        for case in 0..150 {
+            let mut path = crate::Path::new();
+            let mut point = || 1.0 + next() * 39.0;
+            path.move_to(point(), point());
+            for _ in 0..2 + case % 3 {
+                path.bezier_to(point(), point(), point(), point(), point(), point());
+            }
+            path.close();
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let kept = Folds::default();
+                let sizes = [0.0005, 0.02, 0.02 + next() * 0.9, 0.02 + next() * 0.9, 1.0];
+                for scale in sizes {
+                    let speck = kept.known(rule, [1e-3; 2]);
+                    let (drawn, new) = (
+                        mask(&path, scale, rule, &kept),
+                        mask(&path, scale, rule, &Folds::default()),
+                    );
+                    reswept += usize::from(speck && drawn != mask(&path, scale, rule, &learnt(rule)));
+                    let off = drawn.iter().zip(&new).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    assert!(off <= 8, "case {case}, {rule:?}, {scale} after {sizes:?}: {off}");
+                }
+            }
+        }
+        assert!(
+            reswept > 20,
+            "{reswept} masks of paths told to fold when smaller needed reducing"
+        );
+    }
+
+    /// Of an outline told to fold at any size.
+    fn learnt(rule: FillRule) -> Folds {
+        let folds = Folds::default();
+        folds.learn(rule, [f32::INFINITY; 2]);
+        folds
     }
 
     /// Outlines side by side are each swept alone, and one that a horizontal edge joins across
