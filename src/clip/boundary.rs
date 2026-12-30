@@ -161,12 +161,18 @@ pub(crate) struct Boundary {
     out: Vec<[f32; 4]>,
 }
 
-/// The most edges looked at, or put in order, for each edge of the outline: past it the outline is left
+/// The most edges looked at for each edge of the outline: past it the outline is left
 /// as it is, folded by its mean winding.
 const WORK: usize = 64;
 
-/// As many edges more: a knot of few edges crosses itself more often than their number tells.
-const SMALL: usize = 256;
+/// The edges that a small outline may put in order past that: all of a knot's strokes cross.
+const KNOT: usize = 1 << 14;
+
+/// What a sweep may still do.
+struct Work {
+    looks: usize,
+    swaps: usize,
+}
 
 /// What a sweep finds an outline to be.
 enum Outline {
@@ -245,7 +251,10 @@ impl Boundary {
             to = [x1, y1];
         }
         runs.sort_unstable_by(|a, b| a.left.total_cmp(&b.left));
-        let mut work = WORK * (outline.len() + SMALL);
+        let mut work = Work {
+            looks: WORK * outline.len(),
+            swaps: WORK * outline.len() + KNOT,
+        };
         let mut swept = self.sweep_parts(outline, &runs, rule, true, &mut work);
         if swept.is_none() {
             // Two parts that only add up to closed ones: a horizontal edge joins them.
@@ -268,7 +277,7 @@ impl Boundary {
         runs: &[Run],
         rule: FillRule,
         split: bool,
-        work: &mut usize,
+        work: &mut Work,
     ) -> Option<[i32; 2]> {
         self.out.clear();
         let mut windings = [0; 2];
@@ -295,7 +304,7 @@ impl Boundary {
         part: &[Run],
         rule: FillRule,
         [lowest, highest]: &mut [i32; 2],
-        work: &mut usize,
+        work: &mut Work,
     ) -> Option<()> {
         let Self {
             order,
@@ -356,10 +365,10 @@ impl Boundary {
                 settled = false;
             }
             bottom = starting.map_or(bottom, |edge| bottom.min(edge.y));
-            if *work < live.len() {
+            if work.looks < live.len() {
                 return None;
             }
-            *work -= live.len();
+            work.looks -= live.len();
             if settled || live.is_empty() {
                 top = bottom;
                 continue;
@@ -371,14 +380,14 @@ impl Boundary {
             // order at its bottom crosses it in between.
             insert(
                 live,
-                work,
+                &mut work.swaps,
                 |a, b| (a.ends[0], a.ends[1]) < (b.ends[0], b.ends[1]),
                 |_, _| {},
             )?;
             turns.clear();
             insert(
                 live,
-                work,
+                &mut work.swaps,
                 |a, b| a.ends[1] < b.ends[1],
                 |a, b| {
                     let gaps = [b.ends[0] - a.ends[0], a.ends[1] - b.ends[1]];
@@ -389,10 +398,10 @@ impl Boundary {
                 turns.retain(|&y| y > top && y < bottom);
                 turns.sort_unstable_by(f32::total_cmp);
                 turns.dedup();
-                if *work < turns.len() * live.len() {
+                if work.looks < turns.len() * live.len() {
                     return None;
                 }
-                *work -= turns.len() * live.len();
+                work.looks -= turns.len() * live.len();
             }
             let mut from = top;
             for turn in 0..=turns.len() {
@@ -402,7 +411,7 @@ impl Boundary {
                     for edge in live.iter_mut() {
                         edge.ends[0] = edge.at(middle);
                     }
-                    insert(live, work, |a, b| a.ends[0] < b.ends[0], |_, _| {})?;
+                    insert(live, &mut work.swaps, |a, b| a.ends[0] < b.ends[0], |_, _| {})?;
                 }
                 let mut winding = 0;
                 for edge in live.iter_mut() {
@@ -430,17 +439,17 @@ impl Boundary {
 }
 
 /// Sorts what is nearly in order, telling `passed` each pair taken out of it. `None` once
-/// `work` is used up: strokes that all cross are as many pairs as their number squared.
+/// `swaps` is used up: strokes that all cross are as many pairs as their number squared.
 fn insert(
     live: &mut [Live],
-    work: &mut usize,
+    swaps: &mut usize,
     before: impl Fn(&Live, &Live) -> bool,
     mut passed: impl FnMut(&Live, &Live),
 ) -> Option<()> {
     for i in 1..live.len() {
         let mut at = i;
         while at > 0 && before(&live[at], &live[at - 1]) {
-            *work = work.checked_sub(1)?;
+            *swaps = swaps.checked_sub(1)?;
             passed(&live[at - 1], &live[at]);
             live.swap(at - 1, at);
             at -= 1;
@@ -867,7 +876,7 @@ mod tests {
         assert_eq!(edges, before);
         // Nor is there room taken for its crossings, half as many as its edges squared.
         let room = boundary.turns.capacity();
-        assert!(room <= 2 * WORK * (edges.len() + SMALL), "room for {room}");
+        assert!(room <= 2 * (WORK * edges.len() + KNOT), "room for {room}");
         let star = [[1.0, 1.0], [9.0, 9.0], [1.0, 9.0], [9.0, 1.0]];
         let mut edges = before.clone();
         edges.extend(edges_of(&[&star, &star]));
