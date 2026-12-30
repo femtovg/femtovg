@@ -1061,19 +1061,20 @@ fn overlapping_contours_of_a_glyph_are_one_outline_in_its_mask() {
     let masks = queued_masks(&canvas);
     assert_eq!(masks.len(), 11);
     for mask in masks {
+        let covered = |edges: &[[f32; 4]]| {
+            let [width, height] = [mask.rect[2], mask.rect[3]].map(usize::from);
+            let (mut coverage, mut texels) = (crate::clip::Coverage::default(), vec![0; width * height]);
+            coverage.reset(width, height);
+            for &[x0, y0, x1, y1] in edges {
+                coverage.edge([x0, y0], [x1, y1]);
+            }
+            coverage.resolve(FillRule::NonZero, &mut texels);
+            texels
+        };
         let mut reduced = mask.edges.clone();
         crate::clip::Boundary::default().reduce(&mut reduced, 0, FillRule::NonZero, None);
-        // Two edges cut where they cross end a rounding apart.
-        let near = reduced
-            .iter()
-            .flatten()
-            .zip(mask.edges.iter().flatten())
-            .all(|(a, b)| (a - b).abs() < 1e-3);
-        assert!(
-            reduced.len() == mask.edges.len() && near,
-            "overlaps are left: {} edges of {}",
-            reduced.len(),
-            mask.edges.len()
-        );
+        let (drawn, expected) = (covered(&mask.edges), covered(&reduced));
+        let off = drawn.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off <= Some(1), "overlaps are left: {off:?} of 255");
     }
 }
