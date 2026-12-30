@@ -265,3 +265,53 @@ fn slivers_under_both_rules(others: usize) {
         "{others} others: drawn and rasterized masks differ by {worst}/255"
     );
 }
+
+/// A sliver that turns back under itself: two bars in one row of pixels, wound against each
+/// other, that cover 0.6 of it between them. The sum of the outline's edges is nothing there;
+/// the sum of those that bound the fill is what they cover (#431).
+#[test]
+fn bars_wound_against_each_other_in_a_pixel_cover_their_area() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    // Alone on the CPU, and drawn in a pass among thirty more.
+    for others in [0, 30] {
+        let draw = |canvas: &mut Canvas<WGPURenderer>, _: usize| {
+            for i in 0..others {
+                let mut path = Path::new();
+                path.rect(200.0 + 12.0 * i as f32, 150.3, 0.4, 60.0);
+                canvas.fill_path(&path, &Paint::color(Color::black()));
+            }
+            let mut path = Path::new();
+            path.move_to(30.0, 40.1);
+            for [x, y] in [
+                [90.0, 40.1],
+                [90.0, 40.4],
+                [30.0, 40.4],
+                [30.0, 40.9],
+                [90.0, 40.9],
+                [90.0, 40.6],
+                [30.0, 40.6],
+            ] {
+                path.line_to(x, y);
+            }
+            path.close();
+            canvas.fill_path(&path, &Paint::color(Color::black()));
+        };
+        for cpu in [false, true] {
+            let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+            renderer.set_cpu_coverage_masks(cpu);
+            renderer.set_draw_fill_masks(true);
+            let frame = render_frames_on(&device, &queue, W, H, Color::white(), renderer, 1, draw)
+                .0
+                .remove(0);
+            for x in 31..89 {
+                let ink = 255 - frame[(40 * W as usize + x) * 4];
+                assert!(
+                    ink.abs_diff(153) <= 2,
+                    "{others} others, cpu {cpu}, x {x}: {ink} of 153"
+                );
+            }
+        }
+    }
+}

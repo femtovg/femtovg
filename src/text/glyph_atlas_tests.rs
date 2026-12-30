@@ -1049,3 +1049,31 @@ fn a_color_glyph_texture_keeps_no_list_of_its_glyphs() {
         }
     }
 }
+
+/// A variable font draws a letter as strokes that overlap, wound alike: in its mask's edges
+/// they are one outline, whose windings are 0 and 1 (#431).
+#[cfg(not(feature = "swash"))]
+#[test]
+fn overlapping_contours_of_a_glyph_are_one_outline_in_its_mask() {
+    let (mut canvas, font) = canvas();
+    let paint = Paint::color(Color::black()).with_font_size(24.0);
+    canvas.fill_glyph_run(font, &[], glyphs("AKRQkrtf&@%"), &paint).unwrap();
+    let masks = queued_masks(&canvas);
+    assert_eq!(masks.len(), 11);
+    for mask in masks {
+        let mut reduced = mask.edges.clone();
+        crate::clip::Boundary::default().reduce(&mut reduced, 0, FillRule::NonZero, None);
+        // Two edges cut where they cross end a rounding apart.
+        let near = reduced
+            .iter()
+            .flatten()
+            .zip(mask.edges.iter().flatten())
+            .all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(
+            reduced.len() == mask.edges.len() && near,
+            "overlaps are left: {} edges of {}",
+            reduced.len(),
+            mask.edges.len()
+        );
+    }
+}
