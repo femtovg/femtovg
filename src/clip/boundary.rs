@@ -56,6 +56,8 @@ impl Live {
 pub(crate) struct Boundary {
     /// The edges by their tops: the top as an ordered integer above the edge's place.
     order: Vec<u64>,
+    /// The edges by their left ends, likewise.
+    across: Vec<u64>,
     live: Vec<Live>,
     turns: Vec<f32>,
     out: Vec<[f32; 4]>,
@@ -71,8 +73,16 @@ enum Outline {
     Folds,
     /// They are not: its boundary is what was left of it.
     Bounded,
-    /// Its edges cross too often to go through them all.
-    TooDense,
+    /// Its edges cross too often to go through them all, or do not close.
+    Unknown,
+}
+
+/// `value` as an integer that orders as it does, above the `index` of an edge.
+fn key(value: f32, index: u64) -> u64 {
+    // Floats order as their bits do, the negative ones backwards.
+    let bits = value.to_bits();
+    let ordered = if bits >> 31 == 0 { bits | 1 << 31 } else { !bits };
+    u64::from(ordered) << 32 | index
 }
 
 /// The edge at `index` from its top to its bottom.
@@ -123,28 +133,84 @@ impl Boundary {
                 }
                 rule
             }
-            Outline::TooDense => rule,
+            Outline::Unknown => rule,
         }
     }
 
-    /// Leaves the edges that bound what `outline` fills in `out`.
+    /// Leaves the edges that bound what `outline` fills in `out`. Where no edge spans an x and
+    /// those left of it go down as far as up, the outline is closed on either side, and each
+    /// is swept by itself: a line of text costs what its glyphs do, not every glyph's edges
+    /// at each glyph's points.
     fn sweep(&mut self, outline: &[[f32; 4]], rule: FillRule) -> Outline {
+        let mut across = std::mem::take(&mut self.across);
+        across.clear();
+        across.extend((0u64..).zip(outline).map(|(at, edge)| key(edge[0].min(edge[2]), at)));
+        across.sort_unstable();
+        let mut work = WORK * outline.len();
+        let mut swept = self.sweep_parts(outline, &across, rule, true, &mut work);
+        if swept.is_none() {
+            // Two parts that only add up to closed ones: a horizontal edge joins them.
+            swept = self.sweep_parts(outline, &across, rule, false, &mut work);
+        }
+        self.across = across;
+        match swept {
+            Some([lowest, highest]) if highest - lowest <= 1 => Outline::Folds,
+            Some(_) => Outline::Bounded,
+            None => Outline::Unknown,
+        }
+    }
+
+    /// Sweeps the parts of `outline`, its edges `across` by their left ends, or all of it as
+    /// one. Returns the least and the greatest winding; `None` if a part does not close or
+    /// `work` is used up.
+    fn sweep_parts(
+        &mut self,
+        outline: &[[f32; 4]],
+        across: &[u64],
+        rule: FillRule,
+        split: bool,
+        work: &mut usize,
+    ) -> Option<[i32; 2]> {
+        self.out.clear();
+        let mut windings = [0; 2];
+        let (mut from, mut right, mut fall) = (0, f32::NEG_INFINITY, 0.0);
+        for (at, &key) in across.iter().enumerate() {
+            let [x0, y0, x1, y1] = outline[key as u32 as usize];
+            if split && fall == 0.0 && x0.min(x1) > right && at > from {
+                self.sweep_part(outline, &across[from..at], rule, &mut windings, work)?;
+                from = at;
+            }
+            right = right.max(x0.max(x1));
+            // Exact: each y is taken off again by the edge that goes on from it.
+            fall += f64::from(y1) - f64::from(y0);
+        }
+        self.sweep_part(outline, &across[from..], rule, &mut windings, work)?;
+        Some(windings)
+    }
+
+    /// Sweeps the edges of `outline` that `part` names, a closed outline of their own, and
+    /// widens the range of `windings` by theirs. `None` if they do not close at some height, or
+    /// once `work` is used up.
+    fn sweep_part(
+        &mut self,
+        outline: &[[f32; 4]],
+        part: &[u64],
+        rule: FillRule,
+        [lowest, highest]: &mut [i32; 2],
+        work: &mut usize,
+    ) -> Option<()> {
         self.order.clear();
         self.live.clear();
-        self.out.clear();
-        self.order.extend(outline.iter().zip(0u64..).map(|(edge, index)| {
-            // Floats order as their bits do, the negative ones backwards.
-            let bits = edge[1].min(edge[3]).to_bits();
-            let top = if bits >> 31 == 0 { bits | 1 << 31 } else { !bits };
-            u64::from(top) << 32 | index
+        self.order.extend(part.iter().map(|&key_across| {
+            let index = key_across as u32;
+            let edge = outline[index as usize];
+            key(edge[1].min(edge[3]), u64::from(index))
         }));
         self.order.sort_unstable();
         let fill = |winding: i32| match rule {
             FillRule::NonZero => i32::from(winding != 0),
             FillRule::EvenOdd => winding & 1,
         };
-        let mut work = WORK * outline.len();
-        let (mut lowest, mut highest) = (0, 0);
         let mut starting = self.order.iter().map(|&key| live(outline, key as u32)).peekable();
         while let Some(mut top) = starting.peek().map(|edge| edge.y) {
             // Down to where no edge is left.
@@ -180,10 +246,10 @@ impl Boundary {
                 if self.live.is_empty() {
                     break;
                 }
-                if work < self.live.len() {
-                    return Outline::TooDense;
+                if *work < self.live.len() {
+                    return None;
                 }
-                work -= self.live.len();
+                *work -= self.live.len();
                 let (mut crossed, mut before) = (false, f32::NEG_INFINITY);
                 for edge in &mut self.live {
                     edge.ends = [
@@ -221,10 +287,10 @@ impl Boundary {
                 turns.retain(|&y| y > top && y < bottom);
                 turns.sort_unstable_by(f32::total_cmp);
                 turns.dedup();
-                if work < turns.len() * self.live.len() {
-                    return Outline::TooDense;
+                if *work < turns.len() * self.live.len() {
+                    return None;
                 }
-                work -= turns.len() * self.live.len();
+                *work -= turns.len() * self.live.len();
                 let mut from = top;
                 for turn in 0..=self.turns.len() {
                     let to = self.turns.get(turn).copied().unwrap_or(bottom);
@@ -240,24 +306,23 @@ impl Boundary {
                         let filled = fill(winding);
                         winding += edge.down;
                         let step = fill(winding) - filled;
-                        lowest = lowest.min(winding);
-                        highest = highest.max(winding);
+                        *lowest = winding.min(*lowest);
+                        *highest = winding.max(*highest);
                         if step != edge.step {
                             emit(&mut self.out, outline, edge, from);
                             edge.step = step;
                             edge.since = from;
                         }
                     }
+                    if winding != 0 {
+                        return None;
+                    }
                     from = to;
                 }
                 top = bottom;
             }
         }
-        if highest - lowest <= 1 {
-            Outline::Folds
-        } else {
-            Outline::Bounded
-        }
+        Some(())
     }
 }
 
@@ -609,6 +674,29 @@ mod tests {
         path.folds.learn(FillRule::NonZero);
         path.rect(2.0, 2.0, 8.0, 8.0);
         assert!(!path.folds.known(FillRule::NonZero), "another outline");
+    }
+
+    /// Outlines side by side are each swept alone, and one that a horizontal edge joins across
+    /// an x no other edge spans is not taken for two - not even where what lies left of there
+    /// goes down as far as up, at other heights.
+    #[test]
+    fn parts_side_by_side_are_told_from_one_outline() {
+        let square = |x: f32| [[x, 2.0], [x + 3.3, 2.0], [x + 3.3, 9.5], [x, 9.5]];
+        let (a, b, c) = (square(1.2), square(6.4), square(6.4));
+        assert_exact([20, 12], &[&a, &b, &c], 1.0, "a square beside two on one another");
+        let bracket: Vec<[f32; 2]> = [
+            [2.0, 1.0],
+            [2.0, 3.0],
+            [9.0, 3.0],
+            [9.0, 7.0],
+            [2.0, 7.0],
+            [2.0, 5.0],
+            [12.0, 5.0],
+            [12.0, 1.0],
+        ]
+        .to_vec();
+        assert_exact([16, 12], &[&bracket], 1.0, "a bracket");
+        assert_exact([16, 12], &[&bracket, &bracket], 1.0, "a bracket twice");
     }
 
     /// Edges after those of another outline, and an outline that crosses itself too often
