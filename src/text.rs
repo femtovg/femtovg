@@ -997,9 +997,13 @@ impl GlyphAtlas {
                         masks.edge(from, to);
                     });
                 }
-                // Triangles that overlap and contours that do leave only the outline of their union.
-                let folds = (mode != RenderMode::Stroke).then_some(&path.folds);
-                let fill_rule = boundary.reduce(&mut masks.edges, first, FillRule::NonZero, folds);
+                // A stroke's triangles overlap many deep: sweeping them costs more than the few
+                // levels it would mend.
+                let fill_rule = if mode == RenderMode::Stroke {
+                    FillRule::NonZero
+                } else {
+                    boundary.reduce(&mut masks.edges, first, FillRule::NonZero, Some(&path.folds))
+                };
                 // The whole cell is written, its margin too: a texture that started over
                 // still holds what was there before.
                 masks.cells.push(CoverageCell {
