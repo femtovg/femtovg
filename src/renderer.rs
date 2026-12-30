@@ -153,7 +153,7 @@ impl CoverageMasks {
         scratch.reset(width, height);
         let (first, count) = cell.edges;
         for &[x0, y0, x1, y1] in &self.edges[first as usize..(first + count) as usize] {
-            scratch.loose_edge([x0, y0], [x1, y1]);
+            scratch.edge([x0, y0], [x1, y1]);
         }
         mask.clear();
         mask.resize(width * height, 0);

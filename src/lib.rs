@@ -470,6 +470,8 @@ pub struct Canvas<T: Renderer> {
     clip_masks: ClipMasks,
     // The coverage masks of thin fills.
     fill_masks: FillMasks,
+    // What reducing the outlines of glyphs reuses.
+    boundary: clip::Boundary,
     // The scissor and clip shape the last draw met, as the boxes they make.
     last_clip_boxes: Option<ClipBoxes>,
     // Whether the last draw carried a clip shape: the shader variant the
@@ -560,6 +562,7 @@ where
             stale_clip_stores: HashSet::new(),
             clip_masks: ClipMasks::default(),
             fill_masks: FillMasks::default(),
+            boundary: Default::default(),
             last_clip_boxes: None,
             shape_carried: false,
         };
@@ -607,6 +610,7 @@ where
             stale_clip_stores: HashSet::new(),
             clip_masks: ClipMasks::default(),
             fill_masks: FillMasks::default(),
+            boundary: Default::default(),
             last_clip_boxes: None,
             shape_carried: false,
         };

@@ -1,0 +1,637 @@
+//! An outline's edges reduced to those that bound what its fill rule fills.
+//!
+//! Folding a pixel's mean winding is exact wherever the pixel holds only windings 0 and
+//! `±1`. An outline whose contours cross, nest the same way round or lie apart wound
+//! against each other holds others (#431). Swept top to bottom, each edge is given, over
+//! the heights where its neighbours keep their order, what the fill changes by across it:
+//! 1, -1 or nothing. At every height those add up to nothing whatever order the edges are
+//! found in, so a misjudged tie moves a boundary by the tie's width and never leaks along
+//! a row.
+
+use crate::FillRule;
+use std::cell::Cell;
+
+/// The fill rules under which a path's outline is known to hold no windings but 0 and one
+/// of 1 and -1. That is the outline's shape, the same wherever a transform puts it: it is
+/// told once a path, and a path that moves, turns or grows makes its masks for nothing more.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Folds(Cell<[bool; 2]>);
+
+impl Folds {
+    pub(crate) fn known(&self, rule: FillRule) -> bool {
+        self.0.get()[usize::from(rule == FillRule::EvenOdd)]
+    }
+
+    fn learn(&self, rule: FillRule) {
+        let mut known = self.0.get();
+        known[usize::from(rule == FillRule::EvenOdd)] = true;
+        self.0.set(known);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Live {
+    x: f32,
+    y: f32,
+    bottom: f32,
+    slope: f32,
+    down: i32,
+    /// Its place among the outline's edges.
+    index: u32,
+    /// What the fill changes by across it since `since`.
+    step: i32,
+    since: f32,
+    /// Its x at the two ends of the band being ordered.
+    ends: [f32; 2],
+}
+
+impl Live {
+    fn at(&self, y: f32) -> f32 {
+        self.x + (y - self.y) * self.slope
+    }
+}
+
+/// What reducing outlines reuses from one to the next.
+#[derive(Default, Debug)]
+pub(crate) struct Boundary {
+    /// The edges by their tops: the top as an ordered integer above the edge's place.
+    order: Vec<u64>,
+    live: Vec<Live>,
+    turns: Vec<f32>,
+    out: Vec<[f32; 4]>,
+}
+
+/// The most edges looked at for each edge of the outline: past it the outline is left
+/// as it is, folded by its mean winding.
+const WORK: usize = 64;
+
+/// What a sweep finds an outline to be.
+enum Outline {
+    /// Its windings are 0 and one of 1 and -1.
+    Folds,
+    /// They are not: its boundary is what was left of it.
+    Bounded,
+    /// Its edges cross too often to go through them all.
+    TooDense,
+}
+
+/// The edge at `index` from its top to its bottom.
+fn live(edges: &[[f32; 4]], index: u32) -> Live {
+    let [x0, y0, x1, y1] = edges[index as usize];
+    let (down, x, y, end, bottom) = if y0 < y1 {
+        (1, x0, y0, x1, y1)
+    } else {
+        (-1, x1, y1, x0, y0)
+    };
+    Live {
+        x,
+        y,
+        bottom,
+        slope: (end - x) / (bottom - y),
+        down,
+        index,
+        step: 0,
+        since: y,
+        ends: [x; 2],
+    }
+}
+
+impl Boundary {
+    /// Reduces `edges`, the closed outline from `first` on, each `[x0, y0, x1, y1]` and none
+    /// horizontal, unless its path's `folds` know it needs none. Returns the rule their sum
+    /// folds by.
+    pub(crate) fn reduce(
+        &mut self,
+        edges: &mut Vec<[f32; 4]>,
+        first: usize,
+        rule: FillRule,
+        folds: Option<&Folds>,
+    ) -> FillRule {
+        if folds.is_some_and(|folds| folds.known(rule)) {
+            return rule;
+        }
+        match self.sweep(&edges[first..], rule) {
+            Outline::Bounded => {
+                edges.truncate(first);
+                edges.append(&mut self.out);
+                // The windings left are 0 and 1.
+                FillRule::NonZero
+            }
+            Outline::Folds => {
+                if let Some(folds) = folds {
+                    folds.learn(rule);
+                }
+                rule
+            }
+            Outline::TooDense => rule,
+        }
+    }
+
+    /// Leaves the edges that bound what `outline` fills in `out`.
+    fn sweep(&mut self, outline: &[[f32; 4]], rule: FillRule) -> Outline {
+        self.order.clear();
+        self.live.clear();
+        self.out.clear();
+        self.order.extend(outline.iter().zip(0u64..).map(|(edge, index)| {
+            // Floats order as their bits do, the negative ones backwards.
+            let bits = edge[1].min(edge[3]).to_bits();
+            let top = if bits >> 31 == 0 { bits | 1 << 31 } else { !bits };
+            u64::from(top) << 32 | index
+        }));
+        self.order.sort_unstable();
+        let fill = |winding: i32| match rule {
+            FillRule::NonZero => i32::from(winding != 0),
+            FillRule::EvenOdd => winding & 1,
+        };
+        let mut work = WORK * outline.len();
+        let (mut lowest, mut highest) = (0, 0);
+        let mut starting = self.order.iter().map(|&key| live(outline, key as u32)).peekable();
+        while let Some(mut top) = starting.peek().map(|edge| edge.y) {
+            // Down to where no edge is left.
+            loop {
+                // An edge that ends here hands its place to one that carries it on;
+                // others leave, and those that start here join.
+                let mut changed = false;
+                let mut kept = 0;
+                for i in 0..self.live.len() {
+                    let mut edge = self.live[i];
+                    if edge.bottom <= top {
+                        emit(&mut self.out, outline, &edge, edge.bottom);
+                        match starting.next_if(|on| on.y == top && on.x == edge.ends[1] && on.down == edge.down) {
+                            Some(on) => edge = Live { step: edge.step, ..on },
+                            None => {
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    self.live[kept] = edge;
+                    kept += 1;
+                }
+                self.live.truncate(kept);
+                while let Some(edge) = starting.next_if(|edge| edge.y <= top) {
+                    self.live.push(edge);
+                    changed = true;
+                }
+                let mut bottom = starting.peek().map_or(f32::INFINITY, |edge| edge.y);
+                for edge in &self.live {
+                    bottom = bottom.min(edge.bottom);
+                }
+                if self.live.is_empty() {
+                    break;
+                }
+                if work < self.live.len() {
+                    return Outline::TooDense;
+                }
+                work -= self.live.len();
+                let (mut crossed, mut before) = (false, f32::NEG_INFINITY);
+                for edge in &mut self.live {
+                    edge.ends = [
+                        edge.ends[1],
+                        if edge.bottom == bottom {
+                            end(outline, edge)
+                        } else {
+                            edge.at(bottom)
+                        },
+                    ];
+                    crossed |= edge.ends[1] < before;
+                    before = edge.ends[1];
+                }
+                if !(changed || crossed) {
+                    top = bottom;
+                    continue;
+                }
+                // In order at the band's top; an edge that must pass another to be in
+                // order at its bottom crosses it in between.
+                insert(
+                    &mut self.live,
+                    |a, b| (a.ends[0], a.ends[1]) < (b.ends[0], b.ends[1]),
+                    |_, _| {},
+                );
+                self.turns.clear();
+                let turns = &mut self.turns;
+                insert(
+                    &mut self.live,
+                    |a, b| a.ends[1] < b.ends[1],
+                    |a, b| {
+                        let gaps = [b.ends[0] - a.ends[0], a.ends[1] - b.ends[1]];
+                        turns.push(top + (bottom - top) * (gaps[0] / (gaps[0] + gaps[1])));
+                    },
+                );
+                turns.retain(|&y| y > top && y < bottom);
+                turns.sort_unstable_by(f32::total_cmp);
+                turns.dedup();
+                if work < turns.len() * self.live.len() {
+                    return Outline::TooDense;
+                }
+                work -= turns.len() * self.live.len();
+                let mut from = top;
+                for turn in 0..=self.turns.len() {
+                    let to = self.turns.get(turn).copied().unwrap_or(bottom);
+                    if !self.turns.is_empty() {
+                        let middle = 0.5 * (from + to);
+                        for edge in &mut self.live {
+                            edge.ends[0] = edge.at(middle);
+                        }
+                        insert(&mut self.live, |a, b| a.ends[0] < b.ends[0], |_, _| {});
+                    }
+                    let mut winding = 0;
+                    for edge in &mut self.live {
+                        let filled = fill(winding);
+                        winding += edge.down;
+                        let step = fill(winding) - filled;
+                        lowest = lowest.min(winding);
+                        highest = highest.max(winding);
+                        if step != edge.step {
+                            emit(&mut self.out, outline, edge, from);
+                            edge.step = step;
+                            edge.since = from;
+                        }
+                    }
+                    from = to;
+                }
+                top = bottom;
+            }
+        }
+        if highest - lowest <= 1 {
+            Outline::Folds
+        } else {
+            Outline::Bounded
+        }
+    }
+}
+
+/// The edge's x at its bottom, as the outline has it.
+fn end(edges: &[[f32; 4]], edge: &Live) -> f32 {
+    let [x0, _, x1, _] = edges[edge.index as usize];
+    if edge.down > 0 {
+        x1
+    } else {
+        x0
+    }
+}
+
+/// Sorts what is nearly in order, telling `passed` each pair taken out of it.
+fn insert(live: &mut [Live], before: impl Fn(&Live, &Live) -> bool, mut passed: impl FnMut(&Live, &Live)) {
+    for i in 1..live.len() {
+        let mut at = i;
+        while at > 0 && before(&live[at], &live[at - 1]) {
+            passed(&live[at - 1], &live[at]);
+            live.swap(at - 1, at);
+            at -= 1;
+        }
+    }
+}
+
+/// Adds the run of an edge from where its step last changed down to `to`.
+fn emit(out: &mut Vec<[f32; 4]>, edges: &[[f32; 4]], edge: &Live, to: f32) {
+    if edge.step == 0 || to <= edge.since {
+        return;
+    }
+    let whole = edge.since == edge.y && to == edge.bottom;
+    let run = if whole {
+        let [x0, y0, x1, y1] = edges[edge.index as usize];
+        if y0 < y1 {
+            [x0, y0, x1, y1]
+        } else {
+            [x1, y1, x0, y0]
+        }
+    } else {
+        [edge.at(edge.since), edge.since, edge.at(to), to]
+    };
+    let [x0, y0, x1, y1] = run;
+    out.push(if edge.step > 0 { run } else { [x1, y1, x0, y0] });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::{coverage::SUBPIXELS, Coverage};
+
+    fn edges_of(contours: &[&[[f32; 2]]]) -> Vec<[f32; 4]> {
+        let mut edges = Vec::new();
+        for contour in contours {
+            let ends = contour.iter().zip(contour.iter().cycle().skip(1));
+            edges.extend(
+                ends.map(|(a, b)| [a[0], a[1], b[0], b[1]])
+                    .filter(|edge| edge[1] != edge[3]),
+            );
+        }
+        edges
+    }
+
+    /// The outline's mask as clips and thin fills make it.
+    fn rasterized(size: [usize; 2], contours: &[&[[f32; 2]]], rule: FillRule) -> Vec<u8> {
+        let mut edges = edges_of(contours);
+        let rule = Boundary::default().reduce(&mut edges, 0, rule, None);
+        let mut coverage = Coverage::new(size[0], size[1]);
+        for &[x0, y0, x1, y1] in &edges {
+            coverage.edge([x0, y0], [x1, y1]);
+        }
+        let mut mask = vec![0; size[0] * size[1]];
+        coverage.resolve(rule, &mut mask);
+        mask
+    }
+
+    /// The share of each pixel of a `size` mask that `contours` cover by
+    /// `rule`, measured apart from the rasterizer: along the middle of 256
+    /// lines a pixel, where the edges cross each line and which spans
+    /// between those crossings the rule fills.
+    fn scanned(size: [usize; 2], contours: &[&[[f32; 2]]], rule: FillRule) -> Vec<f64> {
+        const LINES: usize = 256;
+        let [width, height] = size;
+        let mut shares = vec![0.0; width * height];
+        let mut crossings: Vec<(f64, f64)> = Vec::new();
+        for line in 0..height * LINES {
+            let y = (line as f64 + 0.5) / LINES as f64;
+            crossings.clear();
+            for contour in contours {
+                for (index, a) in contour.iter().enumerate() {
+                    let b = contour[(index + 1) % contour.len()];
+                    let (a, b) = ([f64::from(a[0]), f64::from(a[1])], [f64::from(b[0]), f64::from(b[1])]);
+                    let (upper, lower, down) = if a[1] < b[1] { (a, b, 1.0) } else { (b, a, -1.0) };
+                    if upper[1] <= y && y < lower[1] {
+                        let x = upper[0] + (y - upper[1]) * (lower[0] - upper[0]) / (lower[1] - upper[1]);
+                        crossings.push((x, down));
+                    }
+                }
+            }
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding: f64 = 0.0;
+            let row = line / LINES;
+            for pair in crossings.windows(2) {
+                winding += pair[0].1;
+                let filled = match rule {
+                    FillRule::NonZero => winding != 0.0,
+                    FillRule::EvenOdd => winding.abs() % 2.0 == 1.0,
+                };
+                if !filled {
+                    continue;
+                }
+                let (from, to) = (pair[0].0.max(0.0), pair[1].0.min(width as f64));
+                let mut x = from;
+                while x < to {
+                    let cell = x.floor() as usize;
+                    let end = to.min(cell as f64 + 1.0);
+                    shares[row * width + cell] += (end - x) / LINES as f64;
+                    x = end;
+                }
+            }
+        }
+        shares
+    }
+
+    /// Asserts every pixel of `contours`' mask is within `levels` of 255 of
+    /// the share `scanned` measures, under both rules, and returns the worst.
+    fn assert_exact(size: [usize; 2], contours: &[&[[f32; 2]]], levels: f64, what: &str) -> f64 {
+        let mut worst: f64 = 0.0;
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let mask = rasterized(size, contours, rule);
+            let shares = scanned(size, contours, rule);
+            for (index, (&got, &share)) in mask.iter().zip(&shares).enumerate() {
+                let off = (f64::from(got) - share * 255.0).abs();
+                worst = worst.max(off);
+                assert!(
+                    off <= levels,
+                    "{what}, {rule:?}, pixel ({}, {}): {got} for {:.1}",
+                    index % size[0],
+                    index / size[0],
+                    share * 255.0
+                );
+            }
+        }
+        worst
+    }
+
+    /// The repro of #431: an even-odd pentagram at 1.25x, whose inner
+    /// vertices hold windings 0, 1 and 2 in one pixel. Folding the mean
+    /// made pixel (148, 93) 155/255 where the area is 95.
+    #[test]
+    fn a_pentagram_covers_its_area_where_its_edges_cross() {
+        let star: Vec<[f32; 2]> = [
+            [100.0, 15.0],
+            [150.0, 175.0],
+            [20.0, 75.0],
+            [180.0, 75.0],
+            [50.0, 175.0],
+        ]
+        .iter()
+        .map(|p| [p[0] * 1.25, p[1] * 1.25])
+        .collect();
+        let worst = assert_exact([256, 256], &[&star], 1.0, "pentagram at 1.25x");
+        assert!(worst > 0.0);
+        let mask = rasterized([256, 256], &[&star], FillRule::EvenOdd);
+        let share = scanned([256, 256], &[&star], FillRule::EvenOdd)[93 * 256 + 148];
+        assert!((f64::from(mask[93 * 256 + 148]) - share * 255.0).abs() <= 1.0);
+        assert!((share * 255.0 - 95.0).abs() < 1.0, "{}", share * 255.0);
+    }
+
+    /// Bars 0.8 px wide crossed in one path, the second wound against the
+    /// first (windings -1, 0 and 1 meet) or with it (0, 1 and 2), at angles
+    /// and offsets that put the crossing anywhere in its pixel; and a
+    /// contour drawn twice, whose edge is a step of two.
+    #[test]
+    fn crossed_and_doubled_edges_cover_their_area() {
+        for step in 0..24 {
+            let (offset, turn) = (step as f32 * 0.137, step as f32 * 0.31);
+            let (sin, cos) = turn.sin_cos();
+            let bar = |length: f32, along: f32| -> Vec<[f32; 2]> {
+                [[-length, -0.4], [length, -0.4], [length, 0.4], [-length, 0.4]]
+                    .iter()
+                    .map(|&[x, y]| {
+                        let (x, y) = (x * along.cos() - y * along.sin(), x * along.sin() + y * along.cos());
+                        [8.0 + offset + x * cos - y * sin, 8.3 + offset * 0.7 + x * sin + y * cos]
+                    })
+                    .collect()
+            };
+            let first = bar(6.0, 0.0);
+            let second = bar(6.0, 1.1);
+            let against: Vec<[f32; 2]> = second.iter().rev().copied().collect();
+            assert_exact(
+                [20, 20],
+                &[&first, &second],
+                1.0,
+                &format!("bars wound alike, step {step}"),
+            );
+            assert_exact(
+                [20, 20],
+                &[&first, &against],
+                1.0,
+                &format!("bars wound apart, step {step}"),
+            );
+            assert_exact([20, 20], &[&first, &first], 1.0, &format!("a bar twice, step {step}"));
+        }
+    }
+
+    /// Random self-crossing polygons of a few points, from fixed seeds:
+    /// every pixel within a level of its area under both rules.
+    #[test]
+    fn random_self_crossing_polygons_cover_their_area() {
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        // FEMTOVG_FUZZ_CASES runs more than the 300 CI runs.
+        let cases = std::env::var("FEMTOVG_FUZZ_CASES")
+            .ok()
+            .and_then(|cases| cases.parse().ok())
+            .unwrap_or(300);
+        for case in 0..cases {
+            let points = 3 + (next() * 8.0) as usize;
+            let scale = if case % 3 == 0 { 3.0 } else { 14.0 };
+            let polygon: Vec<[f32; 2]> = (0..points)
+                .map(|_| {
+                    let [x, y] = [1.0 + next() * scale, 1.0 + next() * scale];
+                    [(x * SUBPIXELS).round() / SUBPIXELS, (y * SUBPIXELS).round() / SUBPIXELS]
+                })
+                .collect();
+            assert_exact([16, 16], &[&polygon], 1.0, &format!("case {case}: {polygon:?}"));
+        }
+    }
+
+    /// Random outlines of other kinds, from fixed seeds: smooth closed
+    /// curves of many points, thin sinuous ones, staircases of horizontal and
+    /// vertical edges, several contours either way round, and points on a
+    /// coarse grid so that they coincide.
+    #[test]
+    fn random_curves_stairs_and_contours_cover_their_area() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let quantize = |v: f32| (v * SUBPIXELS).round() / SUBPIXELS;
+        let cases = std::env::var("FEMTOVG_FUZZ_CASES")
+            .ok()
+            .and_then(|cases| cases.parse().ok())
+            .unwrap_or(300);
+        for case in 0..cases {
+            let mut contours: Vec<Vec<[f32; 2]>> = Vec::new();
+            let kinds = 1 + (next() * 3.0) as usize;
+            for _ in 0..kinds {
+                let kind = (next() * 4.0) as usize;
+                let (cx, cy) = (3.0 + next() * 10.0, 3.0 + next() * 10.0);
+                let way = if next() < 0.5 { 1.0 } else { -1.0 };
+                let contour: Vec<[f32; 2]> = match kind {
+                    // A smooth closed curve, its radius wobbling.
+                    0 | 1 => {
+                        let points = 24 + (next() * 72.0) as usize;
+                        let (radius, wobble, lobes) = (
+                            1.0 + next() * 6.0,
+                            next() * if kind == 1 { 0.9 } else { 0.4 },
+                            1 + (next() * 5.0) as usize,
+                        );
+                        let phase = next() * 6.28;
+                        (0..points)
+                            .map(|index| {
+                                let angle = way * index as f32 * std::f32::consts::TAU / points as f32;
+                                let r = radius * (1.0 + wobble * (lobes as f32 * angle + phase).sin());
+                                [quantize(cx + r * angle.cos()), quantize(cy + 0.7 * r * angle.sin())]
+                            })
+                            .collect()
+                    }
+                    // A staircase of horizontal and vertical edges.
+                    2 => {
+                        let steps = 2 + (next() * 6.0) as usize;
+                        let mut points = Vec::new();
+                        let (mut x, mut y) = (cx - 3.0, cy - 3.0);
+                        for _ in 0..steps {
+                            x = quantize(x + 0.3 + next() * 1.2);
+                            points.push([x, y]);
+                            y = quantize(y + 0.3 + next() * 1.2);
+                            points.push([x, y]);
+                        }
+                        points.push([quantize(cx - 3.0), y]);
+                        if way < 0.0 {
+                            points.reverse();
+                        }
+                        points
+                    }
+                    // Points on a grid of quarter pixels.
+                    _ => (0..3 + (next() * 7.0) as usize)
+                        .map(|_| [(1.0 + next() * 14.0) * 4.0, (1.0 + next() * 14.0) * 4.0])
+                        .map(|[x, y]: [f32; 2]| [x.round() / 4.0, y.round() / 4.0])
+                        .collect(),
+                };
+                contours.push(contour);
+            }
+            let refs: Vec<&[[f32; 2]]> = contours.iter().map(Vec::as_slice).collect();
+            assert_exact([16, 16], &refs, 1.0, &format!("case {case}: {contours:?}"));
+        }
+    }
+
+    /// A ring, whose hole is wound against it, folds as it is: its edges are left alone,
+    /// and its path is asked once under each rule until it changes. Two circles wound
+    /// alike do not: the inner one bounds nothing under the nonzero rule.
+    #[test]
+    fn an_outline_that_folds_is_left_alone_and_told_once() {
+        let circle = |radius: f32, turn: f32| -> Vec<[f32; 2]> {
+            (0..64)
+                .map(|index| {
+                    let angle = turn * index as f32 * std::f32::consts::TAU / 64.0;
+                    [16.3 + radius * angle.cos(), 16.6 + radius * angle.sin()]
+                })
+                .collect()
+        };
+        let (outer, hole, inner) = (circle(12.0, 1.0), circle(11.4, -1.0), circle(11.4, 1.0));
+        let mut boundary = Boundary::default();
+        let folds = Folds::default();
+        let ring = edges_of(&[&outer, &hole]);
+        let mut edges = ring.clone();
+        assert_eq!(
+            boundary.reduce(&mut edges, 0, FillRule::EvenOdd, Some(&folds)),
+            FillRule::EvenOdd
+        );
+        assert_eq!(edges, ring);
+        assert!(folds.known(FillRule::EvenOdd) && !folds.known(FillRule::NonZero));
+
+        let mut edges = edges_of(&[&outer, &inner]);
+        let folds = Folds::default();
+        assert_eq!(
+            boundary.reduce(&mut edges, 0, FillRule::NonZero, Some(&folds)),
+            FillRule::NonZero
+        );
+        assert_eq!(
+            edges.len(),
+            edges_of(&[&outer]).len(),
+            "only the outer circle bounds the fill"
+        );
+        assert!(!folds.known(FillRule::NonZero));
+        assert_exact([34, 34], &[&outer, &inner], 1.0, "circles wound alike");
+
+        let mut path = crate::Path::new();
+        path.rect(0.0, 0.0, 8.0, 8.0);
+        path.folds.learn(FillRule::NonZero);
+        path.rect(2.0, 2.0, 8.0, 8.0);
+        assert!(!path.folds.known(FillRule::NonZero), "another outline");
+    }
+
+    /// Edges after those of another outline, and an outline that crosses itself too often
+    /// to sweep, are left as they were.
+    #[test]
+    fn a_dense_outline_and_the_edges_before_one_are_left_as_they_are() {
+        let comb: Vec<[f32; 2]> = (0..400)
+            .flat_map(|i| [[i as f32 * 0.1, 0.0], [40.0 - i as f32 * 0.1, 30.0]])
+            .collect();
+        let before = edges_of(&[&comb]);
+        let mut edges = before.clone();
+        assert_eq!(
+            Boundary::default().reduce(&mut edges, 0, FillRule::EvenOdd, None),
+            FillRule::EvenOdd
+        );
+        assert_eq!(edges, before);
+        let star = [[1.0, 1.0], [9.0, 9.0], [1.0, 9.0], [9.0, 1.0]];
+        let mut edges = before.clone();
+        edges.extend(edges_of(&[&star, &star]));
+        assert_eq!(
+            Boundary::default().reduce(&mut edges, before.len(), FillRule::NonZero, None),
+            FillRule::NonZero
+        );
+        assert_eq!(edges[..before.len()], before);
+    }
+}

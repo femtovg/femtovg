@@ -14,6 +14,7 @@ use std::{
 };
 
 use super::coverage::{self, Coverage, SUBPIXELS};
+use super::{Boundary, Folds};
 use crate::{
     renderer::{CoverageCell, CoverageMasks},
     FillRule, ImageId,
@@ -182,6 +183,32 @@ fn subpixel(v: f32) -> i32 {
     (v * SUBPIXELS).round().clamp(-1e9, 1e9) as i32
 }
 
+/// Reads one child off a key's words: its fill rule, and each contour's edges in turn, as
+/// points in pixels from the mask's corner.
+fn child(words: &mut impl Iterator<Item = i32>, mut edge: impl FnMut([f32; 2], [f32; 2])) -> Option<FillRule> {
+    let (rule, contours) = (words.next()?, words.next()?);
+    for _ in 0..contours {
+        let points = words.next()?;
+        let mut point = || Some([words.next()? as f32 / SUBPIXELS, words.next()? as f32 / SUBPIXELS]);
+        if points == 0 {
+            continue;
+        }
+        let start = point()?;
+        let mut from = start;
+        for _ in 1..points {
+            let to = point()?;
+            edge(from, to);
+            from = to;
+        }
+        edge(from, start);
+    }
+    Some(if rule == 0 {
+        FillRule::NonZero
+    } else {
+        FillRule::EvenOdd
+    })
+}
+
 impl MaskKey {
     pub(crate) fn size(&self) -> [usize; 2] {
         [self.size[0] as usize, self.size[1] as usize]
@@ -194,86 +221,76 @@ impl MaskKey {
     }
 
     /// Rasterizes the outline the key was made of: each child's coverage
-    /// under its rule, added up to the children's union.
-    pub(crate) fn rasterize(&self, coverage: &mut Coverage) -> Vec<u8> {
+    /// under its rule, added up to the children's union. `folds` are what is
+    /// known of the children's paths.
+    pub(crate) fn rasterize<'a>(&self, coverage: &mut Coverage, folds: impl IntoIterator<Item = &'a Folds>) -> Vec<u8> {
         let [width, height] = self.size();
         let mut mask = vec![0; width * height];
-        self.rasterize_onto(coverage, &mut mask);
+        self.rasterize_onto(coverage, &mut mask, folds);
         mask
     }
 
     /// Rasterizes the outline into `mask`, which it resizes to the key's.
-    pub(crate) fn rasterize_into(&self, coverage: &mut Coverage, mask: &mut Vec<u8>) {
+    pub(crate) fn rasterize_into(&self, coverage: &mut Coverage, mask: &mut Vec<u8>, folds: &Folds) {
         let [width, height] = self.size();
         // Zeroed as a slice, which is a memset, and grown only past its length.
         mask.truncate(width * height);
         mask.fill(0);
         mask.resize(width * height, 0);
-        self.rasterize_onto(coverage, mask);
+        self.rasterize_onto(coverage, mask, [folds]);
     }
 
     /// Adds the outline to `masks` as the mask of the texels at `at`, for a renderer that
     /// draws it: the edges are the ones [`Self::rasterize`] sums. `false`, adding nothing,
     /// for an outline of several children, whose union one fill rule does not fold.
-    pub(crate) fn draw(&self, masks: &mut CoverageMasks, at: [u32; 2]) -> bool {
-        let mut words = self.outline.iter().copied();
-        let (rule, contours) = (words.next().unwrap_or(0), words.next().unwrap_or(0));
+    pub(crate) fn draw(
+        &self,
+        masks: &mut CoverageMasks,
+        at: [u32; 2],
+        boundary: &mut Boundary,
+        folds: Option<&Folds>,
+    ) -> bool {
         let first = masks.edges.len();
-        for _ in 0..contours {
-            let points = words.next().unwrap_or(0);
-            let mut point = || Some([words.next()? as f32 / SUBPIXELS, words.next()? as f32 / SUBPIXELS]);
-            let Some(start) = point() else {
-                continue;
-            };
-            let mut from = start;
-            for _ in 1..points {
-                if let Some(to) = point() {
-                    masks.edge(from, to);
-                    from = to;
-                }
-            }
-            masks.edge(from, start);
-        }
+        let mut words = self.outline.iter().copied();
+        let Some(rule) = child(&mut words, |from, to| masks.edge(from, to)) else {
+            return false;
+        };
         if words.next().is_some() {
             masks.edges.truncate(first);
             return false;
         }
+        let fill_rule = boundary.reduce(&mut masks.edges, first, rule, folds);
         masks.cells.push(CoverageCell {
             rect: [at[0] as u16, at[1] as u16, self.size[0] as u16, self.size[1] as u16],
             edges: (first as u32, (masks.edges.len() - first) as u32),
-            fill_rule: if rule == 0 {
-                FillRule::NonZero
-            } else {
-                FillRule::EvenOdd
-            },
+            fill_rule,
         });
         true
     }
 
-    fn rasterize_onto(&self, coverage: &mut Coverage, mask: &mut [u8]) {
+    fn rasterize_onto<'a>(&self, coverage: &mut Coverage, mask: &mut [u8], folds: impl IntoIterator<Item = &'a Folds>) {
         let [width, height] = self.size();
         coverage.reset(width, height);
-        let mut contour = std::mem::take(&mut coverage.points);
+        let mut edges = std::mem::take(&mut coverage.outline);
+        let mut folds = folds.into_iter();
         let mut words = self.outline.iter().copied();
-        while let (Some(rule), Some(contours)) = (words.next(), words.next()) {
-            for _ in 0..contours {
-                let points = words.next().unwrap_or(0);
-                contour.clear();
-                for _ in 0..points {
-                    if let (Some(x), Some(y)) = (words.next(), words.next()) {
-                        contour.push([x as f32 / SUBPIXELS, y as f32 / SUBPIXELS]);
-                    }
+        loop {
+            edges.clear();
+            let rule = child(&mut words, |from, to| {
+                if from[1] != to[1] {
+                    edges.push([from[0], from[1], to[0], to[1]]);
                 }
-                coverage.contour(&contour);
-            }
-            let rule = if rule == 0 {
-                FillRule::NonZero
-            } else {
-                FillRule::EvenOdd
+            });
+            let Some(rule) = rule else {
+                break;
             };
+            let rule = coverage.boundary.reduce(&mut edges, 0, rule, folds.next());
+            for &[x0, y0, x1, y1] in &edges {
+                coverage.edge([x0, y0], [x1, y1]);
+            }
             coverage.resolve(rule, mask);
         }
-        coverage.points = contour;
+        coverage.outline = edges;
     }
 }
 
@@ -587,7 +604,7 @@ mod tests {
         outside.child(FillRule::NonZero, std::iter::once(square(-90.0, 10.0, 50.0)));
         let rect = outside.rect(within);
         assert_eq!(rect, [0, 0, 1, 1]);
-        assert_eq!(outside.key(rect, None).rasterize(&mut Coverage::default()), [0]);
+        assert_eq!(outside.key(rect, None).rasterize(&mut Coverage::default(), []), [0]);
         assert_eq!(MaskOutline::default().rect(within), [0, 0, 1, 1], "no outline at all");
     }
 
@@ -606,7 +623,7 @@ mod tests {
         );
         let rect = outline.rect([0, 0, 100, 100]);
         assert_eq!(rect, [1, 1, 11, 11]);
-        let mask = outline.key(rect, None).rasterize(&mut Coverage::default());
+        let mask = outline.key(rect, None).rasterize(&mut Coverage::default(), []);
         let row = |y: usize| &mask[(y - 1) * 10..][..10];
         assert_eq!(row(1), [0; 10], "the border");
         assert_eq!(row(3), [0, 255, 255, 255, 255, 255, 255, 255, 255, 0]);
@@ -630,7 +647,7 @@ mod tests {
         let mut outline = MaskOutline::default();
         outline.child(FillRule::NonZero, std::iter::once(square(1.25, 1.0, 8.0)));
         let key = outline.key(outline.rect([0, 0, 100, 100]), None);
-        let pixels = key.rasterize(&mut Coverage::default());
+        let pixels = key.rasterize(&mut Coverage::default(), []);
         let mask = masks.keep(key, image, pixels);
         masks.remember(vec![1, 2, 3], &mask, [4, 5]);
         drop(mask);
@@ -672,7 +689,7 @@ mod tests {
         let mut keep = |masks: &mut ClipMasks, x: f32| {
             let key = key_of(x);
             let dropped = masks.make_room(key.size())?;
-            let pixels = key.rasterize(&mut Coverage::default());
+            let pixels = key.rasterize(&mut Coverage::default(), []);
             let image = masks.spare_image(key.size()).unwrap_or_else(&mut new_image);
             Some((masks.keep(key, image, pixels), dropped))
         };

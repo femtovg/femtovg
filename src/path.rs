@@ -117,6 +117,8 @@ pub struct Path {
     dist_tol: f32,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) cache: RefCell<Option<(CacheKey, PathCache)>>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) folds: crate::clip::Folds,
 }
 
 impl Path {
@@ -892,6 +894,7 @@ impl Path {
         self.verbs.extend_from_slice(verbs);
         self.coords.extend_from_slice(coords);
         *self.cache.get_mut() = None;
+        self.folds = Default::default();
     }
 }
 

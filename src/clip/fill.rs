@@ -8,6 +8,7 @@
 //! same for small paths (`RasterPathAtlas`, at most 256 of them a flush).
 
 use super::mask::{MaskKey, WordMap};
+use super::Folds;
 use crate::{path::OutlineWidth, renderer::CoverageMasks, text::Atlas, ImageId};
 
 /// Whether a fill is thin: its mean width - twice its area over its
@@ -192,7 +193,7 @@ impl FillMasks {
     /// Every mask the atlas holds, to be drawn again: into the image of an atlas that grew.
     pub(crate) fn draw_again(&mut self) {
         for (key, &at) in &self.masks {
-            key.draw(&mut self.pending, at);
+            key.draw(&mut self.pending, at, &mut self.coverage.boundary, None);
         }
     }
 
@@ -311,13 +312,13 @@ impl FillMasks {
     }
 
     /// Keeps the mask of `key` at `at`: rasterized here, or left to the renderer to draw.
-    pub(crate) fn make(&mut self, key: MaskKey, at: [u32; 2]) {
-        if self.drawn && key.draw(&mut self.pending, at) {
+    pub(crate) fn make(&mut self, key: MaskKey, at: [u32; 2], folds: &Folds) {
+        if self.drawn && key.draw(&mut self.pending, at, &mut self.coverage.boundary, Some(folds)) {
             self.masks.insert(key, at);
             return;
         }
         let mut pixels = std::mem::take(&mut self.scratch);
-        key.rasterize_into(&mut self.coverage, &mut pixels);
+        key.rasterize_into(&mut self.coverage, &mut pixels, folds);
         self.keep(key, at, &pixels);
         self.scratch = pixels;
     }

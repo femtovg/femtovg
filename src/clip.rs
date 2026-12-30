@@ -7,12 +7,12 @@ use super::*;
 use crate::path::PathCache;
 use rgb::FromSlice;
 
+mod boundary;
 mod coverage;
-mod crossings;
 mod fill;
 mod mask;
-mod nesting;
 mod shape;
+pub(crate) use boundary::{Boundary, Folds};
 pub(crate) use coverage::Coverage;
 pub(crate) use fill::{is_thin, FillMasks, THIN_FILL_SPAN};
 use fill::{PlacedMask, Placement};
@@ -468,7 +468,8 @@ where
                 for image in dropped {
                     self.images.remove(&mut self.renderer, image);
                 }
-                let mut pixels = key.rasterize(&mut self.clip_masks.coverage);
+                let folds = paths.iter().map(|(path, _)| &path.folds);
+                let mut pixels = key.rasterize(&mut self.clip_masks.coverage, folds);
                 if let (Some((parent, _)), Some((_, offset))) = (&parent, inside) {
                     parent.cut(&mut pixels, key.size(), offset);
                 }
@@ -548,7 +549,7 @@ where
         let r = mask::pixel_rect([b.minx, b.miny, b.maxx, b.maxy], within);
         let size = [(r[2] - r[0]) as usize, (r[3] - r[1]) as usize];
         if mask.is_none() && self.fill_masks.may_make(size) {
-            mask = self.fill_mask(path_cache, fill_rule, within);
+            mask = self.fill_mask(&path.folds, path_cache, fill_rule, within);
             if let Some(mask) = mask {
                 self.fill_masks.remember(request.clone(), mask);
             }
@@ -598,7 +599,13 @@ where
     /// made where the atlas has room for it. The atlas is made once a mask
     /// has its place, as large as the mask needs: a first thin fill that is
     /// refused, or larger than the first atlas, makes none to no purpose.
-    fn fill_mask(&mut self, path_cache: &mut PathCache, fill_rule: FillRule, within: [i32; 4]) -> Option<PlacedMask> {
+    fn fill_mask(
+        &mut self,
+        folds: &Folds,
+        path_cache: &mut PathCache,
+        fill_rule: FillRule,
+        within: [i32; 4],
+    ) -> Option<PlacedMask> {
         // The fill's own outline: flattened again 64 times finer, as a
         // clip's is, the corpus's thin fills came only 0.7 % nearer.
         let mut outline = MaskOutline::default();
@@ -645,7 +652,7 @@ where
             self.fill_masks.fail();
             return None;
         }
-        self.fill_masks.make(key, atlas);
+        self.fill_masks.make(key, atlas, folds);
         Some(PlacedMask {
             atlas,
             rect,

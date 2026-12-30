@@ -979,6 +979,7 @@ impl GlyphAtlas {
                     padding as f32 + line_width_offset + rendered_bearing_y,
                 ]);
                 let (tess_tol, dist_tol) = (canvas.tess_tol, canvas.dist_tol);
+                let mut boundary = std::mem::take(&mut canvas.boundary);
                 let masks = canvas.coverage_masks(dst_image_id);
                 let first = masks.edges.len();
                 if mode == RenderMode::Stroke {
@@ -996,13 +997,17 @@ impl GlyphAtlas {
                         masks.edge(from, to);
                     });
                 }
+                // Triangles that overlap and contours that do leave only the outline of their union.
+                let folds = (mode != RenderMode::Stroke).then_some(&path.folds);
+                let fill_rule = boundary.reduce(&mut masks.edges, first, FillRule::NonZero, folds);
                 // The whole cell is written, its margin too: a texture that started over
                 // still holds what was there before.
                 masks.cells.push(CoverageCell {
                     rect: [dst_x as u16, dst_y as u16, width as u16, height as u16],
                     edges: (first as u32, (masks.edges.len() - first) as u32),
-                    fill_rule: FillRule::NonZero,
+                    fill_rule,
                 });
+                canvas.boundary = boundary;
             }
             #[cfg(feature = "image-loading")]
             GlyphRendering::RenderAsImage(image_buffer) => {
