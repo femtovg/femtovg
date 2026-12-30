@@ -26,13 +26,14 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- On wgpu, layers, filters and shadows that do not depend on each other draw side
-  by side in shared textures: one render pass for all their contents, and one for
-  each filter draw they have in common, where each layer took three to five
-  passes of its own. A layer's part of a texture is as large as what is drawn in
-  it. An illustration of 499 passes takes 9 and draws in 110 ms instead of
-  1,210 ms on a Mali-G52. `WGPURenderer::set_shared_layer_budget` bounds how
-  much is drawn side by side at once, 16 MiB unless set.
+- On wgpu, layers, filters and shadows that do not depend on each other draw
+  side by side in shared textures: one render pass for all their contents, and
+  one for each filter draw they have in common, where each layer took three to
+  five passes of its own. A layer's part of a texture is as large as what is
+  drawn in it. An illustration at 1080p takes 17 passes instead of 679, and
+  draws in 112 ms instead of 1,200 ms on a Mali-G52.
+  `WGPURenderer::set_shared_layer_budget` bounds how much is drawn side by side
+  at once, 16 MiB unless set.
 
 - Transient layer, filter, mask and shadow images are kept for the next frames
   instead of deleted at every flush: a frame like the one before reuses them
