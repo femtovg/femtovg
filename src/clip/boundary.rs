@@ -47,15 +47,30 @@ fn size(edges: &[[f32; 4]]) -> [f32; 2] {
     [right - left, bottom - top]
 }
 
+/// Edges `first..end` of an outline that go on from one another one way, down or up.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    first: u32,
+    end: u32,
+    /// 1 down, -1 up.
+    down: i32,
+    left: f32,
+    right: f32,
+}
+
+/// A run the sweep is on, at one of its edges.
 #[derive(Clone, Copy, Debug)]
 struct Live {
+    /// The edge from its top to its bottom.
     x: f32,
     y: f32,
+    end: f32,
     bottom: f32,
     slope: f32,
+    /// Its place in the outline, and that of the run's lowest.
+    place: u32,
+    last: u32,
     down: i32,
-    /// Its place among the outline's edges.
-    index: u32,
     /// What the fill changes by across it since `since`.
     step: i32,
     since: f32,
@@ -64,18 +79,83 @@ struct Live {
 }
 
 impl Live {
+    fn new(run: &Run, outline: &[[f32; 4]]) -> Self {
+        let (place, last) = if run.down > 0 {
+            (run.first, run.end - 1)
+        } else {
+            (run.end - 1, run.first)
+        };
+        let mut live = Self {
+            x: 0.0,
+            y: 0.0,
+            end: 0.0,
+            bottom: 0.0,
+            slope: 0.0,
+            place,
+            last,
+            down: run.down,
+            step: 0,
+            since: 0.0,
+            ends: [0.0; 2],
+        };
+        live.read(outline);
+        live
+    }
+
+    fn read(&mut self, outline: &[[f32; 4]]) {
+        let [x0, y0, x1, y1] = outline[self.place as usize];
+        [self.x, self.y, self.end, self.bottom] = if self.down > 0 {
+            [x0, y0, x1, y1]
+        } else {
+            [x1, y1, x0, y0]
+        };
+        self.slope = (self.end - self.x) / (self.bottom - self.y);
+        self.since = self.y;
+    }
+
+    /// Goes on to the run's next edge down, if there is one.
+    fn go_on(&mut self, outline: &[[f32; 4]]) -> bool {
+        let on = self.place != self.last;
+        if on {
+            self.place = self.place.wrapping_add_signed(self.down);
+            self.read(outline);
+        }
+        on
+    }
+
     fn at(&self, y: f32) -> f32 {
-        self.x + (y - self.y) * self.slope
+        if y == self.bottom {
+            self.end
+        } else {
+            self.x + (y - self.y) * self.slope
+        }
+    }
+
+    /// Whether `other`, right of it now, stays there for as long as both go on.
+    fn stays_left_of(&self, other: &Self) -> bool {
+        let bottom = self.bottom.min(other.bottom);
+        self.at(bottom) <= other.at(bottom)
+    }
+
+    /// Adds what it bounds of the fill from `since` to `to`.
+    fn emit(&self, to: f32, out: &mut Vec<[f32; 4]>) {
+        if self.step != 0 && to > self.since {
+            let (x0, x1) = (self.at(self.since), self.at(to));
+            out.push(if self.step > 0 {
+                [x0, self.since, x1, to]
+            } else {
+                [x1, to, x0, self.since]
+            });
+        }
     }
 }
 
 /// What reducing outlines reuses from one to the next.
 #[derive(Default, Debug)]
 pub(crate) struct Boundary {
-    /// The edges by their tops: the top as an ordered integer above the edge's place.
+    runs: Vec<Run>,
+    /// A part's runs by their tops: the top as an ordered integer above the run's place.
     order: Vec<u64>,
-    /// The edges by their left ends, likewise.
-    across: Vec<u64>,
     live: Vec<Live>,
     turns: Vec<f32>,
     out: Vec<[f32; 4]>,
@@ -95,33 +175,12 @@ enum Outline {
     Unknown,
 }
 
-/// `value` as an integer that orders as it does, above the `index` of an edge.
-fn key(value: f32, index: u64) -> u64 {
+/// `value` as an integer that orders as it does, above the `index` of a run.
+fn key(value: f32, index: u32) -> u64 {
     // Floats order as their bits do, the negative ones backwards.
     let bits = value.to_bits();
     let ordered = if bits >> 31 == 0 { bits | 1 << 31 } else { !bits };
-    u64::from(ordered) << 32 | index
-}
-
-/// The edge at `index` from its top to its bottom.
-fn live(edges: &[[f32; 4]], index: u32) -> Live {
-    let [x0, y0, x1, y1] = edges[index as usize];
-    let (down, x, y, end, bottom) = if y0 < y1 {
-        (1, x0, y0, x1, y1)
-    } else {
-        (-1, x1, y1, x0, y0)
-    };
-    Live {
-        x,
-        y,
-        bottom,
-        slope: (end - x) / (bottom - y),
-        down,
-        index,
-        step: 0,
-        since: y,
-        ends: [x; 2],
-    }
+    u64::from(ordered) << 32 | u64::from(index)
 }
 
 impl Boundary {
@@ -161,17 +220,35 @@ impl Boundary {
     /// is swept by itself: a line of text costs what its glyphs do, not every glyph's edges
     /// at each glyph's points.
     fn sweep(&mut self, outline: &[[f32; 4]], rule: FillRule) -> Outline {
-        let mut across = std::mem::take(&mut self.across);
-        across.clear();
-        across.extend((0u64..).zip(outline).map(|(at, edge)| key(edge[0].min(edge[2]), at)));
-        across.sort_unstable();
+        let mut runs = std::mem::take(&mut self.runs);
+        runs.clear();
+        let mut to = [f32::NAN; 2];
+        for (at, &[x0, y0, x1, y1]) in (0u32..).zip(outline) {
+            let down = if y0 < y1 { 1 } else { -1 };
+            match runs.last_mut() {
+                Some(run) if to == [x0, y0] && run.down == down => {
+                    run.end = at + 1;
+                    run.left = run.left.min(x1);
+                    run.right = run.right.max(x1);
+                }
+                _ => runs.push(Run {
+                    first: at,
+                    end: at + 1,
+                    down,
+                    left: x0.min(x1),
+                    right: x0.max(x1),
+                }),
+            }
+            to = [x1, y1];
+        }
+        runs.sort_unstable_by(|a, b| a.left.total_cmp(&b.left));
         let mut work = WORK * outline.len();
-        let mut swept = self.sweep_parts(outline, &across, rule, true, &mut work);
+        let mut swept = self.sweep_parts(outline, &runs, rule, true, &mut work);
         if swept.is_none() {
             // Two parts that only add up to closed ones: a horizontal edge joins them.
-            swept = self.sweep_parts(outline, &across, rule, false, &mut work);
+            swept = self.sweep_parts(outline, &runs, rule, false, &mut work);
         }
-        self.across = across;
+        self.runs = runs;
         match swept {
             Some([lowest, highest]) if highest - lowest <= 1 => Outline::Folds,
             Some(_) => Outline::Bounded,
@@ -179,13 +256,13 @@ impl Boundary {
         }
     }
 
-    /// Sweeps the parts of `outline`, its edges `across` by their left ends, or all of it as
-    /// one. Returns the least and the greatest winding; `None` if a part does not close or
-    /// `work` is used up.
+    /// Sweeps the parts of `outline`, its `runs` by their left ends, or all of it as one.
+    /// Returns the least and the greatest winding; `None` if a part does not close or `work`
+    /// is used up.
     fn sweep_parts(
         &mut self,
         outline: &[[f32; 4]],
-        across: &[u64],
+        runs: &[Run],
         rule: FillRule,
         split: bool,
         work: &mut usize,
@@ -193,165 +270,153 @@ impl Boundary {
         self.out.clear();
         let mut windings = [0; 2];
         let (mut from, mut right, mut fall) = (0, f32::NEG_INFINITY, 0.0);
-        for (at, &key) in across.iter().enumerate() {
-            let [x0, y0, x1, y1] = outline[key as u32 as usize];
-            if split && fall == 0.0 && x0.min(x1) > right && at > from {
-                self.sweep_part(outline, &across[from..at], rule, &mut windings, work)?;
+        for (at, run) in runs.iter().enumerate() {
+            if split && fall == 0.0 && run.left > right && at > from {
+                self.sweep_part(outline, &runs[from..at], rule, &mut windings, work)?;
                 from = at;
             }
-            right = right.max(x0.max(x1));
-            // Exact: each y is taken off again by the edge that goes on from it.
-            fall += f64::from(y1) - f64::from(y0);
+            right = right.max(run.right);
+            // Exact: each y is taken off again by the run that goes on from it.
+            fall += f64::from(outline[run.end as usize - 1][3]) - f64::from(outline[run.first as usize][1]);
         }
-        self.sweep_part(outline, &across[from..], rule, &mut windings, work)?;
+        self.sweep_part(outline, &runs[from..], rule, &mut windings, work)?;
         Some(windings)
     }
 
-    /// Sweeps the edges of `outline` that `part` names, a closed outline of their own, and
-    /// widens the range of `windings` by theirs. `None` if they do not close at some height, or
-    /// once `work` is used up.
+    /// Sweeps the edges of `outline` in the runs of `part`, a closed outline of their own, and
+    /// widens the range of `windings` by theirs. `None` if they do not close at some
+    /// height, or once `work` is used up.
     fn sweep_part(
         &mut self,
         outline: &[[f32; 4]],
-        part: &[u64],
+        part: &[Run],
         rule: FillRule,
         [lowest, highest]: &mut [i32; 2],
         work: &mut usize,
     ) -> Option<()> {
-        self.order.clear();
-        self.live.clear();
-        self.order.extend(part.iter().map(|&key_across| {
-            let index = key_across as u32;
-            let edge = outline[index as usize];
-            key(edge[1].min(edge[3]), u64::from(index))
+        let Self {
+            order,
+            live,
+            turns,
+            out,
+            ..
+        } = self;
+        order.clear();
+        live.clear();
+        order.extend((0u32..).zip(part).map(|(at, run)| {
+            let top = if run.down > 0 {
+                outline[run.first as usize][1]
+            } else {
+                outline[run.end as usize - 1][3]
+            };
+            key(top, at)
         }));
-        self.order.sort_unstable();
+        order.sort_unstable();
+        let start = |at: usize| order.get(at).map(|&key| Live::new(&part[key as u32 as usize], outline));
         let fill = |winding: i32| match rule {
             FillRule::NonZero => i32::from(winding != 0),
             FillRule::EvenOdd => winding & 1,
         };
-        let mut starting = self.order.iter().map(|&key| live(outline, key as u32)).peekable();
-        while let Some(mut top) = starting.peek().map(|edge| edge.y) {
-            // Down to where no edge is left.
-            loop {
-                // An edge that ends here hands its place to one that carries it on;
-                // others leave, and those that start here join.
-                let mut changed = false;
-                let mut kept = 0;
-                for i in 0..self.live.len() {
-                    let mut edge = self.live[i];
-                    if edge.bottom <= top {
-                        emit(&mut self.out, outline, &edge, edge.bottom);
-                        match starting.next_if(|on| on.y == top && on.x == edge.ends[1] && on.down == edge.down) {
-                            Some(on) => edge = Live { step: edge.step, ..on },
-                            None => {
-                                changed = true;
-                                continue;
-                            }
-                        }
+        let mut next = 0;
+        let mut starting = start(0);
+        let mut top = starting.map_or(f32::INFINITY, |edge| edge.y);
+        // Whether the live edges are in order and none passes the next before one of the two
+        // ends: where runs only go on, no more than the edges they go on to is looked at then.
+        let mut settled = false;
+        while top < f32::INFINITY {
+            // An edge that ends here gives way to its run's next; runs that end leave, and
+            // those that start here join.
+            let mut bottom = f32::INFINITY;
+            let mut at = 0;
+            while at < live.len() {
+                let edge = &mut live[at];
+                if edge.bottom <= top {
+                    edge.emit(edge.bottom, out);
+                    if !edge.go_on(outline) {
+                        // Out of order until they are put in order below.
+                        live.swap_remove(at);
+                        settled = false;
+                        continue;
                     }
-                    self.live[kept] = edge;
-                    kept += 1;
+                    settled = settled
+                        && (at == 0 || live[at - 1].stays_left_of(&live[at]))
+                        && (at + 1 == live.len() || live[at].stays_left_of(&live[at + 1]));
                 }
-                self.live.truncate(kept);
-                while let Some(edge) = starting.next_if(|edge| edge.y <= top) {
-                    self.live.push(edge);
-                    changed = true;
-                }
-                let mut bottom = starting.peek().map_or(f32::INFINITY, |edge| edge.y);
-                for edge in &self.live {
-                    bottom = bottom.min(edge.bottom);
-                }
-                if self.live.is_empty() {
-                    break;
-                }
-                if *work < self.live.len() {
-                    return None;
-                }
-                *work -= self.live.len();
-                let (mut crossed, mut before) = (false, f32::NEG_INFINITY);
-                for edge in &mut self.live {
-                    edge.ends = [
-                        edge.ends[1],
-                        if edge.bottom == bottom {
-                            end(outline, edge)
-                        } else {
-                            edge.at(bottom)
-                        },
-                    ];
-                    crossed |= edge.ends[1] < before;
-                    before = edge.ends[1];
-                }
-                if !(changed || crossed) {
-                    top = bottom;
-                    continue;
-                }
-                // In order at the band's top; an edge that must pass another to be in
-                // order at its bottom crosses it in between.
-                insert(
-                    &mut self.live,
-                    |a, b| (a.ends[0], a.ends[1]) < (b.ends[0], b.ends[1]),
-                    |_, _| {},
-                );
-                self.turns.clear();
-                let turns = &mut self.turns;
-                insert(
-                    &mut self.live,
-                    |a, b| a.ends[1] < b.ends[1],
-                    |a, b| {
-                        let gaps = [b.ends[0] - a.ends[0], a.ends[1] - b.ends[1]];
-                        turns.push(top + (bottom - top) * (gaps[0] / (gaps[0] + gaps[1])));
-                    },
-                );
+                bottom = bottom.min(live[at].bottom);
+                at += 1;
+            }
+            while let Some(edge) = starting.filter(|edge| edge.y == top) {
+                bottom = bottom.min(edge.bottom);
+                live.push(edge);
+                next += 1;
+                starting = start(next);
+                settled = false;
+            }
+            bottom = starting.map_or(bottom, |edge| bottom.min(edge.y));
+            if *work < live.len() {
+                return None;
+            }
+            *work -= live.len();
+            if settled || live.is_empty() {
+                top = bottom;
+                continue;
+            }
+            for edge in live.iter_mut() {
+                edge.ends = [edge.at(top), edge.at(bottom)];
+            }
+            // In order at the band's top; an edge that must pass another to be in
+            // order at its bottom crosses it in between.
+            insert(live, |a, b| (a.ends[0], a.ends[1]) < (b.ends[0], b.ends[1]), |_, _| {});
+            turns.clear();
+            insert(
+                live,
+                |a, b| a.ends[1] < b.ends[1],
+                |a, b| {
+                    let gaps = [b.ends[0] - a.ends[0], a.ends[1] - b.ends[1]];
+                    turns.push(top + (bottom - top) * (gaps[0] / (gaps[0] + gaps[1])));
+                },
+            );
+            if !turns.is_empty() {
                 turns.retain(|&y| y > top && y < bottom);
                 turns.sort_unstable_by(f32::total_cmp);
                 turns.dedup();
-                if *work < turns.len() * self.live.len() {
+                if *work < turns.len() * live.len() {
                     return None;
                 }
-                *work -= turns.len() * self.live.len();
-                let mut from = top;
-                for turn in 0..=self.turns.len() {
-                    let to = self.turns.get(turn).copied().unwrap_or(bottom);
-                    if !self.turns.is_empty() {
-                        let middle = 0.5 * (from + to);
-                        for edge in &mut self.live {
-                            edge.ends[0] = edge.at(middle);
-                        }
-                        insert(&mut self.live, |a, b| a.ends[0] < b.ends[0], |_, _| {});
-                    }
-                    let mut winding = 0;
-                    for edge in &mut self.live {
-                        let filled = fill(winding);
-                        winding += edge.down;
-                        let step = fill(winding) - filled;
-                        *lowest = winding.min(*lowest);
-                        *highest = winding.max(*highest);
-                        if step != edge.step {
-                            emit(&mut self.out, outline, edge, from);
-                            edge.step = step;
-                            edge.since = from;
-                        }
-                    }
-                    if winding != 0 {
-                        return None;
-                    }
-                    from = to;
-                }
-                top = bottom;
+                *work -= turns.len() * live.len();
             }
+            let mut from = top;
+            for turn in 0..=turns.len() {
+                let to = turns.get(turn).copied().unwrap_or(bottom);
+                if !turns.is_empty() {
+                    let middle = 0.5 * (from + to);
+                    for edge in live.iter_mut() {
+                        edge.ends[0] = edge.at(middle);
+                    }
+                    insert(live, |a, b| a.ends[0] < b.ends[0], |_, _| {});
+                }
+                let mut winding = 0;
+                for edge in live.iter_mut() {
+                    let filled = fill(winding);
+                    winding += edge.down;
+                    let step = fill(winding) - filled;
+                    *lowest = winding.min(*lowest);
+                    *highest = winding.max(*highest);
+                    if step != edge.step {
+                        edge.emit(from, out);
+                        edge.step = step;
+                        edge.since = from;
+                    }
+                }
+                if winding != 0 {
+                    return None;
+                }
+                from = to;
+            }
+            settled = live.windows(2).all(|two| two[0].stays_left_of(&two[1]));
+            top = bottom;
         }
         Some(())
-    }
-}
-
-/// The edge's x at its bottom, as the outline has it.
-fn end(edges: &[[f32; 4]], edge: &Live) -> f32 {
-    let [x0, _, x1, _] = edges[edge.index as usize];
-    if edge.down > 0 {
-        x1
-    } else {
-        x0
     }
 }
 
@@ -365,26 +430,6 @@ fn insert(live: &mut [Live], before: impl Fn(&Live, &Live) -> bool, mut passed: 
             at -= 1;
         }
     }
-}
-
-/// Adds the run of an edge from where its step last changed down to `to`.
-fn emit(out: &mut Vec<[f32; 4]>, edges: &[[f32; 4]], edge: &Live, to: f32) {
-    if edge.step == 0 || to <= edge.since {
-        return;
-    }
-    let whole = edge.since == edge.y && to == edge.bottom;
-    let run = if whole {
-        let [x0, y0, x1, y1] = edges[edge.index as usize];
-        if y0 < y1 {
-            [x0, y0, x1, y1]
-        } else {
-            [x1, y1, x0, y0]
-        }
-    } else {
-        [edge.at(edge.since), edge.since, edge.at(to), to]
-    };
-    let [x0, y0, x1, y1] = run;
-    out.push(if edge.step > 0 { run } else { [x1, y1, x0, y0] });
 }
 
 #[cfg(test)]
@@ -810,5 +855,23 @@ mod tests {
             FillRule::NonZero
         );
         assert_eq!(edges[..before.len()], before);
+    }
+
+    /// Many contours inside one another never cross, and still are too many to look at
+    /// wherever one of them has a point.
+    #[test]
+    fn a_deep_nest_of_contours_is_left_as_it_is() {
+        let ring = |i: usize| -> Vec<[f32; 2]> {
+            let points = (0..64).map(|at| (at as f32 + i as f32 / 400.0) * std::f32::consts::TAU / 64.0);
+            let radius = 50.0 + i as f32;
+            points
+                .map(|turn| [500.0 + radius * turn.cos(), 500.0 + radius * turn.sin()])
+                .collect()
+        };
+        let rings: Vec<_> = (0..400).map(ring).collect();
+        let before = edges_of(&rings.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let mut edges = before.clone();
+        Boundary::default().reduce(&mut edges, 0, FillRule::NonZero, None);
+        assert!(edges == before, "{} edges of {}", edges.len(), before.len());
     }
 }
