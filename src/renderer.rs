@@ -12,6 +12,8 @@ mod opengl;
 pub use opengl::OpenGl;
 
 #[cfg(feature = "wgpu")]
+mod batches;
+#[cfg(feature = "wgpu")]
 mod wgpu;
 #[cfg(feature = "wgpu")]
 pub use wgpu::{SubmissionSlicing, WGPUDeviceContext, WGPURenderOutput, WGPURenderer};
@@ -253,6 +255,25 @@ impl Command {
     #[cold]
     #[inline(never)]
     pub(crate) fn set_dither_origin(&mut self, origin: [f32; 2]) {
+        for params in self.paints_mut() {
+            params.dither_origin = origin;
+        }
+    }
+
+    /// Moves the dither origin of the command's paints, for a draw moved by
+    /// as much the other way.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn move_dither_origin(&mut self, by: [f32; 2]) {
+        for Params {
+            dither_origin: [x, y], ..
+        } in self.paints_mut()
+        {
+            *x += by[0];
+            *y += by[1];
+        }
+    }
+
+    fn paints_mut(&mut self) -> impl Iterator<Item = &mut Params> {
         let (first, second) = match &mut self.cmd_type {
             CommandType::ConvexFill { params } | CommandType::Stroke { params } | CommandType::Triangles { params } => {
                 (Some(params), None)
@@ -267,9 +288,7 @@ impl Command {
             | CommandType::StartBlur { .. }
             | CommandType::FinishBlur { .. } => (None, None),
         };
-        for params in first.into_iter().chain(second) {
-            params.dither_origin = origin;
-        }
+        first.into_iter().chain(second)
     }
 
     /// The fills a `FinishBlur` draws, in order, each under its composite
@@ -380,6 +399,16 @@ pub trait Renderer {
 
     /// Allocate a new image with the specified image info.
     fn alloc_image(&mut self, info: ImageInfo) -> Result<Self::Image, ErrorKind>;
+
+    /// Allocate an image for one frame's layers and filters. A renderer may put off making its
+    /// texture until something draws into it.
+    fn alloc_transient_image(&mut self, info: ImageInfo) -> Result<Self::Image, ErrorKind> {
+        self.alloc_image(info)
+    }
+
+    /// Takes the images whose contents nothing reads after the next [`render`](Self::render),
+    /// which may then draw what they would hold elsewhere.
+    fn set_frame_local_images(&mut self, _images: Vec<ImageId>) {}
 
     /// Allocate a new image already holding `data`, which has the image's size and format, or
     /// return `None` to have the caller allocate it and then update it, which is the

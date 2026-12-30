@@ -479,6 +479,18 @@ where
         self.transients.release_all(&mut self.images, &mut self.renderer, &held);
     }
 
+    /// Tells the renderer which transients the frame about to be flushed is
+    /// the last to read: all but the open layers'.
+    pub(crate) fn announce_frame_local_images(&mut self) {
+        if self.transients.images.is_empty() {
+            return;
+        }
+        let held: Vec<ImageId> = self.layers.iter().flat_map(LayerRecord::images).collect();
+        let images = &self.transients.images;
+        let frame_local = images.iter().copied().filter(|id| !held.contains(id)).collect();
+        self.renderer.set_frame_local_images(frame_local);
+    }
+
     pub(crate) fn release_pending_images(&mut self) {
         // What an open layer still reads at its composite: its mask and
         // its blends' backdrops.

@@ -25,7 +25,9 @@ fn blurred_squares(
     layers: usize,
     budget: usize,
 ) -> (Vec<u8>, Vec<u32>, u32) {
-    let renderer = WGPURenderer::new(device.clone(), queue.clone());
+    let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+    // Layers in images of their own, and so passes of their own.
+    renderer.set_shared_layer_budget(0);
     let (pixels, canvas) = render_rgba_on(
         device,
         queue,

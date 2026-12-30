@@ -750,6 +750,7 @@ where
     /// Call this at the end of each frame.
     pub fn flush_to_output(&mut self, output: impl Into<T::RenderOutput>) -> T::CommandBuffer {
         self.upload_fill_masks();
+        self.announce_frame_local_images();
         let command_buffer = self.renderer.render(
             output,
             &mut self.images,
@@ -2751,6 +2752,7 @@ where
     /// Call this at the end of each frame.
     pub fn flush(&mut self) {
         self.upload_fill_masks();
+        self.announce_frame_local_images();
         self.renderer
             .render_surfaceless(&mut self.images, &self.verts, std::mem::take(&mut self.commands));
         self.verts.clear();
@@ -2822,6 +2824,8 @@ pub struct RecordingRenderer {
     pub retain_image_updates: bool,
     /// What [`Renderer::retained_pass_cost`] reports: a Vulkan-like backend.
     pub retained_pass_cost: usize,
+    /// The images the last frame was the last to read.
+    pub frame_local: Rc<RefCell<Vec<ImageId>>>,
 }
 
 #[cfg(test)]
@@ -2833,6 +2837,10 @@ impl Renderer for RecordingRenderer {
     type CommandBuffer = ();
 
     fn set_size(&mut self, _width: u32, _height: u32, _dpi: f32) {}
+
+    fn set_frame_local_images(&mut self, images: Vec<ImageId>) {
+        *self.frame_local.borrow_mut() = images;
+    }
 
     fn render(
         &mut self,

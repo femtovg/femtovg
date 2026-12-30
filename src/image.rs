@@ -260,6 +260,16 @@ impl<T> ImageStore<T> {
         Ok(ImageId(self.0.insert((info, image))))
     }
 
+    /// [`Self::alloc`] for an image of the transient pool.
+    pub(crate) fn alloc_transient<R: Renderer<Image = T>>(
+        &mut self,
+        renderer: &mut R,
+        info: ImageInfo,
+    ) -> Result<ImageId, ErrorKind> {
+        let image = renderer.alloc_transient_image(info)?;
+        Ok(ImageId(self.0.insert((info, image))))
+    }
+
     /// [`Self::alloc`] followed by [`Self::update`] with `data` at the top left. If either fails,
     /// no image is left in the store.
     pub fn alloc_from<R: Renderer<Image = T>>(

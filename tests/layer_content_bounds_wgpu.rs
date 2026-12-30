@@ -88,11 +88,10 @@ fn bounded_layers_draw_what_unbounded_layers_draw() {
             "{name}: the disc is drawn"
         );
         let (worst, at) = worst_difference(&full, &bounded);
-        // The shadow's blur samples where its coverage image's size puts
-        // them, which the crop changes: 1/255 at most.
-        let tolerance = if shadow { 1 } else { 0 };
+        // The crop changes where on a texture the content is drawn, and so
+        // how its edges round: 1/255 at most.
         assert!(
-            worst <= tolerance,
+            worst <= 1,
             "{name}: differs by {worst}/255 at {at:?}: {:?} vs {:?}",
             pixel(&full, W, at.0, at.1),
             pixel(&bounded, W, at.0, at.1)

@@ -299,7 +299,7 @@ impl TransientPool {
                 return Err(ErrorKind::TransientImageBudgetExceeded);
             }
         }
-        let id = images.alloc(renderer, info)?;
+        let id = images.alloc_transient(renderer, info)?;
         self.bytes = self.bytes.saturating_add(bytes);
         self.images.push(id);
         self.last_used.insert(id, self.flushes);

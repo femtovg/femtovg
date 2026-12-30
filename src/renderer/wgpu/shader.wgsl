@@ -541,7 +541,8 @@ fn renderPlainTextureCopy(vertex: VertexOutput, params: Params) -> vec4<f32> {
 // A blur tap, premultiplied: a straight-alpha source is converted per tap,
 // so the sum is a sum of premultiplied colors as the blur's definition
 // wants (converting the sum afterwards squared any alpha the taps lost). A
-// tap beyond the image reads transparent, as a filter's input is beyond its
+// tap beyond the source - the edges in inner_col, an image's or those of its
+// part of a page - reads transparent, as a filter's input is beyond its
 // edge in SVG and Canvas 2D, instead of the edge texel clamped outward; its
 // weight stays in the sum, so an edge fades. A blur's own draws clamp to the
 // edge instead: their reach and a fill's fringe pass the source's edges.
@@ -549,7 +550,7 @@ fn renderPlainTextureCopy(vertex: VertexOutput, params: Params) -> vec4<f32> {
 // an alpha-only color matrix fused into the filter's first draw.
 fn blurTap(pos: vec2<f32>, params: Params) -> vec4<f32> {
     let uv = pos / params.extent;
-    let inside = (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) || i32(params.shader_type) == SHADER_TYPE_FillBlur;
+    let inside = (all(pos >= params.inner_col.xy) && all(pos <= params.inner_col.zw)) || i32(params.shader_type) == SHADER_TYPE_FillBlur;
     var color: vec4<f32> = textureSample(image_texture, image_sampler, uv);
     if (params.tex_type == 1) { color = vec4<f32>(color.xyz * color.w, color.w); }
     if (params.radius > 0.5) { color = vec4<f32>(0.0, 0.0, 0.0, color.w); }
