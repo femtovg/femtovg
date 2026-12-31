@@ -8,7 +8,7 @@
 //! same for small paths (`RasterPathAtlas`, at most 256 of them a flush).
 
 use super::mask::{MaskKey, WordMap};
-use crate::{path::OutlineWidth, text::Atlas, ImageId};
+use crate::{path::OutlineWidth, renderer::CoverageMasks, text::Atlas, ImageId};
 
 /// Whether a fill is thin: its mean width - twice its area over its
 /// perimeter - under two pixels, or under one for a single convex contour.
@@ -70,6 +70,8 @@ pub(crate) struct PlacedMask {
 pub(crate) struct FillMasks {
     enabled: bool,
     pub(crate) image: Option<ImageId>,
+    /// The image holds the masks' sums, which a draw folds as it reads them.
+    pub(crate) summed: bool,
     packer: Atlas,
     masks: WordMap<MaskKey, [u32; 2]>,
     /// The masks of requests asked for bit for bit as before: the fill rule,
@@ -105,6 +107,11 @@ pub(crate) struct FillMasks {
     /// makes are written into and uploaded from once, as the rectangle they
     /// span, when it is drawn: the rows below hold none, and are not kept.
     pub(crate) pixels: Vec<u8>,
+    /// Whether the renderer draws the masks itself: none is rasterized here, and no rows are
+    /// kept.
+    drawn: bool,
+    /// The masks made since the last flush, for a renderer that draws them.
+    pending: CoverageMasks,
     /// That rectangle, `[x0, y0, x1, y1]`, and its rows side by side.
     dirty: Option<[usize; 4]>,
     upload: Vec<u8>,
@@ -121,6 +128,7 @@ impl Default for FillMasks {
         Self {
             enabled: true,
             image: None,
+            summed: false,
             packer: Atlas::new(ATLAS_FIRST, ATLAS_FIRST),
             masks: WordMap::default(),
             asked: WordMap::default(),
@@ -138,6 +146,8 @@ impl Default for FillMasks {
             coverage: Default::default(),
             scratch: Vec::new(),
             pixels: Vec::new(),
+            drawn: false,
+            pending: CoverageMasks::default(),
             dirty: None,
             upload: Vec::new(),
             #[cfg(test)]
@@ -159,6 +169,31 @@ impl FillMasks {
 
     pub(crate) fn size(&self) -> [usize; 2] {
         self.size
+    }
+
+    pub(crate) fn drawn(&self) -> bool {
+        self.drawn
+    }
+
+    /// Whether the renderer draws the masks. A change starts the atlas over once the frame
+    /// is drawn: the masks it holds were made the other way, and are not all in its rows.
+    pub(crate) fn set_drawn(&mut self, drawn: bool) {
+        if self.drawn != drawn {
+            self.drawn = drawn;
+            self.full |= !self.masks.is_empty();
+        }
+    }
+
+    /// The masks made since the last flush that the renderer is to draw.
+    pub(crate) fn take_pending(&mut self) -> Option<CoverageMasks> {
+        (!self.pending.cells.is_empty()).then(|| std::mem::take(&mut self.pending))
+    }
+
+    /// Every mask the atlas holds, to be drawn again: into the image of an atlas that grew.
+    pub(crate) fn draw_again(&mut self) {
+        for (key, &at) in &self.masks {
+            key.draw(&mut self.pending, at);
+        }
     }
 
     /// Holds the atlas within the backend's largest image, before the first
@@ -260,7 +295,7 @@ impl FillMasks {
             self.packer = Atlas::new(new[0], new[1]);
             self.pixels.clear();
         } else {
-            if new[0] != old[0] {
+            if new[0] != old[0] && !self.drawn {
                 let mut pixels = vec![0; new[0] * self.pixels.len() / old[0]];
                 for (row, line) in self.pixels.chunks_exact(old[0]).enumerate() {
                     pixels[row * new[0]..][..old[0]].copy_from_slice(line);
@@ -275,8 +310,12 @@ impl FillMasks {
         self.retired.extend(self.image.take());
     }
 
-    /// Rasterizes the mask of `key` and keeps it at `at`.
+    /// Keeps the mask of `key` at `at`: rasterized here, or left to the renderer to draw.
     pub(crate) fn make(&mut self, key: MaskKey, at: [u32; 2]) {
+        if self.drawn && key.draw(&mut self.pending, at) {
+            self.masks.insert(key, at);
+            return;
+        }
         let mut pixels = std::mem::take(&mut self.scratch);
         key.rasterize_into(&mut self.coverage, &mut pixels);
         self.keep(key, at, &pixels);

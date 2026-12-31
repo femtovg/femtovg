@@ -102,8 +102,8 @@ Browsers disagree at antialiased edges, so name the reference a result is measur
 
 ## Metrics and reports
 
-A pixel differs when a channel is more than 20/255 off; a frame's metric is the share of its pixels that do
-(`px`), with the share 1..20/255 off (`faint`) and the largest difference alongside. Thresholds live in
+A pixel differs when a channel is more than 16/255 off; a frame's metric is the share of its pixels that do
+(`px`), with the share 1..16/255 off (`faint`) and the largest difference alongside. Thresholds live in
 `common.py`. Reports bold the changes that matter:
 
 | measure | bold when |

@@ -2,7 +2,7 @@
 """compare.py BEFORE AFTER [refs=chromium,firefox,webkit,webkitgtk,area] [group=G] [worst=10]
 
 Two builds' run.py results: which frames are identical (by pixel hash) and, over the frames that differ, whether
-AFTER moved toward or away from each reference - per frame by the share of pixels beyond 20/255, per pixel by
+AFTER moved toward or away from each reference - per frame by the share of pixels beyond 16/255, per pixel by
 whether the pixels the builds differ on ended nearer the reference. Then the groups, the frames that moved most,
 the renderers against the area reference (when refs include area) and the harness's --stats. Frames that differ
 are read from OUT/frames (run.py keeps them) or rendered now. Markdown tables; bold marks a change of at least
