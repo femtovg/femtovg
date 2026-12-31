@@ -198,6 +198,11 @@ pub struct ImageInfo {
     flags: ImageFlags,
     size: Size,
     format: PixelFormat,
+    // The image holds coverage sums that the fill rule has not folded yet: winding numbers
+    // with their fractions, which only `CommandType::CoverageMasks` writes and only a draw
+    // with `GlyphTexture::CoverageSums` reads. Only the canvas makes such an image, its thin
+    // fills' atlas for a renderer that keeps the sums, so it is no flag an application can set.
+    coverage_sums: bool,
 }
 
 impl ImageInfo {
@@ -207,7 +212,21 @@ impl ImageInfo {
             flags,
             size: Size { width, height },
             format,
+            coverage_sums: false,
         }
+    }
+
+    /// The same image, holding coverage sums for the renderer to pick a format for.
+    pub(crate) fn with_coverage_sums(self) -> Self {
+        Self {
+            coverage_sums: true,
+            ..self
+        }
+    }
+
+    /// Whether the image holds coverage sums: see [`Self::with_coverage_sums`].
+    pub(crate) fn coverage_sums(&self) -> bool {
+        self.coverage_sums
     }
 
     /// Returns the image flags.

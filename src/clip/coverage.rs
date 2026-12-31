@@ -125,8 +125,9 @@ pub(crate) struct Coverage {
     active: Vec<Edge>,
     area: Vec<f32>,
     touched: Vec<u64>,
-    /// A contour's points on their way in, kept for the next.
-    pub(crate) points: Vec<[f32; 2]>,
+    /// An outline's edges on their way in, and what reducing them reuses.
+    pub(crate) outline: Vec<[f32; 4]>,
+    pub(crate) boundary: super::Boundary,
 }
 
 impl Coverage {
@@ -150,6 +151,7 @@ impl Coverage {
     }
 
     /// Adds a closed contour, its points in pixels from the mask's corner.
+    #[cfg(test)]
     pub(crate) fn contour(&mut self, points: &[[f32; 2]]) {
         let Some(&last) = points.last() else {
             return;
@@ -162,7 +164,7 @@ impl Coverage {
     }
 
     /// Adds one edge: rows above and below the mask take nothing from it.
-    fn edge(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2]) {
+    pub(crate) fn edge(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2]) {
         if y0 == y1 || !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return;
         }

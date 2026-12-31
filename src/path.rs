@@ -9,8 +9,8 @@ use crate::geometry::{Position, Transform2D, Vector};
 use rustybuzz::ttf_parser;
 
 mod cache;
-pub(crate) use cache::OutlineWidth;
 pub use cache::PathCache;
+pub(crate) use cache::{outline_edges, OutlineWidth};
 
 // Length proportional to radius of a cubic bezier handle for 90deg arcs.
 const KAPPA90: f32 = 0.552_284_8; // 0.552_284_749_3;
@@ -117,6 +117,8 @@ pub struct Path {
     dist_tol: f32,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) cache: RefCell<Option<(CacheKey, PathCache)>>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) folds: crate::clip::Folds,
 }
 
 impl Path {
@@ -892,6 +894,7 @@ impl Path {
         self.verbs.extend_from_slice(verbs);
         self.coords.extend_from_slice(coords);
         *self.cache.get_mut() = None;
+        self.folds = Default::default();
     }
 }
 

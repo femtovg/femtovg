@@ -189,6 +189,8 @@ impl MulAssign<f32> for Vector {
     }
 }
 
+// Only text measurement rounds a scale, which needs a text backend.
+#[cfg_attr(not(feature = "textlayout"), allow(dead_code))]
 pub fn quantize(a: f32, d: f32) -> f32 {
     (a / d + 0.5).trunc() * d
 }
