@@ -13,6 +13,10 @@ All notable changes to this project will be documented in this file.
   scaled repeating patterns, which the centre, size and angle of `Paint::image`
   cannot express. A transform that is not invertible or not finite draws
   nothing, as in Canvas 2D.
+- `WGPUDeviceContext`: renderers on one `wgpu::Device` can share their shaders,
+  layouts and pipelines. Create one with `new` or take a renderer's with
+  `WGPURenderer::device_context`, and pass it to
+  `WGPURenderer::new_with_device_context`.
 - `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
   to the first draw, and returns the error of the first that fails to build: call
   it after `new` to fall back to another renderer, or to build them ahead of time.
@@ -25,6 +29,7 @@ All notable changes to this project will be documented in this file.
   in the first frame that draws each new kind of paint (gradient, image, text,
   filter). Programs that are never drawn with take no driver memory. A draw whose
   program fails to build is skipped, and the error is logged.
+- Faster fills of paths with many contours, such as maps and QR codes.
 - WGPU uses memoryless stencil attachments for offscreen fills on adapters that
   report a memory saving. An offscreen layer pays for a persistent stencil when
   its clip needs one and the transient budget has room.
@@ -41,6 +46,9 @@ All notable changes to this project will be documented in this file.
   stroke or text is drawn before the first fill of a render pass.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
+- Text from the glyph atlas no longer moves a pixel depending on what the canvas
+  drew before, and follows a fractional position without the `swash` feature:
+  glyphs are placed on device pixels and drawn at their own size, not stretched.
 - Text drawn from the glyph atlas no longer depends on the text drawn before it.
   The atlas keyed font sizes and stroke widths in tenths of a pixel, but drew each
   glyph at the size and width of the first draw in its tenth, so a later size in
@@ -53,11 +61,6 @@ All notable changes to this project will be documented in this file.
   after `set_size` changed it, masks flattened for the old ratio were reused.
   Such a mask is also drawn relative to its atlas cell, so it no longer changes
   by a sample at an edge with where in the atlas its cell is.
-
-### Fixed
-
-- wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
-  of the layer that used it before. Its fills drew only where the old clip was.
 - Antialiased fills keep their edge at acute convex corners and no longer
   draw spikes where a flattened curve doubles back. Thin compound fills such
   as rings use the coverage mask up to the two-pixel threshold.
@@ -101,9 +104,6 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- Text from the glyph atlas no longer moves a pixel depending on what the canvas
-  drew before, and follows a fractional position without the `swash` feature:
-  glyphs are placed on device pixels and drawn at their own size, not stretched.
 - OpenGL: `Canvas::create_image` and `Canvas::update_image` upload a strided
   source (such as `ImgRef::sub_image`) correctly; its rows were read the image's
   width apart instead of the stride apart, which skewed the image.
