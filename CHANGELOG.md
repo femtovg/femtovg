@@ -36,6 +36,9 @@ All notable changes to this project will be documented in this file.
   kept the view size of the last target it drew to, often the layer's; on
   OpenGL ES phones a gradient background under any filtered element went
   missing from the second frame on.
+- wgpu: fills and images are no longer missing on Mesa's `dzn`, the Vulkan driver
+  that WSL2 uses. It forgets the index buffer they are drawn through when a
+  stroke or text is drawn before the first fill of a render pass.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 - Text drawn from the glyph atlas no longer depends on the text drawn before it.
