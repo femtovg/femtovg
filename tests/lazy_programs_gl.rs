@@ -193,8 +193,15 @@ fn text_and_filters_build_their_programs_on_first_use() {
         canvas.fill_text(0.0, 4.0, "H", &paint).expect("text");
     };
     gl.fill(target, &Paint::color(Color::rgb(0, 0, 255)));
-    // The stencil program, and the glyph-texture variant of the solid fill.
-    assert_eq!(gl.draw(target, text), 2, "first text");
+    // The glyph-texture variant of the solid fill, and the two programs that draw the glyph's
+    // mask where the context can draw one.
+    let built = gl.draw(target, text);
+    let masks = if gl.canvas.renderer().cpu_coverage_masks() {
+        0
+    } else {
+        2
+    };
+    assert_eq!(built, 1 + masks, "first text");
     assert_eq!(gl.draw(target, text), 0, "second text");
 
     let source = gl

@@ -7,6 +7,9 @@ use usvg::fontdb;
 
 use crate::scene::{ts_to_t2d, Canvas, Painter};
 
+/// The standard font of Chromium and Firefox, by the name macOS has it under and by fontdb's serif family elsewhere.
+const BROWSER_STANDARD_FONTS: [fontdb::Family<'static>; 2] = [fontdb::Family::Name("Times"), fontdb::Family::Serif];
+
 /// How text is drawn. Text the femtovg modes cannot map is drawn as outlines and counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextMode {
@@ -283,15 +286,17 @@ impl Painter {
             }
             let font = span.font();
             let mut faces = Vec::new();
-            for family in font.families() {
-                let family = match family {
-                    usvg::FontFamily::Serif => fontdb::Family::Serif,
-                    usvg::FontFamily::SansSerif => fontdb::Family::SansSerif,
-                    usvg::FontFamily::Cursive => fontdb::Family::Cursive,
-                    usvg::FontFamily::Fantasy => fontdb::Family::Fantasy,
-                    usvg::FontFamily::Monospace => fontdb::Family::Monospace,
-                    usvg::FontFamily::Named(name) => fontdb::Family::Name(name),
-                };
+            let listed = font.families().iter().map(|family| match family {
+                usvg::FontFamily::Serif => fontdb::Family::Serif,
+                usvg::FontFamily::SansSerif => fontdb::Family::SansSerif,
+                usvg::FontFamily::Cursive => fontdb::Family::Cursive,
+                usvg::FontFamily::Fantasy => fontdb::Family::Fantasy,
+                usvg::FontFamily::Monospace => fontdb::Family::Monospace,
+                usvg::FontFamily::Named(name) => fontdb::Family::Name(name),
+            });
+            // After the listed families a browser tries its standard font before it asks the system for a face
+            // with the character: Chromium and Firefox draw the colon and digits Geeza Pro lacks from Times.
+            for family in listed.chain(BROWSER_STANDARD_FONTS) {
                 let query = fontdb::Query {
                     families: &[family],
                     weight: fontdb::Weight(font.weight()),

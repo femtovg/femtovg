@@ -162,7 +162,7 @@ impl Coverage {
     }
 
     /// Adds one edge: rows above and below the mask take nothing from it.
-    fn edge(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2]) {
+    pub(crate) fn edge(&mut self, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2]) {
         if y0 == y1 || !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return;
         }
