@@ -282,6 +282,13 @@ where
     /// platform-appropriate value.
     pub fn set_transient_image_budget(&mut self, bytes: usize) {
         self.transients.set_budget(bytes);
+        self.transients.fit_budget(&mut self.images, &mut self.renderer);
+    }
+
+    /// Deletes the free transients the pool keeps across flushes.
+    #[cfg(test)]
+    pub(crate) fn purge_transients(&mut self) {
+        self.transients.purge(&mut self.images, &mut self.renderer);
     }
 
     /// Caps texture-sampling work recorded between flushes by filter chains,
