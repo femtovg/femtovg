@@ -36,6 +36,10 @@ All notable changes to this project will be documented in this file.
   kept the view size of the last target it drew to, often the layer's; on
   OpenGL ES phones a gradient background under any filtered element went
   missing from the second frame on.
+- wgpu: `Canvas::create_image`, `create_image_empty` and `realloc_image` return
+  the new `ErrorKind::UnsupportedImageSize` for an image that is empty or larger
+  than the device's texture limit. wgpu's error handler aborted instead, unless
+  the application had replaced it.
 - wgpu: fills and images are no longer missing on Mesa's `dzn`, the Vulkan driver
   that WSL2 uses. It forgets the index buffer they are drawn through when a
   stroke or text is drawn before the first fill of a render pass.
