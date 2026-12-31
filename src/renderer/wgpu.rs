@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use fnv::FnvHashMap;
 use rgb::bytemuck;
-use wgpu::util::DeviceExt;
 
 use crate::image::ImageStore;
 use crate::paint::GlyphTexture;
@@ -162,10 +161,26 @@ const FAN_INDEX_LABEL: &str = "femtovg fan indices";
 const FAN_INDEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDEX.union(wgpu::BufferUsages::COPY_DST);
 
 /// Replaces `buffer` with a larger one when `needed` bytes no longer fit.
-fn grow_buffer(device: &wgpu::Device, buffer: &mut wgpu::Buffer, needed: u64, label: &str, usage: wgpu::BufferUsages) {
+/// `None` on a lost device: a write to the buffer it returns is an error that
+/// panics unless the application handles it.
+fn grow_buffer(
+    device: &wgpu::Device,
+    buffer: &mut wgpu::Buffer,
+    needed: u64,
+    label: &str,
+    usage: wgpu::BufferUsages,
+) -> Option<()> {
     if buffer.size() >= needed {
-        return;
+        return Some(());
     }
+    // wgpu tells the application of the loss, but a renderer only by a mapping that fails.
+    let probe = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("femtovg device probe"),
+        size: wgpu::COPY_BUFFER_ALIGNMENT,
+        usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    probe.get_mapped_range_mut(..).ok()?;
 
     *buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -173,6 +188,7 @@ fn grow_buffer(device: &wgpu::Device, buffer: &mut wgpu::Buffer, needed: u64, la
         usage,
         mapped_at_creation: false,
     });
+    Some(())
 }
 
 #[derive(Clone, PartialEq)]
@@ -789,6 +805,10 @@ impl DeviceContextInner {
 }
 
 /// WGPU renderer.
+///
+/// Once its device is lost, flushing draws nothing, and may return no command
+/// buffer. `wgpu::Device::set_device_lost_callback` reports the loss; to go on
+/// drawing, create a renderer, a canvas and its images on a new device.
 #[derive(Debug)]
 pub struct WGPURenderer {
     context: Arc<DeviceContextInner>,
@@ -1458,7 +1478,7 @@ impl Renderer for WGPURenderer {
             needed_slots * self.uniform_stride,
             UNIFORM_BUFFER_LABEL,
             UNIFORM_BUFFER_USAGE,
-        );
+        )?;
 
         let output = output.into();
 
@@ -1476,7 +1496,7 @@ impl Renderer for WGPURenderer {
             vertex_needed,
             VERTEX_BUFFER_LABEL,
             VERTEX_BUFFER_USAGE,
-        );
+        )?;
         // Unsliced, the copies come first in the frame's own command buffer, so a frame flushed before the one
         // before it is submitted cannot overwrite what that one draws with. Sliced, the frame is submitted during
         // the flush and uploads through the queue, ahead of its first slice (see `SubmissionSlicing`).
@@ -1490,9 +1510,14 @@ impl Renderer for WGPURenderer {
                 self.context.queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
             }
         } else if let Some(size) = wgpu::BufferSize::new(vertex_bytes.len() as u64) {
-            self.staging_belt
-                .write_buffer(&mut encoder, &self.vertex_buffer, 0, size)
-                .copy_from_slice(vertex_bytes);
+            stage(
+                &self.context.device,
+                &mut self.staging_belt,
+                &mut encoder,
+                &self.vertex_buffer,
+                size,
+            )?
+            .copy_from_slice(vertex_bytes);
         }
         let vertex_buffer = self.vertex_buffer.clone();
         self.fan_indices.build(&commands);
@@ -1503,7 +1528,7 @@ impl Renderer for WGPURenderer {
             fan_index_bytes.len() as u64,
             FAN_INDEX_LABEL,
             FAN_INDEX_USAGE,
-        );
+        )?;
         if self.slicing.is_some() {
             if !fan_index_bytes.is_empty() {
                 self.context
@@ -1511,9 +1536,14 @@ impl Renderer for WGPURenderer {
                     .write_buffer(&self.fan_index_buffer, 0, fan_index_bytes);
             }
         } else if let Some(size) = wgpu::BufferSize::new(fan_index_bytes.len() as u64) {
-            self.staging_belt
-                .write_buffer(&mut encoder, &self.fan_index_buffer, 0, size)
-                .copy_from_slice(fan_index_bytes);
+            stage(
+                &self.context.device,
+                &mut self.staging_belt,
+                &mut encoder,
+                &self.fan_index_buffer,
+                size,
+            )?
+            .copy_from_slice(fan_index_bytes);
         }
 
         // A screen of another size starts over: its clip plane went with the old stencil.
@@ -1532,12 +1562,13 @@ impl Renderer for WGPURenderer {
         // are written on the queue ahead of its submit.
         let uniforms = match self.slicing {
             None => FrameUniforms::Mapped {
-                slots: self.staging_belt.write_buffer(
+                slots: stage(
+                    &self.context.device,
+                    &mut self.staging_belt,
                     &mut encoder,
                     &self.uniform_buffer,
-                    0,
                     wgpu::BufferSize::new(needed_slots * self.uniform_stride).expect("a frame has commands"),
-                ),
+                )?,
                 bytes: 0,
             },
             Some(_) => FrameUniforms::Staged {
@@ -2057,6 +2088,26 @@ struct FrameEncoder<'a> {
     slices: Vec<u32>,
     /// Render passes begun on the current encoder.
     passes: u32,
+}
+
+/// `StagingBelt::write_buffer` to the start of `target`, except that it returns
+/// `None` where that panics: when the staging cannot be mapped, as on a lost
+/// device. The belt then starts over, or it would keep every such buffer.
+fn stage(
+    device: &wgpu::Device,
+    belt: &mut wgpu::util::StagingBelt,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Buffer,
+    size: wgpu::BufferSize,
+) -> Option<wgpu::BufferViewMut> {
+    let align = wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).expect("not zero");
+    let staged = belt.allocate(size, align);
+    let Ok(view) = staged.get_mapped_range_mut() else {
+        *belt = wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES);
+        return None;
+    };
+    encoder.copy_buffer_to_buffer(staged.buffer(), staged.offset(), target, 0, size.get());
+    Some(view)
 }
 
 /// Where a frame stages its uniform slots.
@@ -3531,11 +3582,18 @@ impl ViewportBindGroups {
         // WebGL requires 16 byte alignment for uniforms, so pad accordingly.
         let viewport_padded: [f32; 4] = [viewport[0], viewport[1], 0.0, 0.0];
 
-        let view_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let contents: &[u8] = bytemuck::cast_slice(&viewport_padded);
+        let view_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Vertex Uniform Buffer for Viewport"),
-            contents: bytemuck::cast_slice(&viewport_padded),
+            size: contents.len() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
         });
+        // Not `create_buffer_init`, which panics on a lost device.
+        if let Ok(mut view) = view_buf.get_mapped_range_mut(..) {
+            view.copy_from_slice(contents);
+        }
+        view_buf.unmap();
 
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout,

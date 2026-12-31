@@ -39,6 +39,9 @@ All notable changes to this project will be documented in this file.
 - wgpu: fills and images are no longer missing on Mesa's `dzn`, the Vulkan driver
   that WSL2 uses. It forgets the index buffer they are drawn through when a
   stroke or text is drawn before the first fill of a render pass.
+- wgpu: a frame flushed after the device is lost, as by a GPU reset or a driver
+  update, is skipped instead of panicking. The application still has to create a
+  new device and canvas; `Device::set_device_lost_callback` reports the loss.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
 - Text drawn from the glyph atlas no longer depends on the text drawn before it.
