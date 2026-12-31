@@ -4323,6 +4323,8 @@ struct RenderPassBuilder<'a> {
     viewport: [f32; 2],
     vertex_buffer: wgpu::Buffer,
     fan_indices: wgpu::Buffer,
+    /// Whether the open pass has bound `fan_indices`, see `draw_fan`.
+    fan_indices_bound: bool,
     rendering_to_texture: bool,
     viewport_bind_groups: &'a mut ViewportBindGroups,
     flush_count: u64,
@@ -4386,6 +4388,7 @@ impl<'a> RenderPassBuilder<'a> {
             viewport: screen_view,
             vertex_buffer,
             fan_indices,
+            fan_indices_bound: false,
             rendering_to_texture: false,
             viewport_bind_groups,
             flush_count,
@@ -4723,7 +4726,7 @@ impl<'a> RenderPassBuilder<'a> {
             multiview_mask: None,
         });
         rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        rpass.set_index_buffer(self.fan_indices.slice(..), wgpu::IndexFormat::Uint32);
+        self.fan_indices_bound = false;
         self.rpass = Some(rpass.forget_lifetime());
         self.apply_viewport();
         self.apply_clip_bounds();
@@ -4828,7 +4831,15 @@ impl<'a> RenderPassBuilder<'a> {
     /// the frame's fan indices, and moves `first` past them.
     fn draw_fan(&mut self, first: &mut u32, count: usize) {
         let end = *first + FanIndices::count(count);
-        self.rpass.as_mut().unwrap().draw_indexed(*first..end, 0, 0..1);
+        let rpass = self.rpass.as_mut().unwrap();
+        // Bound by the pass's first fan, not when the pass begins: Mesa's dzn
+        // forgets an index buffer if a draw without indices comes between its
+        // binding and the first draw that reads it.
+        if !self.fan_indices_bound {
+            rpass.set_index_buffer(self.fan_indices.slice(..), wgpu::IndexFormat::Uint32);
+            self.fan_indices_bound = true;
+        }
+        rpass.draw_indexed(*first..end, 0, 0..1);
         *first = end;
     }
 
