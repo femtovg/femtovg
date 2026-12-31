@@ -36,6 +36,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Concave fills no longer leave winding counts in the stencil past the quad
+  that covers them (a feature thinner than the antialiasing fringe), which the
+  next concave fill could paint outside its own shape.
 - OpenGL: after a frame that drew a layer, the next frame's first draws with
   a gradient no longer land in the wrong place. The program they draw with
   kept the view size of the last target it drew to, often the layer's; on
