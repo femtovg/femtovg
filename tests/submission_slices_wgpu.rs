@@ -41,6 +41,12 @@ fn render(
 ) -> (Vec<u8>, Vec<u32>) {
     let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
     renderer.set_submission_slicing(slicing);
+    // The slices counted here are the configured ones, not the transient
+    // budget's (see pass_memory_wgpu.rs).
+    let draw = |c: &mut C| {
+        c.set_pass_memory_budget(usize::MAX);
+        draw(c)
+    };
     let (pixels, canvas) = render_rgba_on(device, queue, width, height, Color::white(), renderer, draw);
     (pixels, canvas.renderer().last_frame_slices().to_vec())
 }

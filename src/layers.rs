@@ -21,6 +21,9 @@ pub struct LayerEffects {
     // Set by `with_blend`: the composite is source-over with this mode, even
     // where the blend itself has to be omitted.
     pub(crate) blend: Option<BlendMode>,
+    // Set by `with_content_bounds`: x, y, width, height under the transform
+    // current at `begin_layer`.
+    pub(crate) content_bounds: Option<[f32; 4]>,
 }
 
 /// How a layer mask's coverage is derived from its image.
@@ -39,6 +42,15 @@ pub enum MaskKind {
 pub(crate) struct MaskImages {
     pub(crate) normalized: ImageId,
     pub(crate) converted: Option<ImageId>,
+}
+
+/// Where a cropped store's pixels sit in the store it would be if no layer
+/// were cropped: the offset of its origin, rows counted down, and that
+/// store's size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StoreFrame {
+    pub(crate) offset: (f32, f32),
+    pub(crate) size: (f32, f32),
 }
 
 /// The transients a filter chain draws through: its result and the
@@ -68,6 +80,7 @@ impl LayerEffects {
             filters: Rc::default(),
             mask: None,
             blend: None,
+            content_bounds: None,
         }
     }
 
@@ -147,6 +160,43 @@ impl LayerEffects {
         self
     }
 
+    /// Promises that nothing is drawn into the layer outside the rect
+    /// `(x, y, width, height)`, given in the coordinate system current at
+    /// [`begin_layer`](Canvas::begin_layer), as a scissor's is: Skia's
+    /// `saveLayer` bounds. The layer's store then spans the rect and what
+    /// its filters reach around it, where that is smaller than the scissor
+    /// or the target the store would otherwise span: a small group under a
+    /// large clip - an SVG filter region as large as the canvas - costs the
+    /// memory and filter work of its size. The store is at least 512 px a
+    /// side, and may be a free one up to four times the rect's need, so
+    /// that layers of many sizes share a few stores. The pixels are those of
+    /// the uncropped store, but for the rounding of filter samples, which
+    /// depends on the store's size.
+    ///
+    /// Nothing checks the promise: what is drawn outside the rect may be
+    /// cut off. A filter chain that paints where its source is transparent
+    /// (turbulence, a blend with a backdrop image, a color matrix that adds
+    /// to alpha) keeps the full store. A rect with a non-finite or negative
+    /// size is ignored.
+    #[must_use]
+    pub fn with_content_bounds(mut self, x: f32, y: f32, width: f32, height: f32) -> Self {
+        let finite = [x, y, width, height].iter().all(|v| v.is_finite());
+        self.content_bounds = (finite && width >= 0.0 && height >= 0.0).then_some([x, y, width, height]);
+        self
+    }
+
+    /// Whether the layer's result stays within its content's extent grown
+    /// by [`chain_reach`]: no filter of the chain paints where its source
+    /// is transparent.
+    pub(crate) fn confined_to_content(&self) -> bool {
+        self.filters.iter().all(|filter| match filter {
+            ImageFilter::Turbulence { .. } | ImageFilter::Blend { .. } => false,
+            // Alpha out of transparent black is the row's constant.
+            ImageFilter::ColorMatrix { matrix } => matrix[19] <= 0.0,
+            _ => true,
+        })
+    }
+
     /// The colour-space conversion this layer's composite applies in place
     /// of its filter chain: a chain that is one conversion and nothing else
     /// converts each texel as the composite samples it, rounded to 8 bits as
@@ -207,6 +257,14 @@ pub(crate) struct LayerRecord {
     // target unchanged and carries that target's root origin along. A mask
     // rect is root device space, so it is placed against this, not `origin`.
     pub(crate) root_origin: (f32, f32),
+    // Where the store sits in the one it would be if no layer were cropped.
+    // A pass-through layer carries its target's.
+    pub(crate) frame: Option<StoreFrame>,
+    // What gradients drawn into the store add to their dither position, so
+    // that they dither as in the uncropped store: a crop's placement depends
+    // on the pool, and dithering where it lands would make the pixels depend
+    // on what was drawn before.
+    pub(crate) dither_origin: [f32; 2],
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) effects: LayerEffects,
@@ -344,7 +402,8 @@ where
     /// A `true` layer is isolated or safely suppressed. A captured layer keeps
     /// group opacity, omits an ordinary filter or a blend mode if needed, and
     /// suppresses content whose mask or source-replacing filter cannot be
-    /// applied.
+    /// applied. Each of these is counted in
+    /// [`degraded_effects`](Self::degraded_effects).
     #[must_use = "false means ordinary content is using the pass-through fallback"]
     pub fn begin_layer(&mut self, effects: &LayerEffects) -> bool {
         if self.push_past_depth_limit(true) {
@@ -383,6 +442,8 @@ where
                 previous_target: self.current_render_target,
                 origin: (0.0, 0.0),
                 root_origin: root,
+                frame: self.target_frame,
+                dither_origin: self.dither_origin,
                 width: void,
                 height: void,
                 effects: effects.clone(),
@@ -410,22 +471,64 @@ where
         // the canvas and the scissor applies once, at the composite, after
         // the filters - SVG's clip-path over a filtered group and Canvas 2D's
         // clip under `ctx.filter` both clip the result, not the input.
-        let rect = state
-            .scissor
-            .device_bounds(canvas_w, canvas_h)
-            .unwrap_or_else(|| Rect::new(0.0, 0.0, canvas_w, canvas_h));
-        // The true reach can push a full-width store past the backend's
-        // texture limit (2048 px on a VideoCore IV); bound the pad so the
-        // layer still captures with its reach truncated at the store edge,
-        // instead of passing through with every effect dropped.
+        // The store's span on a target of `size` whose device space is the
+        // current target's shifted by `shift`.
         let limit = self.renderer.max_texture_size();
-        let pad = [
-            bounded_pad(pad[0], rect.w, limit, transient::LAYER_GRANULARITY),
-            bounded_pad(pad[1], rect.h, limit, transient::LAYER_GRANULARITY),
-        ];
-        let span =
-            StoreSpan::padded(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, pad).clamped(canvas_w, canvas_h, pad);
-        let visible = span.store(transient::LAYER_GRANULARITY);
+        let span_on = |(width, height): (f32, f32), (dx, dy): (f32, f32)| {
+            let rect = state
+                .scissor
+                .extent
+                .and(state.scissor.device_bounds(width, height))
+                .map_or_else(
+                    || Rect::new(0.0, 0.0, width, height),
+                    |r| Rect::new(r.x + dx, r.y + dy, r.w, r.h),
+                );
+            // The true reach can push a full-width store past the backend's
+            // texture limit (2048 px on a VideoCore IV); bound the pad so the
+            // layer still captures with its reach truncated at the store edge,
+            // instead of passing through with every effect dropped.
+            let pad = [
+                bounded_pad(pad[0], rect.w, limit, transient::LAYER_GRANULARITY),
+                bounded_pad(pad[1], rect.h, limit, transient::LAYER_GRANULARITY),
+            ];
+            let span =
+                StoreSpan::padded(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, pad).clamped(width, height, pad);
+            (span, pad)
+        };
+        let (span, pad) = span_on((canvas_w, canvas_h), (0.0, 0.0));
+        // What the caller promised the content stays within, with the same
+        // pad around it: the store need not span more.
+        let content = effects
+            .content_bounds
+            .filter(|_| effects.confined_to_content())
+            .map(|[x, y, w, h]| {
+                let corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+                    .map(|(x, y)| state.transform.transform_point(x, y));
+                let bounds = Bounds::from_points(corners);
+                StoreSpan::padded(bounds.minx, bounds.miny, bounds.maxx, bounds.maxy, pad)
+            })
+            .filter(StoreSpan::is_finite);
+        // Render-target storage is premultiplied and vertically flipped;
+        // FLIP_Y makes the unfiltered composite sample it upright.
+        let flags = ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y;
+        // The crop, grown to the smallest free store that holds it within
+        // CROP_REUSE_WASTE times its area: the pool hands out exact sizes, so
+        // crops of many sizes would otherwise each take a store, and a set of
+        // filter images, of their own.
+        let free = &self.transients.free;
+        let crop = |full: StorePlan| {
+            let Some(content) = content else { return full };
+            let plan = full.cropped_to(content, transient::LAYER_GRANULARITY);
+            if plan == full {
+                return plan;
+            }
+            free.sizes_within(flags, [plan.width, plan.height], [full.width, full.height])
+                .into_iter()
+                .take_while(|[w, h]| w * h <= crate::budgets::CROP_REUSE_WASTE * plan.width * plan.height)
+                .find_map(|size| plan.placed_in(full, size, transient::LAYER_GRANULARITY))
+                .unwrap_or(plan)
+        };
+        let visible = crop(span.store(transient::LAYER_GRANULARITY));
         // The shadow the composite casts comes from wherever the store's
         // content lands once shifted by the offset and spread by the blur:
         // the capture takes in the source that reaches into the scissor from
@@ -433,9 +536,10 @@ where
         // shadow of content the scissor leaves out would be missing. The
         // reach takes what the texture limit leaves after the visible
         // capture, so a store that fit without it keeps fitting.
-        let mut plan = if state.shadow_color.a > 0.0 {
-            span.with_shadow_reach(state.shadow_offset, state.shadow_blur * 1.5, limit)
-                .store(transient::LAYER_GRANULARITY)
+        let reach = |span: StoreSpan| span.with_shadow_reach(state.shadow_offset, state.shadow_blur * 1.5, limit);
+        let mut reached = state.shadow_color.a > 0.0;
+        let mut plan = if reached {
+            crop(reach(span).store(transient::LAYER_GRANULARITY))
         } else {
             visible
         };
@@ -443,9 +547,6 @@ where
         // Past the backend's texture limit (2048 px on a VideoCore IV), an
         // ordinary layer passes through; effects that cannot safely expose
         // their source are suppressed below.
-        // Render-target storage is premultiplied and vertically flipped;
-        // FLIP_Y makes the unfiltered composite sample it upright.
-        let flags = ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y;
         let mut image = plan
             .fits(limit)
             .then(|| self.acquire_transient_image(plan.width, plan.height, flags).ok())
@@ -453,7 +554,7 @@ where
         if image.is_none() && plan != visible {
             // The reach did not fit the transient budget; the visible
             // capture alone may, and it is what the layer had before.
-            plan = visible;
+            (plan, reached) = (visible, false);
             image = plan
                 .fits(limit)
                 .then(|| self.acquire_transient_image(plan.width, plan.height, flags).ok())
@@ -479,6 +580,8 @@ where
             previous_target: self.current_render_target,
             origin: (minx, miny),
             root_origin: root,
+            frame: self.target_frame,
+            dither_origin: self.dither_origin,
             width,
             height,
             effects: effects.clone(),
@@ -486,7 +589,27 @@ where
             state_depth: self.state_stack.len() + 1,
         };
         if let Some(image) = image {
+            // Its capture and its composite.
+            self.charge_passes(2);
             record.root_origin = (root.0 + minx, root.1 + miny);
+            // The store the layer would take if no layer were cropped, laid
+            // out as on the uncropped store of the current target, and where
+            // this one sits in it.
+            let frame = self.target_frame.unwrap_or(StoreFrame {
+                offset: (0.0, 0.0),
+                size: (canvas_w, canvas_h),
+            });
+            let (span, _) = span_on(frame.size, frame.offset);
+            let uncropped = if reached { reach(span) } else { span }.store(transient::LAYER_GRANULARITY);
+            let offset = (
+                minx + frame.offset.0 - uncropped.origin.0,
+                miny + frame.offset.1 - uncropped.origin.1,
+            );
+            let size = (uncropped.width as f32, uncropped.height as f32);
+            record.frame = Some(StoreFrame { offset, size });
+            // Stores hold their rows bottom up, so a row's place counts from
+            // the bottom edge.
+            record.dither_origin = [offset.0, size.1 - offset.1 - height as f32];
             let headroom = self
                 .images
                 .info(image)
@@ -520,9 +643,21 @@ where
                     .filters
                     .iter()
                     .any(|filter| matches!(filter, ImageFilter::Turbulence { .. }));
+                // The chain runs, or is left out for one of the budgets.
+                let mut for_work = true;
                 if let Some(passes) = filter_passes(&effects.filters) {
                     let work = filter_work(&passes, width, height);
-                    if self.reserve_filter_work(work) {
+                    // A two-draw filter is two render passes, and the layer's
+                    // target is begun again after the chain.
+                    let render_passes = passes
+                        .iter()
+                        .map(|pass| if pass.filter.two_pass() { 2 } else { 1 })
+                        .sum::<usize>()
+                        + 1;
+                    if !self.reserve_passes(render_passes) {
+                        for_work = false;
+                    } else if self.reserve_filter_work(work) {
+                        for_work = false;
                         if let Some(images) = self.reserve_filter_images(width, height, &effects.filters, headroom) {
                             if self.prepare_turbulence_lattices(&passes).is_ok() {
                                 record.filter_images = Some(images);
@@ -532,17 +667,19 @@ where
                                     self.rollback_transient_image(image);
                                 }
                                 self.refund_filter_work(work);
-                                record.discard = replacing;
                             }
                         } else {
                             self.refund_filter_work(work);
-                            record.discard = replacing;
                         }
-                    } else {
-                        record.discard = replacing;
                     }
-                } else {
+                }
+                if record.filter_images.is_none() {
                     record.discard = replacing;
+                    if for_work {
+                        self.degraded.filters_omitted_for_work += 1;
+                    } else {
+                        self.degraded.filters_omitted_for_memory += 1;
+                    }
                 }
             }
 
@@ -567,6 +704,9 @@ where
                         }
                         None => self.refund_filter_work(work),
                     }
+                }
+                if record.blend_images.is_none() {
+                    self.degraded.blends_omitted += 1;
                 }
             }
 
@@ -594,6 +734,14 @@ where
         }
         let image = record.image;
         let discard = record.discard;
+        // A layer that composites nothing anyway loses nothing.
+        if state.alpha * effects.opacity > 0.0 {
+            if discard {
+                self.degraded.layers_suppressed += 1;
+            } else if image.is_none() {
+                self.degraded.layers_passed_through += 1;
+            }
+        }
         self.layers.push(record);
 
         self.save();
@@ -1140,7 +1288,13 @@ fn layer_bounds_follow_the_scissor() {
     // ended, and the flush deletes them.
     assert_eq!(canvas.transients.images.len(), 5);
     assert_eq!(canvas.transients.free.len(), 5);
+    // The flush keeps them for the next frames, until they go unused for
+    // RETAINED_FLUSHES flushes.
     canvas.flush_to_output(());
+    assert_eq!(canvas.transients.free.len(), 5);
+    for _ in 0..crate::transient::RETAINED_FLUSHES {
+        canvas.flush_to_output(());
+    }
     assert_eq!(canvas.transients.images.len(), 0);
     assert_eq!(canvas.transients.free.len(), 0);
     assert_eq!(canvas.transient_image_bytes(), 0);
@@ -1189,9 +1343,14 @@ fn sibling_layers_reuse_backing_stores() {
     assert_eq!(canvas.transients.images.len(), 2 + 3);
     assert_eq!(canvas.transient_image_bytes(), 2 * bytes + 3 * padded);
 
-    // Everything is free between layers, nothing after the flush.
+    // Everything is free between layers, kept by the flush for the next
+    // frames, and gone once unused for RETAINED_FLUSHES flushes.
     assert_eq!(canvas.transients.free.len(), 5);
     canvas.flush_to_output(());
+    assert_eq!(canvas.transients.free.len(), 5);
+    for _ in 0..crate::transient::RETAINED_FLUSHES {
+        canvas.flush_to_output(());
+    }
     assert_eq!(canvas.transients.images.len(), 0);
     assert_eq!(canvas.transient_image_bytes(), 0);
 }
@@ -1399,10 +1558,12 @@ fn a_blending_layer_reserves_its_backdrop_scratch() {
         canvas.end_layer();
         assert_eq!(canvas.transients.free.len(), images, "{filters:?}: all returned");
         canvas.flush_to_output(());
+        canvas.purge_transients();
     }
 
     canvas.delete_image(backdrop);
     canvas.flush_to_output(());
+    canvas.purge_transients();
     let effects = LayerEffects::new().with_filters(&[blend]);
     assert!(canvas.begin_layer(&effects), "the capture still opens");
     assert!(
@@ -1456,6 +1617,7 @@ fn a_blend_mode_layer_reserves_its_backdrop_and_result() {
         ),
     ];
     for (effects, images) in cases {
+        canvas.purge_transients();
         canvas.set_render_target(RenderTarget::Image(target));
         assert!(canvas.begin_layer(&effects));
         assert_eq!(canvas.transients.images.len(), images, "{effects:?}");
@@ -2122,6 +2284,7 @@ fn masked_siblings_reuse_mask_transients() {
         "four masked siblings, one set of images"
     );
     canvas.flush_to_output(());
+    canvas.purge_transients();
     assert_eq!(canvas.transients.images.len(), 0);
 }
 
@@ -2208,4 +2371,379 @@ fn default_layer_effects_are_the_no_op_effects_new_describes() {
     assert!(new.filters.is_empty());
     assert!(default.mask.is_none());
     assert!(new.mask.is_none());
+}
+
+/// A layer told where its content stays spans that rect and its filters'
+/// reach, on the grid of the store it would otherwise get, instead of the
+/// scissor or the canvas: a small shape under an SVG filter region as large
+/// as the canvas costs the memory and filter work of its own size. Mapped
+/// through the transform as a scissor is.
+#[test]
+fn content_bounds_crop_a_layer_store_to_its_content() {
+    use crate::ImageFilter;
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    canvas.set_size(1600, 1200, 1.0);
+    let blur = [ImageFilter::gaussian_blur(4.0)];
+    let store = |canvas: &Canvas<RecordingRenderer>| {
+        let record = canvas.layers.last().unwrap();
+        assert!(record.filter_images.is_some(), "the blur runs");
+        (record.origin, record.width, record.height, record.reserved_filter_work)
+    };
+
+    assert!(canvas.begin_layer(&LayerEffects::new().with_filters(&blur)));
+    let (origin, width, height, full_work) = store(&canvas);
+    assert_eq!(
+        (origin, width, height),
+        ((-14.0, -14.0), 1664, 1280),
+        "the canvas and the blur's reach"
+    );
+    canvas.end_layer();
+    let full_bytes = canvas.transient_image_bytes();
+    canvas.flush_to_output(());
+    canvas.purge_transients();
+
+    // Content at (100, 100) 40 x 40 and 14 px of reach: x and y 86..154, in
+    // the 64 px steps of the full store from -14, at least 512 px a side.
+    let bounded = LayerEffects::new()
+        .with_filters(&blur)
+        .with_content_bounds(100.0, 100.0, 40.0, 40.0);
+    assert!(canvas.begin_layer(&bounded));
+    let (origin, width, height, work) = store(&canvas);
+    assert_eq!((origin, width, height), ((50.0, 50.0), 512, 512));
+    canvas.end_layer();
+    let bytes = canvas.transient_image_bytes();
+    assert!(
+        bytes * 8 < full_bytes,
+        "{bytes} bytes against {full_bytes} for the canvas"
+    );
+    assert!(work * 8 < full_work, "work {work} against {full_work}");
+    canvas.flush_to_output(());
+
+    // The bounds are under the transform current at begin_layer: 300..340
+    // and 200..240 on the canvas.
+    canvas.save();
+    canvas.translate(200.0, 100.0);
+    assert!(canvas.begin_layer(&bounded));
+    let (origin, width, height, _) = store(&canvas);
+    assert_eq!((origin, width, height), ((242.0, 178.0), 512, 512));
+    canvas.end_layer();
+    canvas.restore();
+    canvas.flush_to_output(());
+
+    // Bounds past the scissor leave it in charge.
+    canvas.save();
+    canvas.scissor(100.0, 50.0, 120.0, 80.0);
+    let wide = LayerEffects::new().with_content_bounds(-500.0, -500.0, 2000.0, 2000.0);
+    assert!(canvas.begin_layer(&wide));
+    let record = canvas.layers.last().unwrap();
+    assert_eq!((record.origin, record.width, record.height), ((100.0, 50.0), 128, 128));
+    canvas.end_layer();
+    canvas.restore();
+    canvas.flush_to_output(());
+}
+
+/// A chain that paints where its source is transparent fills the whole
+/// store whatever the content, so content bounds leave its store alone; as
+/// do bounds that are not a rect.
+#[test]
+fn content_bounds_leave_chains_that_paint_everywhere_whole() {
+    use crate::{ImageFilter, TurbulenceKind};
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    canvas.set_size(800, 600, 1.0);
+    let noise = ImageFilter::Turbulence {
+        base_frequency: [0.1, 0.1],
+        num_octaves: 1,
+        seed: 1,
+        stitch_tiles: false,
+        kind: TurbulenceKind::FractalNoise,
+        transform: Transform2D::identity(),
+    };
+    let mut flood = [0.0; 20];
+    flood[18] = 1.0;
+    flood[19] = 0.5;
+    for (filters, crops) in [
+        (vec![ImageFilter::gaussian_blur(4.0)], true),
+        (vec![ImageFilter::brightness(0.5)], true),
+        (vec![noise], false),
+        (vec![ImageFilter::ColorMatrix { matrix: flood }], false),
+    ] {
+        let fx = LayerEffects::new()
+            .with_filters(&filters)
+            .with_content_bounds(100.0, 100.0, 40.0, 40.0);
+        assert!(canvas.begin_layer(&fx));
+        let width = canvas.layers.last().unwrap().width;
+        assert_eq!(width < 800, crops, "{filters:?}: store {width} px wide");
+        canvas.end_layer();
+        canvas.flush_to_output(());
+    }
+    for (x, w) in [(f32::NAN, 40.0), (100.0, -1.0), (100.0, f32::INFINITY)] {
+        assert!(canvas.begin_layer(&LayerEffects::new().with_content_bounds(x, 100.0, w, 40.0)));
+        assert_eq!(canvas.layers.last().unwrap().width, 832, "bounds x {x} width {w}");
+        canvas.end_layer();
+    }
+}
+
+/// An effect a budget has no room for degrades - the frame still draws -
+/// and the canvas counts it by kind, so the caller can tell a frame that
+/// drew in full from one that did not.
+#[test]
+fn over_budget_effects_degrade_and_are_counted() {
+    use crate::{BlendMode, ImageFilter, TurbulenceKind};
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    canvas.set_size(256, 256, 1.0);
+    let blur = LayerEffects::new().with_filters(&[ImageFilter::gaussian_blur(4.0)]);
+    assert!(canvas.degraded_effects().is_empty());
+
+    // Within both budgets nothing is counted.
+    assert!(canvas.begin_layer(&blur));
+    canvas.end_layer();
+    canvas.flush_to_output(());
+    assert!(canvas.degraded_effects().is_empty(), "{:?}", canvas.degraded_effects());
+
+    // No filter work left: the layer composites its content unfiltered.
+    canvas.set_filter_work_budget(1);
+    assert!(canvas.begin_layer(&blur));
+    assert!(canvas.layers.last().unwrap().filter_images.is_none());
+    canvas.end_layer();
+    canvas.flush_to_output(());
+    assert_eq!(canvas.degraded_effects().filters_omitted_for_work, 1);
+    canvas.set_filter_work_budget(u64::MAX);
+
+    // Room for the capture but not the blur's images.
+    let capture = canvas.renderer.transient_image_cost(ImageInfo::new(
+        ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y,
+        320,
+        320,
+        PixelFormat::Rgba8,
+    ));
+    canvas.set_transient_image_budget(capture);
+    assert!(canvas.begin_layer(&blur));
+    assert!(canvas.layers.last().unwrap().image.is_some());
+    assert!(canvas.layers.last().unwrap().filter_images.is_none());
+    canvas.end_layer();
+    canvas.flush_to_output(());
+    assert_eq!(canvas.degraded_effects().filters_omitted_for_memory, 1);
+
+    // The same for a blend mode, which composites source-over: room for a
+    // capture of the image target and no backdrop copy.
+    let capture = canvas.renderer.transient_image_cost(ImageInfo::new(
+        ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y,
+        256,
+        256,
+        PixelFormat::Rgba8,
+    ));
+    canvas.set_transient_image_budget(capture);
+    let target = canvas
+        .create_image_empty(256, 256, PixelFormat::Rgba8, ImageFlags::PREMULTIPLIED)
+        .unwrap();
+    canvas.set_render_target(RenderTarget::Image(target));
+    assert!(canvas.begin_layer(&LayerEffects::new().with_blend(BlendMode::Multiply)));
+    assert!(canvas.layers.last().unwrap().image.is_some());
+    canvas.end_layer();
+    canvas.set_render_target(RenderTarget::Screen);
+    canvas.flush_to_output(());
+    assert_eq!(canvas.degraded_effects().blends_omitted, 1);
+
+    // A filter that replaces its source takes the content with it.
+    let noise = ImageFilter::Turbulence {
+        base_frequency: [0.1, 0.1],
+        num_octaves: 1,
+        seed: 1,
+        stitch_tiles: false,
+        kind: TurbulenceKind::FractalNoise,
+        transform: Transform2D::identity(),
+    };
+    assert!(canvas.begin_layer(&LayerEffects::new().with_filters(&[noise])));
+    canvas.end_layer();
+    canvas.flush_to_output(());
+    let degraded = canvas.degraded_effects();
+    assert_eq!(
+        (degraded.layers_suppressed, degraded.filters_omitted_for_memory),
+        (1, 2)
+    );
+
+    // No room even for the capture: the content passes through, unless it
+    // composites at zero alpha, is suppressed and loses nothing.
+    canvas.set_transient_image_budget(0);
+    assert!(!canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
+    canvas.end_layer();
+    assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.0)));
+    canvas.end_layer();
+    canvas.flush_to_output(());
+    assert_eq!(canvas.degraded_effects().layers_passed_through, 1);
+
+    // A shadow without room for its coverage is not drawn.
+    canvas.set_shadow_color(Color::rgba(0, 0, 0, 255));
+    canvas.set_shadow_blur(4.0);
+    let mut path = Path::new();
+    path.rect(10.0, 10.0, 20.0, 20.0);
+    canvas.fill_path(&path, &Paint::color(Color::black()));
+    canvas.flush_to_output(());
+    assert_eq!(canvas.degraded_effects().shadows_omitted, 1);
+}
+
+/// A crop takes the smallest free store up to four times its area, placed
+/// to hold it within the store it would otherwise span, instead of a store
+/// of its own size: with the filter images sized like it, a frame of blurred
+/// shapes of many sizes allocates a few sets of images, not one a shape. A
+/// free store larger than that stays free.
+#[test]
+fn crops_reuse_a_free_store_up_to_four_times_their_area() {
+    use crate::ImageFilter;
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    canvas.set_size(1920, 1080, 1.0);
+    let blur = [ImageFilter::gaussian_blur(2.0)];
+    let layer = |canvas: &mut Canvas<RecordingRenderer>, bounds: Option<[f32; 4]>| {
+        let mut fx = LayerEffects::new().with_filters(&blur);
+        if let Some([x, y, w, h]) = bounds {
+            fx = fx.with_content_bounds(x, y, w, h);
+        }
+        assert!(canvas.begin_layer(&fx));
+        let record = canvas.layers.last().unwrap();
+        let store = (record.origin, record.width, record.height);
+        canvas.end_layer();
+        store
+    };
+    let allocations = |canvas: &Canvas<RecordingRenderer>| canvas.renderer.image_allocation_attempts;
+
+    // The whole canvas, then 700 x 500, which the free canvas-sized store
+    // would hold at over four times its area: it takes one of its own.
+    let (_, full_width, _) = layer(&mut canvas, None);
+    let after_full = allocations(&canvas);
+    let (_, width, height) = layer(&mut canvas, Some([100.0, 100.0, 700.0, 500.0]));
+    assert!(width < full_width, "{width} x {height}");
+    let after_second = allocations(&canvas);
+    assert!(after_second > after_full, "the second crop took the canvas's store");
+    // 200 x 200 would take 512 x 512; it takes the 700 x 500 crop's store,
+    // placed on the grid around it, and allocates nothing.
+    let (origin, w, h) = layer(&mut canvas, Some([1500.0, 700.0, 200.0, 200.0]));
+    assert_eq!((w, h), (width, height));
+    assert!(origin.0 <= 1490.0 && origin.0 + w as f32 >= 1710.0, "{origin:?}");
+    assert!(origin.1 <= 690.0 && origin.1 + h as f32 >= 910.0, "{origin:?}");
+    assert_eq!(allocations(&canvas), after_second, "the third crop allocated");
+    canvas.flush_to_output(());
+}
+
+/// Opens and closes a plain layer over `width` x `height` at the origin and
+/// returns its store.
+#[cfg(test)]
+fn layer_store(canvas: &mut Canvas<RecordingRenderer>, width: f32, height: f32) -> ImageId {
+    canvas.save();
+    canvas.scissor(0.0, 0.0, width, height);
+    assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
+    let image = canvas.layers.last().unwrap().image.expect("a store");
+    canvas.end_layer();
+    canvas.restore();
+    image
+}
+
+/// A frame like the one before takes the transients the pool kept from it
+/// instead of allocating them anew (on OpenGL each allocation is a
+/// `glTexImage2D` that faults fresh driver memory in). One that no frame
+/// takes for RETAINED_FLUSHES flushes is deleted, at the flush that ends the
+/// last of them.
+#[test]
+fn kept_transients_are_reused_and_retired_after_unused_flushes() {
+    use crate::transient::RETAINED_FLUSHES;
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    canvas.set_size(256, 256, 1.0);
+    let store = layer_store(&mut canvas, 128.0, 128.0);
+    canvas.flush_to_output(());
+    let allocations = canvas.renderer.image_allocation_attempts;
+    for _ in 0..5 {
+        assert_eq!(layer_store(&mut canvas, 128.0, 128.0), store, "the kept store");
+        canvas.flush_to_output(());
+    }
+    assert_eq!(canvas.renderer.image_allocation_attempts, allocations);
+
+    // Its last use was in the frame just flushed; idle frames follow.
+    for idle in 1..RETAINED_FLUSHES {
+        canvas.flush_to_output(());
+        assert!(
+            canvas.transients.images.contains(&store),
+            "kept after {idle} idle flushes"
+        );
+    }
+    canvas.flush_to_output(());
+    assert!(canvas.transients.images.is_empty());
+    assert_eq!(canvas.transient_image_bytes(), 0);
+}
+
+/// An allocation that needs the room of kept images deletes the least
+/// recently used first, and only as many as it needs.
+#[test]
+fn kept_transients_make_room_oldest_first() {
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    canvas.set_size(256, 256, 1.0);
+    let older = layer_store(&mut canvas, 128.0, 64.0);
+    canvas.flush_to_output(());
+    let newer = layer_store(&mut canvas, 64.0, 128.0);
+    canvas.flush_to_output(());
+    let kept = canvas.transient_image_bytes();
+    // A store of a third, smaller size fits once one of the two goes.
+    canvas.set_transient_image_budget(kept);
+    let third = layer_store(&mut canvas, 64.0, 64.0);
+    assert!(canvas.transients.images.contains(&third));
+    assert!(!canvas.transients.images.contains(&older), "the older store goes");
+    assert!(canvas.transients.images.contains(&newer), "the newer one stays");
+    assert!(canvas.transient_image_bytes() <= kept);
+    canvas.flush_to_output(());
+}
+
+/// Kept images go at once when the canvas changes size or density, which
+/// sizes its stores anew, and when the budget is cut below them.
+#[test]
+fn kept_transients_go_on_resize_and_budget_cuts() {
+    let mut canvas = Canvas::new(RecordingRenderer::default()).unwrap();
+    for change in 0..3 {
+        canvas.set_size(256, 256, 1.0);
+        canvas.set_transient_image_budget(crate::transient::DEFAULT_BUDGET);
+        layer_store(&mut canvas, 128.0, 128.0);
+        layer_store(&mut canvas, 64.0, 64.0);
+        canvas.flush_to_output(());
+        assert_eq!(canvas.transients.images.len(), 2);
+        match change {
+            0 => canvas.set_size(300, 256, 1.0),
+            1 => canvas.set_size(256, 256, 2.0),
+            _ => canvas.set_transient_image_budget(canvas.transient_image_bytes() - 1),
+        }
+        let left = canvas.transients.images.len();
+        assert_eq!(left, if change == 2 { 1 } else { 0 }, "change {change}");
+        canvas.set_size(256, 256, 1.0);
+        canvas.purge_transients();
+    }
+}
+
+/// On a backend that keeps each render pass's memory until the frame has
+/// finished (wgpu on Vulkan), a layer whose filter chain would take the
+/// frame's passes past the pass memory budget composites its content
+/// unfiltered, as the work budget degrades, and the canvas counts it; the
+/// layers before keep their filters, and the next frame starts afresh.
+#[test]
+fn filters_past_the_pass_memory_budget_are_left_out_and_counted() {
+    use crate::ImageFilter;
+    let renderer = RecordingRenderer {
+        retained_pass_cost: 1 << 20,
+        ..Default::default()
+    };
+    let mut canvas = Canvas::new(renderer).unwrap();
+    canvas.set_size(256, 256, 1.0);
+    // A layer is two passes (its capture and composite), a blur two more and
+    // one to begin the layer's target again: 5 MiB a blurred layer.
+    canvas.set_pass_memory_budget(10 << 20);
+    let blur = LayerEffects::new().with_filters(&[ImageFilter::gaussian_blur(4.0)]);
+    let mut filtered = Vec::new();
+    for _ in 0..3 {
+        assert!(canvas.begin_layer(&blur));
+        let record = canvas.layers.last().unwrap();
+        assert!(record.image.is_some() && !record.discard, "the content still draws");
+        filtered.push(record.filter_images.is_some());
+        canvas.end_layer();
+    }
+    assert_eq!(filtered, [true, true, false]);
+    assert_eq!(canvas.degraded_effects().filters_omitted_for_memory, 1);
+    canvas.flush_to_output(());
+    assert!(canvas.begin_layer(&blur));
+    assert!(canvas.layers.last().unwrap().filter_images.is_some(), "a new frame");
+    canvas.end_layer();
 }

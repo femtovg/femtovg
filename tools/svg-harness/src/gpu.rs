@@ -106,6 +106,7 @@ impl Session {
         self.transient_bytes = self.canvas.transient_image_bytes();
         let commands = self.canvas.flush_to_output(&self.target);
         let encode = started.elapsed();
+        self.painter.stats.pass_waits += self.canvas.renderer().last_frame_waits() as usize;
         self.queue.submit(commands);
         self.device
             .poll(wgpu::PollType::wait_indefinitely())

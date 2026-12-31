@@ -61,6 +61,7 @@ pub use crate::image::{
     TurbulenceKind,
 };
 use crate::transient::TransientPool;
+pub use budgets::DegradedEffects;
 use budgets::*;
 use clip::*;
 use filters::*;
@@ -423,6 +424,11 @@ pub struct Canvas<T: Renderer> {
     // frame drew from, up to EPHEMERAL_ATLAS_BYTES, and drops the others.
     ephemeral_glyph_atlas: Option<Rc<GlyphAtlas>>,
     current_render_target: RenderTarget,
+    // What the current target's gradients add to their dither position, see
+    // `LayerRecord::dither_origin`.
+    dither_origin: [f32; 2],
+    // The current target's place in its uncropped store, if it is a layer's.
+    target_frame: Option<layers::StoreFrame>,
     state_stack: Vec<State>,
     // Saves (false) and layers (true) taken past MAX_STATE_DEPTH, innermost
     // last, so their restores and end_layers still pair; while any exist the
@@ -447,6 +453,12 @@ pub struct Canvas<T: Renderer> {
     transients: TransientPool,
     filter_work: u64,
     filter_work_budget: u64,
+    /// The driver memory charged for the frame's passes so far (see
+    /// `Renderer::retained_pass_cost`), and its budget: `None` until set,
+    /// the renderer's default for its GPU.
+    pass_memory: usize,
+    pass_memory_budget: Option<usize>,
+    degraded: DegradedEffects,
     // Open layers from begin_layer(), innermost last.
     layers: Vec<LayerRecord>,
     // Effect passes in progress (a backdrop placed, a mask normalised): their
@@ -533,6 +545,8 @@ where
             glyph_atlas,
             ephemeral_glyph_atlas: None,
             current_render_target: RenderTarget::Screen,
+            dither_origin: [0.0; 2],
+            target_frame: None,
             state_stack: Vec::new(),
             overflow: Vec::new(),
             overflow_state: State::default(),
@@ -549,6 +563,9 @@ where
             transients: TransientPool::new(transient::DEFAULT_BUDGET),
             filter_work: 0,
             filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
+            pass_memory: 0,
+            pass_memory_budget: None,
+            degraded: DegradedEffects::default(),
             layers: Vec::new(),
             offscreen_passes: 0,
             turbulence_lattices: Vec::new(),
@@ -579,6 +596,8 @@ where
             glyph_atlas,
             ephemeral_glyph_atlas: None,
             current_render_target: RenderTarget::Screen,
+            dither_origin: [0.0; 2],
+            target_frame: None,
             state_stack: Vec::new(),
             overflow: Vec::new(),
             overflow_state: State::default(),
@@ -595,6 +614,9 @@ where
             transients: TransientPool::new(transient::DEFAULT_BUDGET),
             filter_work: 0,
             filter_work_budget: DEFAULT_FILTER_WORK_BUDGET,
+            pass_memory: 0,
+            pass_memory_budget: None,
+            degraded: DegradedEffects::default(),
             layers: Vec::new(),
             offscreen_passes: 0,
             turbulence_lattices: Vec::new(),
@@ -630,11 +652,14 @@ where
             // (WPT 2d.layer.reset). Their draws so far are dropped and their
             // images return to the pool.
             self.discard_open_layers();
+            self.transients.drop_retained(&mut self.images, &mut self.renderer);
         }
         // The renderer starts the stream on the screen; the tracked target
         // follows, or a later set_render_target(Image) is skipped as a no-op.
         self.append_cmd(Command::new(CommandType::SetRenderTarget(RenderTarget::Screen)));
         self.current_render_target = RenderTarget::Screen;
+        self.dither_origin = [0.0; 2];
+        self.target_frame = None;
 
         if resized {
             if let Some(plane) = self.clip_planes.get_mut(&RenderTarget::Screen) {
@@ -743,6 +768,7 @@ where
             .release_old_gradients(&mut self.images, &mut self.renderer);
         self.release_transient_images();
         self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
+        self.pass_memory = 0;
         self.release_ephemeral_glyph_atlas();
         self.reissue_render_target_after_flush();
         command_buffer
@@ -903,6 +929,12 @@ where
         if self.current_render_target != target {
             self.append_cmd(Command::new(CommandType::SetRenderTarget(target)));
             self.current_render_target = target;
+            let layer = match target {
+                RenderTarget::Image(id) => self.layers.iter().rev().find(|layer| layer.image == Some(id)),
+                RenderTarget::Screen => None,
+            };
+            (self.dither_origin, self.target_frame) =
+                layer.map_or(([0.0; 2], None), |layer| (layer.dither_origin, layer.frame));
         }
     }
 
@@ -934,6 +966,13 @@ where
             }
         }
         self.commands.push(cmd);
+        // On the pushed command: borrowing `cmd` for it would copy the whole
+        // command for every draw.
+        if self.dither_origin != [0.0; 2] {
+            if let Some(cmd) = self.commands.last_mut() {
+                cmd.set_dither_origin(self.dither_origin);
+            }
+        }
     }
 
     fn commands_suppressed(&self) -> bool {
@@ -2726,6 +2765,7 @@ where
             .release_old_gradients(&mut self.images, &mut self.renderer);
         self.release_transient_images();
         self.filter_work = self.layers.iter().map(|layer| layer.reserved_filter_work).sum();
+        self.pass_memory = 0;
         self.release_ephemeral_glyph_atlas();
         self.reissue_render_target_after_flush();
     }
@@ -2780,6 +2820,8 @@ pub struct RecordingRenderer {
     /// When true, each image stores the pixels of every RGBA `update_image` call it
     /// receives.
     pub retain_image_updates: bool,
+    /// What [`Renderer::retained_pass_cost`] reports: a Vulkan-like backend.
+    pub retained_pass_cost: usize,
 }
 
 #[cfg(test)]
@@ -2864,6 +2906,10 @@ impl Renderer for RecordingRenderer {
         } else {
             self.max_texture_size
         }
+    }
+
+    fn retained_pass_cost(&self) -> usize {
+        self.retained_pass_cost
     }
 }
 

@@ -247,6 +247,31 @@ impl Command {
         }
     }
 
+    /// Sets the dither origin of the command's paints: see
+    /// `LayerRecord::dither_origin`. Out of line, so that the draws outside a
+    /// cropped layer, which skip it, keep `append_cmd` as it was.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_dither_origin(&mut self, origin: [f32; 2]) {
+        let (first, second) = match &mut self.cmd_type {
+            CommandType::ConvexFill { params } | CommandType::Stroke { params } | CommandType::Triangles { params } => {
+                (Some(params), None)
+            }
+            CommandType::ConcaveFill { fill_params, .. } => (Some(fill_params), None),
+            CommandType::StencilStroke { params1, params2 } => (Some(params1), Some(params2)),
+            CommandType::ClipFill
+            | CommandType::ClipReset { .. }
+            | CommandType::SetRenderTarget(_)
+            | CommandType::ClearRect { .. }
+            | CommandType::RenderFilteredImage { .. }
+            | CommandType::StartBlur { .. }
+            | CommandType::FinishBlur { .. } => (None, None),
+        };
+        for params in first.into_iter().chain(second) {
+            params.dither_origin = origin;
+        }
+    }
+
     /// The fills a `FinishBlur` draws, in order, each under its composite
     /// operation: see `CommandType::FinishBlur`.
     pub(crate) fn finish_blur_draws(&self) -> impl Iterator<Item = (CompositeOperationState, Params)> {
@@ -412,6 +437,30 @@ pub trait Renderer {
         0
     }
 
+    /// Tells the backend the canvas's transient image budget
+    /// ([`Canvas::set_transient_image_budget`](crate::Canvas::set_transient_image_budget)),
+    /// for memory a frame's offscreen passes hold in the driver rather than
+    /// in images the canvas allocates.
+    fn set_transient_image_budget(&mut self, _bytes: usize) {}
+
+    /// Tells the backend the canvas's pass memory budget
+    /// ([`Canvas::set_pass_memory_budget`](crate::Canvas::set_pass_memory_budget)):
+    /// how much the driver may hold for the render passes of a frame.
+    fn set_pass_memory_budget(&mut self, _bytes: usize) {}
+
+    /// The pass memory budget for this GPU until the canvas is given one.
+    fn default_pass_memory_budget(&self) -> usize {
+        crate::budgets::DEFAULT_PASS_MEMORY_BUDGET
+    }
+
+    /// Driver memory each render pass keeps until the frame has finished
+    /// that the backend cannot give back mid-frame, which the canvas charges
+    /// against the pass memory budget, leaving out filters past it. 0 for a
+    /// backend that bounds its passes itself or keeps nothing per pass.
+    fn retained_pass_cost(&self) -> usize {
+        0
+    }
+
     /// Backend allocation charged when the transient pool creates `info`.
     /// Renderers override this for attachments or scratch reserved alongside
     /// pooled images.
@@ -552,6 +601,31 @@ impl ShaderType {
     /// Convert the shader type to a f32 value.
     pub fn to_f32(self) -> f32 {
         self.to_u8() as f32
+    }
+
+    /// Whether the shader dithers its color: the gradients do.
+    pub(crate) fn dithers(self) -> bool {
+        match self {
+            Self::FillGradient
+            | Self::FillImageGradient
+            | Self::FillGradientConic
+            | Self::FillImageGradientConic
+            | Self::FillGradientTwoPointRadial
+            | Self::FillImageGradientTwoPointRadial => true,
+            Self::FillImage
+            | Self::Stencil
+            | Self::FilterImage
+            | Self::FillColor
+            | Self::TextureCopyUnclipped
+            | Self::FillColorUnclipped
+            | Self::FilterImageColorMatrix
+            | Self::FilterImageTurbulence
+            | Self::FilterImageTransfer
+            | Self::FilterImageBlend
+            | Self::FilterImageMorphology
+            | Self::FilterImageOffset
+            | Self::FillBlur => false,
+        }
     }
 }
 

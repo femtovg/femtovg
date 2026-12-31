@@ -36,6 +36,8 @@ uniform vec4 frag[UNIFORMARRAY_SIZE];
 // Whether a two-stop gradient's endpoints arrive premultiplied (1) or straight (0),
 // see GRADIENT_PREMULTIPLIED_INDEX.
 #define gradientPremultiplied frag[4].w
+// What a gradient's dither adds to the fragment position, see DITHER_ORIGIN_INDICES.
+#define ditherOrigin vec2(frag[3].w, frag[5].w)
 
 uniform sampler2D tex;
 uniform sampler2D glyphtex;
@@ -151,7 +153,7 @@ float ditherNoise(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 vec4 ditherGradient(vec4 color) {
-    float d = (ditherNoise(gl_FragCoord.xy) - 0.5) / 255.0;
+    float d = (ditherNoise(gl_FragCoord.xy + ditherOrigin) - 0.5) / 255.0;
     return vec4(color.rgb + d, color.a);
 }
 
