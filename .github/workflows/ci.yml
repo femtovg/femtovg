@@ -20,10 +20,6 @@ jobs:
           - stable
           - beta
           - 1.96.0  # the examples need 1.96; the library's MSRV is rust-version
-        # Run macOS on stable only to avoid macOS arm64 hosted runner queue cancellations.
-        include:
-          - os: macos-latest
-            rust: stable
     steps:
       - name: Checkout
         uses: actions/checkout@v2
@@ -57,11 +53,31 @@ jobs:
   # `cargo test` above never runs the GPU tests: every tests/*_wgpu.rs is gated
   # behind the `wgpu` feature, which that command does not enable, so each of
   # those executables is built and then reports "running 0 tests". This job
-  # runs them for real on a runner with a Metal adapter, once the cheap matrix
+  # runs them for real, on Mesa's software Vulkan driver, once the cheap matrix
   # has passed. FEMTOVG_REQUIRE_GPU makes a missing adapter a failure instead
-  # of a skip, so the job cannot go green without having exercised the GPU.
+  # of a skip, so the job cannot go green without having exercised the renderer.
   gpu-tests:
     needs: [build, format]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v2
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install libxkbcommon-dev libwayland-dev libfontconfig-dev libegl1 libegl-mesa0 libgl1-mesa-dri mesa-vulkan-drivers
+      - name: Install stable toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          override: true
+          profile: minimal
+      # One test at a time: the driver crashes with several devices in use at once.
+      - name: Run the GPU test suite
+        env:
+          FEMTOVG_REQUIRE_GPU: vulkan
+        run: cargo test --features wgpu --no-fail-fast -- --nocapture --test-threads=1
+  # Everything that needs a Mac, in one job that no other waits for: GitHub
+  # cancels a job that finds no free macOS runner within 15 minutes.
+  macos:
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -72,7 +88,19 @@ jobs:
           toolchain: stable
           override: true
           profile: minimal
-      - name: Run the GPU test suite
+          target: wasm32-unknown-unknown
+      - run: cargo build --verbose
+      - run: cargo build --all-features --features glutin/wayland,glutin/egl --verbose
+      - run: cargo build --no-default-features --verbose
+      - run: cargo build --verbose --target wasm32-unknown-unknown
+      - run: cargo build --verbose --examples
+      - run: cargo build --verbose --examples --features wgpu
+      - run: cargo build --verbose -p svg-harness
+      - run: cargo test
+      - run: cargo test --lib --no-default-features --features swash
+      - run: cargo test --lib --features swash
+      - run: cargo test --lib --no-default-features --features swash,debug_inspector
+      - name: Run the GPU test suite on Metal
         env:
           FEMTOVG_REQUIRE_GPU: metal
         run: cargo test --features wgpu --no-fail-fast -- --nocapture

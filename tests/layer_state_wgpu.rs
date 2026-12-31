@@ -51,15 +51,16 @@ fn marker(out: &[u8]) -> (u32, u32) {
     }
 }
 
-const HALF_RED_OVER_WHITE: [u8; 3] = [255, 128, 128];
+/// At opacity 0.6, which is a whole level: 0.5 is 127.5, which GPUs round either way.
+const FADED_RED_OVER_WHITE: [u8; 3] = [255, 102, 102];
 const WHITE: [u8; 3] = [255, 255, 255];
 
-fn half() -> LayerEffects {
-    LayerEffects::new().with_opacity(0.5)
+fn faded() -> LayerEffects {
+    LayerEffects::new().with_opacity(0.6)
 }
 
 /// The layer's own content: a red rect at (-16, 32) under the base
-/// translate, so device x 0..32, y 32..64, composited at opacity 0.5.
+/// translate, so device x 0..32, y 32..64, composited at opacity 0.6.
 fn layer_content(c: &mut C) {
     fill(c, -16.0, 32.0, 32.0, 32.0, red());
 }
@@ -80,14 +81,14 @@ fn restore_inside_a_layer_closes_the_layer_and_keeps_the_outer_save() {
     let out = render(&device, &queue, |c| {
         c.translate(16.0, 0.0);
         c.save();
-        assert!(c.begin_layer(&half()));
+        assert!(c.begin_layer(&faded()));
         layer_content(c);
         c.restore();
         c.end_layer();
         c.restore();
         marker_rect(c);
     });
-    assert_eq!(px(&out, 8, 48), HALF_RED_OVER_WHITE, "layer content composited at 0.5");
+    assert_eq!(px(&out, 8, 48), FADED_RED_OVER_WHITE, "layer content composited at 0.6");
     assert_eq!(marker(&out), (16, 32), "base transform kept");
 }
 
@@ -104,7 +105,7 @@ fn end_layer_discards_saves_left_open_inside_the_layer() {
     const INNER_SHIFT: f32 = 100.0;
     let out = render(&device, &queue, |c| {
         c.translate(16.0, 0.0);
-        assert!(c.begin_layer(&half()));
+        assert!(c.begin_layer(&faded()));
         c.save();
         c.translate(INNER_SHIFT, INNER_SHIFT);
         layer_content(c);
@@ -125,13 +126,13 @@ fn a_stray_restore_closes_the_layer_and_end_layer_is_then_a_no_op() {
     };
     let out = render(&device, &queue, |c| {
         c.translate(16.0, 0.0);
-        assert!(c.begin_layer(&half()));
+        assert!(c.begin_layer(&faded()));
         layer_content(c);
         c.restore();
         c.end_layer();
         marker_rect(c);
     });
-    assert_eq!(px(&out, 8, 48), HALF_RED_OVER_WHITE, "layer content composited at 0.5");
+    assert_eq!(px(&out, 8, 48), FADED_RED_OVER_WHITE, "layer content composited at 0.6");
     assert_eq!(marker(&out), (16, 32), "base transform kept");
 }
 
@@ -149,7 +150,7 @@ fn a_clip_before_the_save_survives_a_restore_inside_the_layer() {
         clip.rect(0.0, 0.0, 32.0, 64.0);
         c.clip_path(&clip, FillRule::NonZero);
         c.save();
-        assert!(c.begin_layer(&half()));
+        assert!(c.begin_layer(&faded()));
         layer_content(c);
         c.restore();
         c.end_layer();
@@ -157,7 +158,11 @@ fn a_clip_before_the_save_survives_a_restore_inside_the_layer() {
         fill(c, 0.0, 0.0, 64.0, 16.0, green());
     });
     assert_eq!(px(&out, 8, 48), WHITE, "layer composite clipped left of x 16");
-    assert_eq!(px(&out, 24, 48), HALF_RED_OVER_WHITE, "layer composite inside the clip");
+    assert_eq!(
+        px(&out, 24, 48),
+        FADED_RED_OVER_WHITE,
+        "layer composite inside the clip"
+    );
     assert_eq!(
         marker(&out),
         (16, 48),
@@ -174,7 +179,7 @@ fn a_clip_inside_the_layer_ends_with_the_layer() {
     };
     let out = render(&device, &queue, |c| {
         c.translate(16.0, 0.0);
-        assert!(c.begin_layer(&half()));
+        assert!(c.begin_layer(&faded()));
         let mut clip = Path::new();
         clip.rect(-16.0, 0.0, 32.0, 64.0); // device x 0..32
         c.clip_path(&clip, FillRule::NonZero);
@@ -183,7 +188,7 @@ fn a_clip_inside_the_layer_ends_with_the_layer() {
         c.end_layer();
         fill(c, 0.0, 0.0, 64.0, 16.0, green());
     });
-    assert_eq!(px(&out, 8, 48), HALF_RED_OVER_WHITE, "clipped layer content");
+    assert_eq!(px(&out, 8, 48), FADED_RED_OVER_WHITE, "clipped layer content");
     assert_eq!(px(&out, 40, 48), WHITE, "the layer's clip cut its content at x 32");
     assert_eq!(marker(&out), (16, 64), "later drawing is not clipped");
 }
@@ -198,8 +203,8 @@ fn a_stray_restore_in_a_nested_layer_closes_only_the_inner_layer() {
     };
     let out = render(&device, &queue, |c| {
         c.translate(16.0, 0.0);
-        assert!(c.begin_layer(&half()));
-        assert!(c.begin_layer(&half()));
+        assert!(c.begin_layer(&faded()));
+        assert!(c.begin_layer(&faded()));
         layer_content(c);
         c.restore(); // closes the inner layer into the outer one
         fill(c, 16.0, 32.0, 16.0, 32.0, Color::rgb(0, 0, 255)); // device x 32..48, in the outer layer
@@ -208,10 +213,10 @@ fn a_stray_restore_in_a_nested_layer_closes_only_the_inner_layer() {
     });
     assert_eq!(
         px(&out, 8, 48),
-        [255, 191, 191],
-        "inner content at 0.5 x 0.5 over white"
+        [255, 163, 163],
+        "inner content at 0.6 x 0.6 over white"
     );
-    assert_eq!(px(&out, 40, 48), [128, 128, 255], "outer content at 0.5");
+    assert_eq!(px(&out, 40, 48), [102, 102, 255], "outer content at 0.6");
     assert_eq!(marker(&out), (16, 32), "base transform kept");
 }
 
@@ -225,13 +230,13 @@ fn a_stray_restore_after_a_same_size_frame_boundary_closes_the_layer() {
     };
     let out = render(&device, &queue, |c| {
         c.translate(16.0, 0.0);
-        assert!(c.begin_layer(&half()));
+        assert!(c.begin_layer(&faded()));
         layer_content(c);
         c.set_size(W, H, 1.0);
         c.restore();
         marker_rect(c);
     });
-    assert_eq!(px(&out, 8, 48), HALF_RED_OVER_WHITE, "layer content composited at 0.5");
+    assert_eq!(px(&out, 8, 48), FADED_RED_OVER_WHITE, "layer content composited at 0.6");
     assert_eq!(marker(&out), (16, 32), "base transform kept");
 }
 
@@ -247,13 +252,17 @@ fn a_stray_restore_after_a_target_switch_closes_the_layer_onto_its_own_target() 
             .create_image_empty(16, 16, femtovg::PixelFormat::Rgba8, femtovg::ImageFlags::PREMULTIPLIED)
             .unwrap();
         c.translate(16.0, 0.0);
-        assert!(c.begin_layer(&half()));
+        assert!(c.begin_layer(&faded()));
         layer_content(c);
         c.set_render_target(RenderTarget::Image(image));
         c.restore();
         marker_rect(c);
     });
-    assert_eq!(px(&out, 8, 48), HALF_RED_OVER_WHITE, "layer composited onto the screen");
+    assert_eq!(
+        px(&out, 8, 48),
+        FADED_RED_OVER_WHITE,
+        "layer composited onto the screen"
+    );
     assert_eq!(
         marker(&out),
         (16, 32),
@@ -271,7 +280,7 @@ fn reset_inside_a_layer_discards_it() {
     };
     let out = render(&device, &queue, |c| {
         c.translate(16.0, 0.0);
-        assert!(c.begin_layer(&half()));
+        assert!(c.begin_layer(&faded()));
         layer_content(c);
         c.reset();
         c.end_layer();

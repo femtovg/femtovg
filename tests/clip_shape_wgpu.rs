@@ -1098,19 +1098,19 @@ fn a_shape_clip_belongs_to_the_target_it_was_taken_on() {
     circle.circle(48.0, 48.0, 40.0);
     let layered = render(&device, &queue, |canvas| {
         canvas.clip_path(&circle, FillRule::NonZero);
-        assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
+        assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.6)));
         fill_everything(canvas);
         canvas.end_layer();
     });
     assert_eq!(
         px(&layered, 48, 48),
-        [255, 128, 128],
-        "the layer, at half opacity, inside the circle"
+        [255, 102, 102],
+        "the layer, at opacity 0.6, inside the circle"
     );
     assert_eq!(px(&layered, 4, 4), WHITE, "its composite is clipped to the circle");
 
     let inside = render(&device, &queue, |canvas| {
-        assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
+        assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.6)));
         canvas.clip_path(&circle, FillRule::NonZero);
         fill_everything(canvas);
         canvas.end_layer();
@@ -1118,7 +1118,7 @@ fn a_shape_clip_belongs_to_the_target_it_was_taken_on() {
         corner.rect(0.0, 0.0, 8.0, 8.0);
         canvas.fill_path(&corner, &red());
     });
-    assert_eq!(px(&inside, 48, 48), [255, 128, 128]);
+    assert_eq!(px(&inside, 48, 48), [255, 102, 102]);
     assert_eq!(px(&inside, 90, 90), WHITE, "the layer's content was clipped");
     assert_eq!(px(&inside, 4, 4), RED, "the clip went with the layer");
 
@@ -1181,11 +1181,11 @@ fn a_fill_under_a_small_shape_leaves_the_rest_of_the_target_alone() {
     let on_screen = render(&device, &queue, scene);
     check(&on_screen, RED, [0, 0, 255], "screen");
     let in_layer = render(&device, &queue, |canvas| {
-        assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.5)));
+        assert!(canvas.begin_layer(&LayerEffects::new().with_opacity(0.6)));
         scene(canvas);
         canvas.end_layer();
     });
-    check(&in_layer, [255, 128, 128], [128, 128, 255], "layer");
+    check(&in_layer, [255, 102, 102], [102, 102, 255], "layer");
 }
 
 /// `Copy` replaces what it covers, transparent source included, so coverage

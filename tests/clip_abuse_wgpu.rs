@@ -26,7 +26,7 @@ fn restore_underflow_is_a_no_op() {
     };
     let pixels = render_rgba(&device, &queue, W, H, Color::white(), |canvas| {
         canvas.translate(8.0, 0.0);
-        canvas.set_global_alpha(0.5);
+        canvas.set_global_alpha(0.6);
         canvas.clip_path(&rect(0.0, 0.0, 24.0, H as f32), FillRule::NonZero);
         for _ in 0..16 {
             canvas.restore();
@@ -38,7 +38,7 @@ fn restore_underflow_is_a_no_op() {
     });
 
     assert_eq!(pixel(&pixels, 4, 32), [255, 255, 255, 255], "transform");
-    assert_eq!(pixel(&pixels, 12, 32), [255, 128, 128, 255], "alpha");
+    assert_eq!(pixel(&pixels, 12, 32), [255, 102, 102, 255], "alpha");
     assert_eq!(pixel(&pixels, 40, 32), [255, 255, 255, 255], "clip");
 }
 
