@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200">
+  <!-- The goo filter of codepen.io/A_krohn/pen/ZOQrMp (after Adrien Denat's Codrops tutorial): a blur, an alpha
+       threshold, and feComposite of SourceGraphic over the result. The filter is the pen's, verbatim. The pen
+       applies it with CSS to an HTML button that scripted particles leave; here the button is a 160 x 56 rect
+       (padding 20px 40px around a 0.85em label, which is left out) on the pen's page colour, and the particles
+       (25 px circles, scaled as the pen's timeline scales them) are frozen 0.75 to 1 s after the click,
+       with fixed values where the pen draws random ones. Probe: compare with the browsers. -->
+  <defs>
+    <filter id="filter-goo-2">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="7" result="blur"/>
+      <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 19 -9" result="goo"/>
+      <feComposite in="SourceGraphic" in2="goo"/>
+    </filter>
+  </defs>
+  <rect width="400" height="200" fill="#8fc400"/>
+  <g filter="url(#filter-goo-2)">
+    <rect x="120" y="72" width="160" height="56" fill="#222"/>
+    <ellipse cx="298.5" cy="100.5" rx="11.875" ry="11.875" fill="#222"/>
+    <ellipse cx="99.5" cy="100.5" rx="11.25" ry="11.25" fill="#222"/>
+    <ellipse cx="325.5" cy="109.5" rx="7.5" ry="7.5" fill="#DE8AA0"/>
+    <ellipse cx="76.5" cy="93.5" rx="6.875" ry="6.875" fill="#8AAEDE"/>
+    <ellipse cx="337.5" cy="84.5" rx="6.25" ry="6.25" fill="#FFB300"/>
+    <ellipse cx="64.5" cy="112.5" rx="5.625" ry="5.625" fill="#60C7DA"/>
+    <ellipse cx="351.5" cy="122.5" rx="4.375" ry="4.375" fill="#8AAEDE"/>
+    <ellipse cx="52.5" cy="80.5" rx="5" ry="5" fill="#DE8AA0"/>
+    <ellipse cx="360.5" cy="66.5" rx="2.75" ry="2.75" fill="#60C7DA"/>
+    <ellipse cx="42.5" cy="127.5" rx="3.125" ry="3.125" fill="#FFB300"/>
+    <ellipse cx="366.5" cy="141.5" rx="1.5" ry="1.5" fill="#DE8AA0"/>
+    <ellipse cx="35.5" cy="62.5" rx="1.75" ry="1.75" fill="#8AAEDE"/>
+  </g>
+</svg>

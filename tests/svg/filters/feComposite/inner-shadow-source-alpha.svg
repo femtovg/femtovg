@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+  <!-- An inner shadow written by hand, as in BuseyBench's grok-4-5: the blurred, shifted alpha taken away from
+       SourceAlpha with feComposite arithmetic, a flood kept inside that, and the source merged over it, in
+       linearRGB. The shape is translucent, so the shadow under it shows. Probe: compare with the browsers. -->
+  <filter id="innerGlow" x="-20%" y="-20%" width="140%" height="140%">
+    <feGaussianBlur in="SourceAlpha" stdDeviation="8" result="blur"/>
+    <feOffset dx="0" dy="6" result="offset"/>
+    <feComposite in="offset" in2="SourceAlpha" operator="arithmetic" k2="-1" k3="1" result="inner"/>
+    <feFlood flood-color="#200060" flood-opacity="0.9"/>
+    <feComposite in2="inner" operator="in"/>
+    <feMerge>
+      <feMergeNode/>
+      <feMergeNode in="SourceGraphic"/>
+    </feMerge>
+  </filter>
+  <ellipse cx="100" cy="100" rx="70" ry="55" fill="#40c0a0" fill-opacity="0.35" filter="url(#innerGlow)"/>
+</svg>

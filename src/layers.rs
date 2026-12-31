@@ -884,9 +884,9 @@ where
     ) -> Option<FilterImages> {
         let passes = filter_passes(filters)?;
         for pass in &passes {
-            if let ImageFilter::Blend { backdrop, .. } = pass.filter {
+            if let Some((placed, _)) = pass.filter.placed_input() {
                 // A blend without its backdrop has nothing to run against.
-                self.images.info(backdrop)?;
+                self.images.info(placed)?;
             }
         }
         // The capture is stored the way a render target is; the result is

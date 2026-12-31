@@ -2,6 +2,7 @@
 //! paths with their paints, images, and text.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use femtovg::{
     renderer::WGPURenderer, Color, ColorSpace, CompositeOperation, FillRule, ImageFilter, ImageFlags, ImageId,
@@ -43,6 +44,8 @@ pub struct SceneOptions {
     pub viewport_clip: bool,
     pub text: TextMode,
     pub without: Without,
+    /// Print each filter that is not run, with the primitive its chain stops at, to stderr.
+    pub filter_log: bool,
 }
 
 impl Default for SceneOptions {
@@ -56,6 +59,7 @@ impl Default for SceneOptions {
             viewport_clip: true,
             text: TextMode::Outlines,
             without: Without::default(),
+            filter_log: false,
         }
     }
 }
@@ -159,10 +163,20 @@ pub struct Painter {
     pub(crate) clip_coverage: HashMap<(usize, usize), ImageId>,
     /// Source-graphic captures for `feBlend` chains, by group.
     pub(crate) blend_sources: HashMap<usize, ImageId>,
+    /// Decoded `<image>` rasters by their data and sampling, kept while the same tree is drawn: decoding one
+    /// again every frame costs more than drawing it. Each entry holds its data, so no other can take its address.
+    rasters: HashMap<(usize, bool), Raster>,
+    /// The tree `rasters` belongs to.
+    rasters_of: usize,
+    /// `feImage` pictures for graph chains, by group and primitive.
+    filter_images: HashMap<(usize, usize), ImageId>,
     /// Images made while drawing one frame, deleted at its end (femtovg defers that past the flush that reads them),
     /// so a persistent canvas does not hold every frame's.
     frame_images: Vec<ImageId>,
 }
+
+/// A decoded raster and the data it was decoded from.
+type Raster = (Arc<Vec<u8>>, ImageId);
 
 impl Painter {
     pub fn new(opts: SceneOptions) -> Self {
@@ -177,6 +191,9 @@ impl Painter {
             masks: HashMap::new(),
             clip_coverage: HashMap::new(),
             blend_sources: HashMap::new(),
+            filter_images: HashMap::new(),
+            rasters: HashMap::new(),
+            rasters_of: 0,
             frame_images: Vec::new(),
         }
     }
@@ -189,6 +206,13 @@ impl Painter {
     /// node walk. Flushing is the caller's.
     pub fn render(&mut self, canvas: &mut Canvas, tree: &usvg::Tree, zoom: f32) {
         self.fonts.db = Some(crate::svg::system_fonts().db.clone());
+        let tree_id = std::ptr::from_ref(tree) as usize;
+        if self.rasters_of != tree_id {
+            for (_, (_, image)) in self.rasters.drain() {
+                canvas.delete_image(image);
+            }
+            self.rasters_of = tree_id;
+        }
         let (w, h) = self.opts.frame;
         let bg = self.opts.background;
         canvas.clear_rect(0, 0, w, h, bg);
@@ -229,6 +253,7 @@ impl Painter {
         canvas.restore();
 
         self.blend_sources.clear();
+        self.filter_images.clear();
         self.clip_coverage.clear();
         if page_layer {
             canvas.end_layer();
@@ -337,6 +362,7 @@ impl Painter {
         for node in children {
             let usvg::Node::Group(group) = node else { continue };
             self.precapture_blend_sources(canvas, group.children());
+            self.precapture_filter_images(canvas, group);
             let filters = self.filters(group);
             let (alpha_only, linear) = match filters::blur_blend(filters) {
                 Some(b) => (b.alpha_only, b.linear),
@@ -346,7 +372,10 @@ impl Painter {
                     .filter(|b| b.swapped)
                 {
                     Some(b) => (false, b.linear),
-                    None => continue,
+                    None => match self.graph_chain(canvas, group).and_then(|g| g.blend_source()) {
+                        Some(linear) => (false, linear),
+                        None => continue,
+                    },
                 },
             };
             let Some(image) = self.capture(canvas, None, |painter, canvas| {
@@ -374,6 +403,133 @@ impl Painter {
             }
             self.blend_sources.insert(key(group), source);
         }
+    }
+
+    /// The `feImage` pictures a group's graph chain composites with, each drawn alone into an image of the pixels
+    /// its subregion touches, before the frame draws, and converted where the composite runs in linearRGB.
+    fn precapture_filter_images(&mut self, canvas: &mut Canvas, group: &usvg::Group) {
+        let Some(graph) = self.graph_chain(canvas, group) else {
+            return;
+        };
+        let flags = ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y;
+        for (node, [x, y, width, height], linear) in graph.images() {
+            let Some((root, place)) = filters::fe_image(self.filters(group), node) else {
+                continue;
+            };
+            let Ok(image) = canvas.create_image_empty(width as usize, height as usize, PixelFormat::Rgba8, flags)
+            else {
+                continue;
+            };
+            self.frame_images.push(image);
+            let outer = self.abs_base;
+            self.abs_base = group.abs_transform().pre_concat(place);
+            canvas.save();
+            canvas.with_render_target(RenderTarget::Image(image), |canvas| {
+                canvas.clear_rect(0, 0, width, height, Color::rgbaf(0.0, 0.0, 0.0, 0.0));
+                canvas.reset_transform();
+                canvas.reset_scissor();
+                canvas.translate(-(x as f32), -(y as f32));
+                canvas.set_transform(&self.root_device);
+                self.draw_nodes(canvas, root.children());
+            });
+            canvas.restore();
+            self.abs_base = outer;
+            let mut picture = image;
+            if linear {
+                let converted = canvas.create_image_empty(
+                    width as usize,
+                    height as usize,
+                    PixelFormat::Rgba8,
+                    ImageFlags::PREMULTIPLIED,
+                );
+                if let Ok(converted) = converted {
+                    self.frame_images.push(converted);
+                    if canvas
+                        .filter_image_chain(converted, &[ImageFilter::SrgbToLinearRgb], image)
+                        .is_ok()
+                    {
+                        picture = converted;
+                    }
+                }
+            }
+            self.filter_images.insert((key(group), node), picture);
+        }
+    }
+
+    /// The group's filter as a graph chain, when no other route draws it.
+    fn graph_chain(&self, canvas: &Canvas, group: &usvg::Group) -> Option<filters::GraphChain> {
+        let filters = self.filters(group);
+        if filters.is_empty()
+            || filters::drop_shadow(filters).is_some()
+            || filters::blur_blend(filters).is_some()
+            || self.turbulence_plan(canvas, group).is_some()
+            || filters::layer_chain(group, filters, self.scale, self.root_device).complete
+        {
+            return None;
+        }
+        filters::graph_chain(group, filters, self.scale, self.root_device)
+    }
+
+    /// The graph chain's passes as layer filters: a flood a blend reads becomes a one-pixel image, the source
+    /// graphic it reads and an `feImage` the group's precaptures. `None` when one is missing.
+    fn graph_passes(&mut self, canvas: &mut Canvas, group: &usvg::Group) -> Option<Vec<ImageFilter>> {
+        let graph = self.graph_chain(canvas, group)?;
+        let (w, h) = self.opts.frame;
+        let mut passes = Vec::with_capacity(graph.passes.len());
+        for pass in graph.passes {
+            passes.push(match pass {
+                filters::GraphPass::Filter(filter) => filter,
+                filters::GraphPass::BlendFlood { mode, color, region } => {
+                    let backdrop = canvas
+                        .create_image_empty(
+                            1,
+                            1,
+                            PixelFormat::Rgba8,
+                            ImageFlags::PREMULTIPLIED | ImageFlags::NEAREST,
+                        )
+                        .ok()?;
+                    self.frame_images.push(backdrop);
+                    canvas.with_render_target(RenderTarget::Image(backdrop), |canvas| {
+                        canvas.clear_rect(0, 0, 1, 1, color);
+                    });
+                    let [x, y, width, height] = region;
+                    ImageFilter::Blend {
+                        mode,
+                        backdrop,
+                        x,
+                        y,
+                        width,
+                        height,
+                    }
+                }
+                filters::GraphPass::CompositeImage {
+                    operator,
+                    other_first,
+                    node,
+                    region: [x, y, width, height],
+                    ..
+                } => ImageFilter::Composite {
+                    operator,
+                    other: femtovg::CompositeInput::Image {
+                        image: *self.filter_images.get(&(key(group), node))?,
+                        x: x as f32,
+                        y: y as f32,
+                        width: width as f32,
+                        height: height as f32,
+                    },
+                    other_first,
+                },
+                filters::GraphPass::BlendSource { mode, .. } => ImageFilter::Blend {
+                    mode,
+                    backdrop: *self.blend_sources.get(&key(group))?,
+                    x: 0.0,
+                    y: 0.0,
+                    width: w as f32,
+                    height: h as f32,
+                },
+            });
+        }
+        Some(passes)
     }
 
     fn turbulence_plan(&self, canvas: &Canvas, group: &usvg::Group) -> Option<NoisePlan> {
@@ -491,8 +647,32 @@ impl Painter {
         // A filter this backend cannot run takes its subtree with it when it replaces the source graphic: that
         // source is routinely a shape never meant to be seen, so drawing it raw is worse than drawing nothing.
         let plan = self.turbulence_plan(canvas, group);
-        let chain = filters::layer_chain(group, filters, self.scale, self.root_device);
-        let mapped = plan.is_some() || filters::blur_blend(filters).is_some() || chain.complete;
+        let mut chain = filters::layer_chain(group, filters, self.scale, self.root_device);
+        let mut mapped = plan.is_some() || filters::blur_blend(filters).is_some() || chain.complete;
+        // A chain none of the idioms covers may still run as a graph of composites.
+        if !mapped {
+            if let Some(passes) = self.graph_passes(canvas, group) {
+                chain = LayerChain {
+                    passes,
+                    linear: false,
+                    complete: true,
+                    with_source: None,
+                    stopped_at: None,
+                };
+                mapped = true;
+            }
+        }
+        // A drop shadow is drawn with the canvas shadow, whatever its chain.
+        if !mapped && filters::drop_shadow(filters).is_none() {
+            self.stats.filters_unmapped += 1;
+            if self.opts.filter_log {
+                eprintln!(
+                    "filter not run: stops at {} in {}",
+                    chain.stopped_at.unwrap_or("its start"),
+                    filters::describe(filters)
+                );
+            }
+        }
         if !mapped && filters.iter().any(|f| filters::replaces_source(f)) {
             self.stats.filters_skipped += 1;
             return;
@@ -845,8 +1025,15 @@ impl Painter {
                 } else {
                     ImageFlags::GENERATE_MIPMAPS
                 };
-                if let Ok(id) = canvas.load_image_mem(data, flags) {
-                    self.frame_images.push(id);
+                let pixelated = flags == ImageFlags::NEAREST;
+                let cache_key = (Arc::as_ptr(data) as usize, pixelated);
+                let cached = self.rasters.get(&cache_key).map(|(_, id)| *id);
+                let loaded = cached.or_else(|| {
+                    let id = canvas.load_image_mem(data, flags).ok()?;
+                    self.rasters.insert(cache_key, (data.clone(), id));
+                    Some(id)
+                });
+                if let Some(id) = loaded {
                     let mut rect = Path::new();
                     rect.rect(0.0, 0.0, size.width(), size.height());
                     let mut paint = Paint::image(id, 0.0, 0.0, size.width(), size.height(), 0.0, 1.0);

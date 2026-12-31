@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+  <!-- Firefox layout/reftests/svg/filters/feComposite-2-ref.svg. -->
+  <rect x="0" y="0" width="50" height="100" fill="#00ff00"/>
+  <rect x="0" y="0" width="50" height="100" fill="#ff0000" opacity="0.5"/>
+  <rect x="50" y="0" width="50" height="100" fill="#ff0000" opacity="0.5"/>
+  <rect x="100" y="0" width="50" height="100" fill="#808080"/>
+</svg>

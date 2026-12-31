@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+  <!-- Firefox layout/reftests/svg/filters/feComposite-1.svg, filters f1 to f6, at half size in two rows so every
+       edge lands on a pixel boundary at each framing: a flood composited with the source graphic under each
+       operator, the result cropped to a subregion inset by a tenth of the bounding box. Half of each group is
+       transparent, so each operator shows both where the source is and where it is not. -->
+  <filter id="f1" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1">
+    <feFlood flood-color="#ff0000" flood-opacity="0.5" result="flood"/>
+    <feComposite x="10%" y="10%" width="80%" height="80%" style="color-interpolation-filters:sRGB" in="flood" operator="over" in2="SourceGraphic"/>
+  </filter>
+  <g filter="url(#f1)">
+    <rect x="0" y="0" width="25" height="50" fill="#00ff00"/>
+    <rect x="25" y="0" width="25" height="50" fill="#00ff00" opacity="0"/>
+  </g>
+  <filter id="f2" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1">
+    <feFlood flood-color="#ff0000" result="flood"/>
+    <feComposite x="10%" y="10%" width="80%" height="80%" style="color-interpolation-filters:sRGB" in="flood" operator="in" in2="SourceGraphic"/>
+  </filter>
+  <g filter="url(#f2)">
+    <rect x="50" y="0" width="25" height="50" fill="#00ff00"/>
+    <rect x="75" y="0" width="25" height="50" fill="#00ff00" opacity="0"/>
+  </g>
+  <filter id="f3" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1">
+    <feFlood flood-color="#ff0000" result="flood"/>
+    <feComposite x="10%" y="10%" width="80%" height="80%" style="color-interpolation-filters:sRGB" in="flood" operator="out" in2="SourceGraphic"/>
+  </filter>
+  <g filter="url(#f3)">
+    <rect x="100" y="0" width="25" height="50" fill="#00ff00"/>
+    <rect x="125" y="0" width="25" height="50" fill="#00ff00" opacity="0"/>
+  </g>
+  <filter id="f4" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1">
+    <feFlood flood-color="#ff0000" flood-opacity="0.5" result="flood"/>
+    <feComposite x="10%" y="10%" width="80%" height="80%" style="color-interpolation-filters:sRGB" in="flood" operator="atop" in2="SourceGraphic"/>
+  </filter>
+  <g filter="url(#f4)">
+    <rect x="0" y="50" width="25" height="50" fill="#00ff00"/>
+    <rect x="25" y="50" width="25" height="50" fill="#00ff00" opacity="0"/>
+  </g>
+  <filter id="f5" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1">
+    <feFlood flood-color="#ff0000" result="flood"/>
+    <feComposite x="10%" y="10%" width="80%" height="80%" style="color-interpolation-filters:sRGB" in="flood" operator="xor" in2="SourceGraphic"/>
+  </filter>
+  <g filter="url(#f5)">
+    <rect x="50" y="50" width="25" height="50" fill="#00ff00"/>
+    <rect x="75" y="50" width="25" height="50" fill="#00ff00" opacity="0"/>
+  </g>
+  <filter id="f6" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1">
+    <feFlood flood-color="#ff0000" result="flood"/>
+    <feComposite x="10%" y="10%" width="80%" height="80%" style="color-interpolation-filters:sRGB" in="flood" operator="arithmetic" in2="SourceGraphic" k2="1" k3="1"/>
+  </filter>
+  <g filter="url(#f6)">
+    <rect x="100" y="50" width="25" height="50" fill="#00ff00"/>
+    <rect x="125" y="50" width="25" height="50" fill="#00ff00" opacity="0"/>
+  </g>
+</svg>

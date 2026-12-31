@@ -121,42 +121,10 @@ impl GlTexture {
 
         let flags = texture.info.flags();
 
-        if flags.contains(ImageFlags::GENERATE_MIPMAPS) {
-            if flags.contains(ImageFlags::NEAREST) {
-                unsafe {
-                    context.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MIN_FILTER,
-                        glow::NEAREST_MIPMAP_NEAREST as i32,
-                    );
-                }
-            } else {
-                unsafe {
-                    context.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MIN_FILTER,
-                        glow::LINEAR_MIPMAP_LINEAR as i32,
-                    );
-                }
-            }
-        } else if flags.contains(ImageFlags::NEAREST) {
-            unsafe {
-                context.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-            }
-        } else {
-            unsafe {
-                context.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            }
-        }
-
-        if flags.contains(ImageFlags::NEAREST) {
-            unsafe {
-                context.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            }
-        } else {
-            unsafe {
-                context.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            }
+        let (min_filter, mag_filter) = Self::filters(flags);
+        unsafe {
+            context.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min_filter);
+            context.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, mag_filter);
         }
 
         if flags.contains(ImageFlags::REPEAT_X) {
@@ -200,6 +168,38 @@ impl GlTexture {
         }
 
         Ok(texture)
+    }
+
+    /// The minification and magnification filters an image's flags ask for.
+    fn filters(flags: ImageFlags) -> (i32, i32) {
+        let nearest = flags.contains(ImageFlags::NEAREST);
+        let min_filter = match (flags.contains(ImageFlags::GENERATE_MIPMAPS), nearest) {
+            (true, true) => glow::NEAREST_MIPMAP_NEAREST,
+            (true, false) => glow::LINEAR_MIPMAP_LINEAR,
+            (false, true) => glow::NEAREST,
+            (false, false) => glow::LINEAR,
+        };
+        let mag_filter = if nearest { glow::NEAREST } else { glow::LINEAR };
+        (min_filter as i32, mag_filter as i32)
+    }
+
+    /// Binds the texture and makes its lookups take the one texel under the
+    /// coordinate (`texel_reads`), or filter again the way its flags ask.
+    /// GLSL ES 1.00 has no texel fetch: this is how a pass reads 1:1.
+    pub fn set_texel_reads(&self, context: &glow::Context, texel_reads: bool) {
+        if self.external {
+            return;
+        }
+        let (min_filter, mag_filter) = if texel_reads {
+            (glow::NEAREST as i32, glow::NEAREST as i32)
+        } else {
+            Self::filters(self.info.flags())
+        };
+        unsafe {
+            context.bind_texture(glow::TEXTURE_2D, Some(self.id));
+            context.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min_filter);
+            context.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, mag_filter);
+        }
     }
 
     pub fn id(&self) -> <glow::Context as glow::HasContext>::Texture {

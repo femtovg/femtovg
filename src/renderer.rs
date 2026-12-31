@@ -511,6 +511,10 @@ pub enum ShaderType {
     /// Blend shader (SVG `feBlend`): the image over the backdrop bound in the
     /// glyph-texture slot, with one of the sixteen blend modes.
     FilterImageBlend,
+    /// Composite shader (SVG `feComposite`): the image and a second input -
+    /// the texture bound in the glyph-texture slot, or a color - under a
+    /// Porter-Duff operator or `arithmetic`.
+    FilterImageComposite,
     /// Morphology shader (SVG `feMorphology`), one axis per draw like the
     /// blur: the per-channel maximum or minimum within a radius.
     FilterImageMorphology,
@@ -546,6 +550,7 @@ impl ShaderType {
             Self::FilterImageMorphology => 16,
             Self::FilterImageOffset => 17,
             Self::FillBlur => 18,
+            Self::FilterImageComposite => 19,
         }
     }
 

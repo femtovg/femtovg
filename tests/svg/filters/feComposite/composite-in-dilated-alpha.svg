@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+  <!-- WPT css/filter-effects/fecomposite-non-zero-inoffset-001.html (Chromium bug 391200), with the filtered box as
+       an SVG rect and a radius of 5 for 1, which is whole pixels at each framing: a flood kept inside the dilated
+       alpha covers the rect and what the dilation adds on every side. -->
+  <filter id="filter" x="-0.5" y="-0.5" width="2" height="2">
+    <feFlood result="outlineColor" flood-color="green"/>
+    <feMorphology in="SourceAlpha" operator="dilate" radius="5"/>
+    <feComposite operator="in" in="outlineColor"/>
+  </filter>
+  <rect x="15" y="15" width="70" height="70" fill="red" filter="url(#filter)"/>
+</svg>
