@@ -40,6 +40,9 @@ pub enum ErrorKind {
     ImageUpdateWithDifferentFormat,
     /// The specified image format is not supported.
     UnsupportedImageFormat,
+    /// The WGPU renderer cannot create an image that is empty, or wider or taller
+    /// than [`crate::Renderer::max_texture_size`].
+    UnsupportedImageSize,
     /// The requested operation is not supported (for example screenshot by wgpu renderer).
     UnsupportedOperation,
     /// Acquiring another transient image (a layer backing store, filter scratch,

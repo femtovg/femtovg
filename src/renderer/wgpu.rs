@@ -1787,6 +1787,12 @@ impl Renderer for WGPURenderer {
     }
 
     fn alloc_image(&mut self, info: crate::ImageInfo) -> Result<Self::Image, crate::ErrorKind> {
+        // wgpu reports a size it cannot create through the device's error
+        // handler, which panics by default, and not to us.
+        let sizes = 1..=self.max_texture_size();
+        if !sizes.contains(&info.width()) || !sizes.contains(&info.height()) {
+            return Err(crate::ErrorKind::UnsupportedImageSize);
+        }
         Ok(Image {
             texture: Texture::Internal(self.context.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
