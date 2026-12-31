@@ -2,6 +2,8 @@
 //! offscreen render that returns tightly packed RGBA8 rows.
 #![allow(dead_code)]
 
+#[cfg(feature = "textlayout")]
+pub mod avar_font;
 pub mod blend;
 pub mod pipelines;
 

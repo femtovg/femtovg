@@ -552,7 +552,7 @@ fn shape_word(
                 bearing_y: 0.0,
             };
 
-            if let Some(glyph) = font.glyph(&font_face, g.glyph_id, &normalized_coords) {
+            if let Some(glyph) = font.glyph(g.glyph_id, &normalized_coords) {
                 g.width = glyph.metrics.width * scale;
                 g.height = glyph.metrics.height * scale;
                 g.bearing_y = glyph.metrics.bearing_y * scale;
