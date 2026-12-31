@@ -35,6 +35,7 @@ Commands:
            time (pipeline compiles and atlas creation included), then the median, 95th percentile and
            minimum over frames 2..N of the encode time (scene walk and flush) and the wall time (to
            GPU completion), and the run's user and system CPU seconds.
+           cpu.mean_ms averages CPU time over frames 2..N. user_s and sys_s include frame 1.
   ladder   Draws one frame per zoom on one persistent canvas, as a zoom gesture does, and writes
            OUTPREFIX.00.png, OUTPREFIX.01.png, ...
   soak     Draws every SVG listed in LIST.txt (one path per line) at each zoom (default 1,2,4) for
@@ -266,8 +267,8 @@ fn render(args: &Args) -> Result<(), String> {
     if args.stats {
         let mut timing = JsonLine::new();
         timing
-            .ms("encode_ms", time.encode.as_secs_f64() * 1e3)
-            .ms("wall_ms", time.wall.as_secs_f64() * 1e3);
+            .number("encode_ms", time.encode.as_secs_f64() * 1e3)
+            .number("wall_ms", time.wall.as_secs_f64() * 1e3);
         print_stats(&session, 1, timing, baseline);
     }
     Ok(())
@@ -284,6 +285,7 @@ fn time(args: &Args) -> Result<(), String> {
     let baseline = start_sampling(args.stats);
     let cpu_before = stats::rusage();
     let first = session.draw(&tree, args.zoom);
+    let steady = stats::rusage();
     let (mut encode, mut wall) = (Vec::new(), Vec::new());
     for _ in 1..args.frames {
         let t = session.draw(&tree, args.zoom);
@@ -291,17 +293,21 @@ fn time(args: &Args) -> Result<(), String> {
         wall.push(t.wall.as_secs_f64() * 1e3);
     }
     let cpu = stats::rusage();
+    let mut cpu_time = JsonLine::new();
+    let cpu_s = (cpu.user_s - steady.user_s) + (cpu.sys_s - steady.sys_s);
+    cpu_time.number("mean_ms", cpu_s * 1e3 / wall.len() as f64);
     let mut json = JsonLine::new();
     json.int("frames", args.frames as u64)
-        .ms("first_ms", first.wall.as_secs_f64() * 1e3)
+        .number("first_ms", first.wall.as_secs_f64() * 1e3)
+        .object("cpu", cpu_time)
         .object("encode", stats::summary(&encode))
         .object("wall", stats::summary(&wall))
-        .ms("user_s", cpu.user_s - cpu_before.user_s)
-        .ms("sys_s", cpu.sys_s - cpu_before.sys_s);
+        .number("user_s", cpu.user_s - cpu_before.user_s)
+        .number("sys_s", cpu.sys_s - cpu_before.sys_s);
     println!("{}", json.finish());
     if args.stats {
         let mut timing = JsonLine::new();
-        timing.ms("first_ms", first.wall.as_secs_f64() * 1e3);
+        timing.number("first_ms", first.wall.as_secs_f64() * 1e3);
         print_stats(&session, args.frames, timing, baseline);
     }
     Ok(())
@@ -346,7 +352,11 @@ fn soak(args: &Args) -> Result<(), String> {
         match svg::load(file, &options) {
             Ok((tree, d)) => {
                 dropped += d;
-                trees.push((file.to_string(), tree));
+                let name = std::path::Path::new(file)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(file);
+                trees.push((name, tree));
             }
             Err(e) => eprintln!("svg-harness: skipped {e}"),
         }
@@ -354,11 +364,25 @@ fn soak(args: &Args) -> Result<(), String> {
     let mut session = Session::new(args.scene.clone(), args.canvas)?;
     session.painter.stats.invalid_filter_refs_dropped += dropped;
     mem::start();
-    let mut csv = String::from(
-        "pass,file,zoom,wall_ms,cpu_ms,transient_bytes,maxrss,peak_footprint,peak_graphics,\
-         footprint_after,graphics_after,passes,command_buffers\n",
-    );
-    let optional = |value: Option<u64>| value.map(|v| v.to_string()).unwrap_or_default();
+    // Keep file I/O outside the measured passes.
+    let mut csv = csv::Writer::from_writer(Vec::new());
+    let csv_error = |e: csv::Error| format!("{out_csv}: {e}");
+    csv.write_record([
+        "pass",
+        "file",
+        "zoom",
+        "wall_ms",
+        "cpu_ms",
+        "transient_bytes",
+        "maxrss",
+        "peak_footprint",
+        "peak_graphics",
+        "footprint_after",
+        "graphics_after",
+        "passes",
+        "command_buffers",
+    ])
+    .map_err(csv_error)?;
     for pass in 0..args.passes {
         for (name, tree) in &trees {
             for &zoom in &zooms {
@@ -369,19 +393,22 @@ fn soak(args: &Args) -> Result<(), String> {
                 let (peak, held) = (mem::peaks(), mem::now());
                 let (passes, command_buffers) = session.render_passes();
                 let cpu_ms = (after.user_s + after.sys_s - before.user_s - before.sys_s) * 1e3;
-                let short = std::path::Path::new(name)
-                    .file_stem()
-                    .map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
-                csv.push_str(&format!(
-                    "{pass},{short},{zoom},{:.3},{cpu_ms:.3},{},{},{},{},{},{},{passes},{command_buffers}\n",
+                csv.serialize((
+                    pass,
+                    name,
+                    zoom,
                     t.wall.as_secs_f64() * 1e3,
+                    cpu_ms,
                     session.transient_bytes,
                     after.maxrss,
-                    optional(peak.map(|p| p.footprint)),
-                    optional(peak.map(|p| p.graphics)),
-                    optional(held.map(|p| p.footprint)),
-                    optional(held.map(|p| p.graphics)),
-                ));
+                    peak.map(|p| p.footprint),
+                    peak.map(|p| p.graphics),
+                    held.map(|p| p.footprint),
+                    held.map(|p| p.graphics),
+                    passes,
+                    command_buffers,
+                ))
+                .map_err(csv_error)?;
             }
         }
         eprintln!(
@@ -389,7 +416,8 @@ fn soak(args: &Args) -> Result<(), String> {
             (pass + 1) * trees.len() * zooms.len()
         );
     }
-    std::fs::write(out_csv, csv).map_err(|e| format!("{out_csv}: {e}"))?;
+    let bytes = csv.into_inner().map_err(|e| format!("{out_csv}: {e}"))?;
+    std::fs::write(out_csv, bytes).map_err(|e| format!("{out_csv}: {e}"))?;
     if args.stats {
         print_stats(&session, args.passes * trees.len() * zooms.len(), JsonLine::new(), None);
     }

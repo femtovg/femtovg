@@ -12,3 +12,4 @@ usvg = "0.51.0"
 wgpu = "31.0.1"
 pollster = "1.0"
 image = { version = "0.25.0", default-features = false, features = ["png"] }
+csv = "1"

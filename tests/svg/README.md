@@ -31,7 +31,8 @@ A pair that every engine renders differently is reported as reference-inconsiste
   toward the browsers in recent releases, is still more than 1 % off a browser, or is cited in an issue. The
   linear-gradient and mask `color-interpolation` probes adapt resvg tests (MIT OR Apache-2.0).
 - `issues/<N>`: reductions cited in issue #N, MIT OR Apache-2.0. A few adapt resvg tests (MIT OR Apache-2.0);
-  `issues/424/shoe_merged.svg` is an SVGenius icon (Apache-2.0).
+  `issues/424/shoe_merged.svg` is an SVGenius icon (Apache-2.0). The `issues/426` label probes name macOS fonts
+  (Arial, Hiragino Sans GB, Geeza Pro); elsewhere they fall back to other faces.
 
 `reftests.py` judges a pair in Chromium, Firefox and WebKit. A pair that one engine renders apart still counts if
 another renders it alike:

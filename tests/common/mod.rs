@@ -98,6 +98,17 @@ fn headless_device_with_texture_limit(limit: Option<u32>) -> Option<(wgpu::Devic
     Some((device, queue))
 }
 
+/// The backend's admission charge for one plain RGBA layer of this size.
+pub fn layer_store_cost(canvas: &Canvas<WGPURenderer>, width: u32, height: u32) -> usize {
+    use femtovg::{renderer::Renderer, ImageInfo};
+    canvas.renderer().transient_image_cost(ImageInfo::new(
+        ImageFlags::PREMULTIPLIED | ImageFlags::FLIP_Y,
+        width as usize,
+        height as usize,
+        PixelFormat::Rgba8,
+    ))
+}
+
 /// Renders `draw` on a fresh canvas of `width` x `height` cleared to `clear`
 /// and returns the RGBA8 pixels, rows tightly packed.
 pub fn render_rgba(

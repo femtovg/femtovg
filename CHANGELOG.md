@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `Paint::set_image_transform` / `with_image_transform`: an image paint carries
+  an affine transform from its own coordinate space into user space, applied
+  before the canvas transform, as `set_gradient_transform` does for gradients.
+  It is what SVG `patternTransform` and Canvas 2D `CanvasPattern.setTransform`
+  need: with `ImageFlags::REPEAT_X | REPEAT_Y` it draws sheared or non-uniformly
+  scaled repeating patterns, which the centre, size and angle of `Paint::image`
+  cannot express. A transform that is not invertible or not finite draws
+  nothing, as in Canvas 2D.
+- `WGPUDeviceContext`: renderers on one `wgpu::Device` can share their shaders,
+  layouts and pipelines. Create one with `new` or take a renderer's with
+  `WGPURenderer::device_context`, and pass it to
+  `WGPURenderer::new_with_device_context`.
 - `OpenGl::build_all_programs` builds the shader programs that `OpenGl::new` leaves
   to the first draw, and returns the error of the first that fails to build: call
   it after `new` to fall back to another renderer, or to build them ahead of time.
@@ -17,14 +29,57 @@ All notable changes to this project will be documented in this file.
   in the first frame that draws each new kind of paint (gradient, image, text,
   filter). Programs that are never drawn with take no driver memory. A draw whose
   program fails to build is skipped, and the error is logged.
+- Faster fills of paths with many contours, such as maps and QR codes.
+- WGPU uses memoryless stencil attachments for offscreen fills on adapters that
+  report a memory saving. An offscreen layer pays for a persistent stencil when
+  its clip needs one and the transient budget has room.
 
 ### Fixed
 
 - Concave fills no longer leave winding counts in the stencil past the quad
   that covers them (a feature thinner than the antialiasing fringe), which the
   next concave fill could paint outside its own shape.
+- OpenGL: after a frame that drew a layer, the next frame's first draws with
+  a gradient no longer land in the wrong place. The program they draw with
+  kept the view size of the last target it drew to, often the layer's; on
+  OpenGL ES phones a gradient background under any filtered element went
+  missing from the second frame on.
+- wgpu: fills and images are no longer missing on Mesa's `dzn`, the Vulkan driver
+  that WSL2 uses. It forgets the index buffer they are drawn through when a
+  stroke or text is drawn before the first fill of a render pass.
 - wgpu: a layer that reuses a pooled store no longer inherits the stencil clip
   of the layer that used it before. Its fills drew only where the old clip was.
+- Text from the glyph atlas no longer moves a pixel depending on what the canvas
+  drew before, and follows a fractional position without the `swash` feature:
+  glyphs are placed on device pixels and drawn at their own size, not stretched.
+- Text drawn from the glyph atlas no longer depends on the text drawn before it.
+  The atlas keyed font sizes and stroke widths in tenths of a pixel, but drew each
+  glyph at the size and width of the first draw in its tenth, so a later size in
+  that tenth was drawn at the first one's size, and a stroke width whose half
+  rounds up differently was drawn 1 px off. Sizes and widths are now keyed in
+  64ths of a pixel, as FreeType takes char sizes, and each glyph is drawn at the
+  size and width of its key: at most 1/128 px from the size asked for.
+  Glyph masks drawn as paths (strokes, and fills without `swash`) are also keyed
+  on the device pixel ratio, which sets the tolerances they are flattened with:
+  after `set_size` changed it, masks flattened for the old ratio were reused.
+  Such a mask is also drawn relative to its atlas cell, so it no longer changes
+  by a sample at an edge with where in the atlas its cell is.
+- Antialiased fills keep their edge at acute convex corners and no longer
+  draw spikes where a flattened curve doubles back. Thin compound fills such
+  as rings use the coverage mask up to the two-pixel threshold.
+- Color bitmap glyphs (PNG emoji) are drawn as CoreText and the browsers draw
+  them: at the whole size nearest the font size, with their bottom left corner on
+  a whole pixel, resized from the strike with a Catmull-Rom filter instead of
+  point-sampled, and Apple Color Emoji an eighth of an em lower. Rotated, skewed,
+  scaled unevenly or above 92 px on the device, they are resized to their size on
+  the device and sampled linearly, where they were drawn in blocks, and are no
+  longer decoded again in every frame. Mirrored, they were not drawn at all.
+  Both text backends (`textlayout` with `image-loading`, and `swash`) draw them
+  alike.
+- `Canvas::clear_rect` on OpenGL stores the premultiplied color, as the WGPU
+  renderer does. A translucent clear stored the straight color, which drew too
+  bright when the target was composited (rgba(128, 128, 128, 0.5) over white
+  gave 255 instead of 191).
 
 ## [0.29.1] - 2026-12-05
 

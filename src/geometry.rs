@@ -319,6 +319,31 @@ impl Transform2D {
         ])
     }
 
+    /// The inverse, however small the determinant, or `None` where there is none: a zero or
+    /// non-finite determinant. [`Self::inverse`] gives up below a determinant of 1e-6, which a
+    /// scale of 0.0009 on both axes is under.
+    pub(crate) fn exact_inverse(&self) -> Option<Self> {
+        let [a, b, c, d, x, y] = self.0.map(f64::from);
+        let det = a * d - c * b;
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        // The arithmetic of `inverse`, so that the two agree to the bit where both answer.
+        let invdet = 1.0 / det;
+        let inverse = [
+            d * invdet,
+            -b * invdet,
+            -c * invdet,
+            a * invdet,
+            (c * y - d * x) * invdet,
+            (b * x - a * y) * invdet,
+        ];
+        inverse
+            .iter()
+            .all(|value| value.is_finite())
+            .then(|| Self(inverse.map(|value| value as f32)))
+    }
+
     /// Transforms a point using the current transformation matrix.
     pub fn transform_point(&self, sx: f32, sy: f32) -> (f32, f32) {
         let &Self([a, b, c, d, x, y]) = self;

@@ -6,8 +6,9 @@
 #![cfg(feature = "wgpu")]
 
 use femtovg::{
-    renderer::WGPURenderer, BlendFactor, Canvas, Color, DrawCommand, FillRule, GlyphDrawCommands, ImageFilter,
-    ImageFlags, LayerEffects, Paint, Path, PixelFormat, Quad,
+    renderer::{WGPUDeviceContext, WGPURenderer},
+    BlendFactor, Canvas, Color, DrawCommand, FillRule, GlyphDrawCommands, ImageFilter, ImageFlags, LayerEffects, Paint,
+    Path, PixelFormat, Quad,
 };
 
 mod common;
@@ -167,4 +168,148 @@ fn alternating_flushes_reuse_their_pipelines_after_the_first_round() {
         "{settled} pipelines were alive after the first round, but the second round's flushes left {:?}",
         rounds[1]
     );
+}
+
+/// Two renderers sharing a [`WGPUDeviceContext`] handle reuse the same
+/// pipeline layouts and cached render pipelines.
+#[test]
+fn device_context_reuses_layouts_and_pipelines_across_renderers() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let baseline_pl = device.get_internal_counters().hal.pipeline_layouts.read();
+
+    let context = WGPUDeviceContext::new(device.clone(), queue.clone());
+    let mut canvas_a = Canvas::new(WGPURenderer::new_with_device_context(&context)).expect("canvas_a");
+    let mut canvas_b = Canvas::new(WGPURenderer::new_with_device_context(
+        &canvas_a.renderer().device_context(),
+    ))
+    .expect("canvas_b");
+
+    assert_eq!(
+        device.get_internal_counters().hal.pipeline_layouts.read() - baseline_pl,
+        2,
+        "shared renderers should create only 2 draw pipeline layouts"
+    );
+
+    let target = target(&device);
+    let red = Paint::color(Color::rgb(255, 0, 0));
+    canvas_a.set_size(SIZE, SIZE, 1.0);
+    canvas_b.set_size(SIZE, SIZE, 1.0);
+
+    canvas_a.fill_path(&rect(), &red);
+    let after_a = live_pipelines_after_flush(&device, &queue, &mut canvas_a, &target);
+
+    canvas_b.fill_path(&rect(), &red);
+    let after_b = live_pipelines_after_flush(&device, &queue, &mut canvas_b, &target);
+    assert_eq!(
+        after_b, after_a,
+        "second renderer sharing WGPUDeviceContext should reuse all {after_a} cached pipelines"
+    );
+}
+
+/// Renderers created with [`WGPURenderer::new`] do not implicitly share
+/// layouts or pipeline caches through global or thread-local state.
+#[test]
+fn unshared_renderers_keep_independent_layouts_and_pipelines() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let baseline_pl = device.get_internal_counters().hal.pipeline_layouts.read();
+
+    let mut canvas_a = Canvas::new(WGPURenderer::new(device.clone(), queue.clone())).expect("canvas_a");
+    let mut canvas_b = Canvas::new(WGPURenderer::new(device.clone(), queue.clone())).expect("canvas_b");
+
+    assert_eq!(
+        device.get_internal_counters().hal.pipeline_layouts.read() - baseline_pl,
+        4,
+        "two unshared renderers should each create their own 2 pipeline layouts"
+    );
+
+    let target = target(&device);
+    let red = Paint::color(Color::rgb(255, 0, 0));
+    canvas_a.set_size(SIZE, SIZE, 1.0);
+    canvas_b.set_size(SIZE, SIZE, 1.0);
+
+    canvas_a.fill_path(&rect(), &red);
+    let after_a = live_pipelines_after_flush(&device, &queue, &mut canvas_a, &target);
+
+    canvas_b.fill_path(&rect(), &red);
+    let after_b = live_pipelines_after_flush(&device, &queue, &mut canvas_b, &target);
+    assert_eq!(
+        after_b,
+        2 * after_a,
+        "two unshared renderers should keep independent pipeline caches"
+    );
+}
+
+/// Concurrent flushes across threads sharing a [`WGPUDeviceContext`] compile
+/// disjoint pipeline states in parallel and deduplicate shared ones.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn device_context_concurrent_flushes_share_pipelines_across_threads() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let factors = [
+        BlendFactor::One,
+        BlendFactor::OneMinusSrcAlpha,
+        BlendFactor::Zero,
+        BlendFactor::SrcColor,
+        BlendFactor::OneMinusSrcColor,
+        BlendFactor::DstColor,
+        BlendFactor::OneMinusDstColor,
+        BlendFactor::SrcAlpha,
+        BlendFactor::DstAlpha,
+        BlendFactor::OneMinusDstAlpha,
+    ];
+    let context = WGPUDeviceContext::new(device.clone(), queue.clone());
+    let barrier = std::sync::Barrier::new(2);
+
+    // Thread 0 draws blend states 0..10; thread 1 draws 5..15 (5 shared, 10 disjoint = 15 unique).
+    let ranges = [0usize..10, 5..15];
+    let command_buffers: Vec<wgpu::CommandBuffer> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .into_iter()
+            .map(|range| {
+                let context = context.clone();
+                let target = target(&device);
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut canvas = Canvas::new(WGPURenderer::new_with_device_context(&context)).expect("canvas");
+                    canvas.set_size(SIZE, SIZE, 1.0);
+                    let red = Paint::color(Color::rgb(255, 0, 0)).with_anti_alias(false);
+                    for i in range {
+                        canvas.global_composite_blend_func_separate(
+                            factors[i % 10],
+                            factors[i / 10],
+                            BlendFactor::One,
+                            BlendFactor::OneMinusSrcAlpha,
+                        );
+                        canvas.fill_path(&rect(), &red);
+                    }
+                    barrier.wait();
+                    canvas
+                        .flush_to_output(&target)
+                        .expect("flush_to_output produced no command buffer")
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("thread panicked"))
+            .collect()
+    });
+
+    queue.submit(command_buffers);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("device poll failed");
+
+    let live = device.get_internal_counters().hal.render_pipelines.read();
+    assert_eq!(
+        live, 15,
+        "concurrent flushes should share the 5 overlapping pipelines and keep 15 unique pipelines total"
+    );
+    drop(context);
 }
