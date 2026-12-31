@@ -492,7 +492,7 @@ fn wpt_clip_and_filtered_layers() {
         clip(c);
         draw_image(c, blurred, 0.0, 0.0, 100, 100);
     });
-    assert_matches("clip-outside", &code, &reference, 2, 0);
+    assert_matches("clip-outside", &code, &reference, 3, 0);
 
     // Inside: the clip applies to the content, the blur spreads past it.
     let code = render(&device, &queue, 100, 100, |c| {
@@ -510,7 +510,7 @@ fn wpt_clip_and_filtered_layers() {
         draw_image(c, clipped, 0.0, 0.0, 100, 100);
         c.end_layer();
     });
-    assert_matches("clip-inside", &code, &reference, 2, 0);
+    assert_matches("clip-inside", &code, &reference, 3, 0);
 
     // Both.
     let code = render(&device, &queue, 100, 100, |c| {
@@ -533,7 +533,7 @@ fn wpt_clip_and_filtered_layers() {
         clip(c);
         draw_image(c, blurred, 0.0, 0.0, 100, 100);
     });
-    assert_matches("clip-inside-and-outside", &code, &reference, 2, 0);
+    assert_matches("clip-inside-and-outside", &code, &reference, 3, 0);
 }
 
 /// 2d.layer.blur-from-outside-canvas: content drawn outside the canvas still

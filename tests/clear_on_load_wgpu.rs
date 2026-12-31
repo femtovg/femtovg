@@ -1,7 +1,7 @@
 //! A clear of the whole target before anything is drawn into it is the load
 //! op of the target's render pass, not a quad drawn over what the pass
 //! loaded: on a tiler each tile then starts out as the color instead of
-//! being read from memory. The two must write the same bytes on the formats
+//! being read from memory. The two must write the same color on the formats
 //! a screen can have, and a clear of part of the target must stay a quad.
 //! Skips without a GPU adapter.
 #![cfg(feature = "wgpu")]
@@ -136,7 +136,11 @@ fn differing_clears(
                 canvas.fill_path(&path, &Paint::color(Color::rgb(10, 200, 30)));
                 canvas.clear_rect(0, 0, W, H, color);
             });
-            (cleared != drawn).then_some((color, cleared, drawn))
+            // Drivers encode a clear value and a shader's output to sRGB
+            // differently: they can be a level apart.
+            let tolerance = u8::from(format.has_srgb_suffix());
+            let differ = cleared.iter().zip(&drawn).any(|(a, b)| a.abs_diff(*b) > tolerance);
+            differ.then_some((color, cleared, drawn))
         })
         .collect()
 }
