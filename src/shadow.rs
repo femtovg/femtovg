@@ -190,6 +190,7 @@ where
         .store(transient::SHADOW_GRANULARITY);
         let limit = self.renderer.max_texture_size();
         if !plan.fits(limit) {
+            self.degraded.shadows_omitted += 1;
             return;
         }
         let (minx, miny) = plan.origin;
@@ -200,6 +201,7 @@ where
             .as_deref()
             .map_or(0, |passes| filter_work(passes, width, height));
         if !self.reserve_filter_work(work) {
+            self.degraded.shadows_omitted += 1;
             return;
         }
 
@@ -225,6 +227,7 @@ where
         // skipped rather than allocated, like a layer degrading.
         let Ok(coverage_image) = self.acquire_transient_image(width, height, image_flags) else {
             self.refund_filter_work(work);
+            self.degraded.shadows_omitted += 1;
             return;
         };
         // The blur kernel divides by sigma, so a zero (or sub-pixel) blur skips
@@ -243,12 +246,14 @@ where
                             self.rollback_transient_image(image);
                             self.rollback_transient_image(coverage_image);
                             self.refund_filter_work(work);
+                            self.degraded.shadows_omitted += 1;
                             return;
                         }
                     },
                     Err(_) => {
                         self.rollback_transient_image(coverage_image);
                         self.refund_filter_work(work);
+                        self.degraded.shadows_omitted += 1;
                         return;
                     }
                 }
@@ -640,6 +645,7 @@ fn shadow_passes_reuse_their_images() {
     );
     assert_eq!(canvas.transients.free.len(), 3);
     canvas.flush_to_output(());
+    canvas.purge_transients();
     assert_eq!(canvas.transients.images.len(), 0);
 }
 

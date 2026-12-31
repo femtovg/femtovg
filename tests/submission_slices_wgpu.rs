@@ -40,7 +40,15 @@ fn render(
     draw: impl FnOnce(&mut C),
 ) -> (Vec<u8>, Vec<u32>) {
     let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+    // Layers in images of their own, and so passes of their own.
+    renderer.set_shared_layer_budget(0);
     renderer.set_submission_slicing(slicing);
+    // The slices counted here are the configured ones, not the transient
+    // budget's (see pass_memory_wgpu.rs).
+    let draw = |c: &mut C| {
+        c.set_pass_memory_budget(usize::MAX);
+        draw(c)
+    };
     let (pixels, canvas) = render_rgba_on(device, queue, width, height, Color::white(), renderer, draw);
     (pixels, canvas.renderer().last_frame_slices().to_vec())
 }
@@ -335,6 +343,8 @@ fn frame_after_a_green_prepass(
     let prepass = prepass.finish();
 
     let mut renderer = WGPURenderer::new(device.clone(), queue.clone());
+    // Layers in images of their own, and so passes of their own.
+    renderer.set_shared_layer_budget(0);
     renderer.set_submission_slicing(slicing);
     let mut canvas = Canvas::new(renderer).expect("canvas");
     canvas.set_size(W, H, 1.0);

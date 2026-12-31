@@ -27,7 +27,10 @@ fn colorMatrixOn(premultiplied: vec4<f32>, params: Params) -> vec4<f32> {
 }
 
 fn renderColorMatrix(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    return colorMatrixOn(textureSample(image_texture, image_sampler, vertex.fpos.xy / params.extent), params);
+    // A pass that resamples reads between pixels, and stops at the outermost
+    // of its source's part of a page as at an image's edge.
+    let pos = clamp(vertex.ftcoord, params.inner_col.xy + 0.5, params.inner_col.zw - 0.5);
+    return colorMatrixOn(textureSample(image_texture, image_sampler, pos / params.extent), params);
 }
 
 // SVG feTurbulence (SVG 1.1 section 15.19), all four channels at once. The
@@ -95,7 +98,7 @@ fn renderTurbulence(vertex: VertexOutput, params: Params) -> vec4<f32> {
     let m1 = params.scissor_mat[1];
     let m2 = params.scissor_mat[2];
     let m3 = params.paint_mat[0];
-    let px = floor(vertex.fpos.xy);
+    let px = floor(vertex.ftcoord);
     let p = vec2<f32>(m0.x * px.x + m0.z * px.y + m1.x, m0.y * px.x + m0.w * px.y + m1.y);
     var v = p * m1.zw;
     let octaves = m2.x;
@@ -123,7 +126,7 @@ fn renderTurbulence(vertex: VertexOutput, params: Params) -> vec4<f32> {
 // The sRGB transfer curve as a pass (see transferColor): scissor_mat[0].x >
 // 0.5 converts linearRGB to sRGB, otherwise the reverse.
 fn renderTransfer(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    let c = textureSample(image_texture, image_sampler, vertex.fpos.xy / params.extent);
+    let c = textureSample(image_texture, image_sampler, vertex.ftcoord / params.extent);
     return transferColor(c, params.scissor_mat[0].x > 0.5);
 }
 
@@ -220,7 +223,7 @@ fn blendMode(mode: i32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
 }
 
 fn renderBlend(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    let uv = vertex.fpos.xy / params.extent;
+    let uv = vertex.ftcoord / params.extent;
     let buv = select(uv, vec2<f32>(uv.x, 1.0 - uv.y), params.scissor_mat[0].y > 0.5);
     let src = textureSample(image_texture, image_sampler, uv) * params.scissor_mat[0].z;
     let bd = textureSample(glyph_texture, glyph_sampler, buv);
@@ -257,13 +260,13 @@ fn renderBlend(vertex: VertexOutput, params: Params) -> vec4<f32> {
 fn renderMorphology(vertex: VertexOutput, params: Params) -> vec4<f32> {
     let radius: f32 = params.image_blur_filter_sigma;
     let dilate: bool = params.image_blur_filter_coeff.x > 0.5;
-    var acc: vec4<f32> = blurTap(vertex.fpos.xy, params);
+    var acc: vec4<f32> = blurTap(vertex.ftcoord, params);
     for (var i: f32 = 1.0; i <= 24.0; i += 1.0) {
         if (i > radius) {
             break;
         }
-        let before = blurTap(vertex.fpos.xy - i * params.image_blur_filter_direction, params);
-        let after = blurTap(vertex.fpos.xy + i * params.image_blur_filter_direction, params);
+        let before = blurTap(vertex.ftcoord - i * params.image_blur_filter_direction, params);
+        let after = blurTap(vertex.ftcoord + i * params.image_blur_filter_direction, params);
         if (dilate) {
             acc = max(acc, max(before, after));
         } else {
@@ -279,5 +282,5 @@ fn renderMorphology(vertex: VertexOutput, params: Params) -> vec4<f32> {
 // SVG feOffset: the image shifted by the (dx, dy) in the first two
 // parameter slots; what shifts in from beyond the image is transparent.
 fn renderOffset(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    return blurTap(vertex.fpos.xy - params.scissor_mat[0].xy, params);
+    return blurTap(vertex.ftcoord - params.scissor_mat[0].xy, params);
 }

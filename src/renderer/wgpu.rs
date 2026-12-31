@@ -19,6 +19,7 @@ use crate::RenderTarget;
 use crate::Scissor;
 use crate::Transform2D;
 
+use super::batches::{self, Cell, Plan, Step};
 use super::Renderer;
 
 pub use wgpu;
@@ -71,6 +72,45 @@ const UNIFORMARRAY_SIZE: usize = 16;
 const UNIFORM_BYTES: u64 = (UNIFORMARRAY_SIZE * 4 * 4) as u64;
 // A concave fill and a stencil stroke record two sets of params, every other command one.
 const UNIFORM_SLOTS_PER_COMMAND: u64 = 2;
+
+/// Driver memory a render pass holds until its submission completes, charged
+/// against the pass memory budget (see `PassMemory`). Measured as the growth
+/// of the process's graphics memory with a frame's passes, 71 to 1,465
+/// passes of blurred layers at 1080p: 2.4 MiB a pass on an M4 Max and 2.8 MiB
+/// on an iPhone 12 (A14), released when the submission completes. A backend
+/// not measured is charged as Metal is.
+const METAL_PASS_BYTES: u64 = 3 << 20;
+
+/// Vulkan's per-pass memory, which the canvas charges instead (see
+/// `Renderer::retained_pass_cost`), kept in the command pool of the encoder
+/// that recorded it. wgpu-hal resets pools without releasing their memory, so
+/// each pooled encoder keeps the most it ever recorded, and slicing a frame
+/// spread that over more encoders: a 1,465-pass frame went from 0.61 to
+/// 1.65 GB on an Adreno 740 when sliced, and ran 5.7 times slower in the
+/// kernel's GPU address allocator. So Vulkan frames are not sliced.
+///
+/// Measured: 0.14 MiB a pass on a Mali-G52, 0.10 on an Adreno 540, 0.40 on an
+/// Adreno 740; charged a little above, and 0.5 MiB on any other GPU.
+fn vulkan_pass_bytes(info: &wgpu::AdapterInfo) -> usize {
+    const KIB: usize = 1 << 10;
+    let name = info.name.to_ascii_lowercase();
+    if name.contains("mali") {
+        return 160 * KIB;
+    }
+    if let Some(model) = name.split("adreno").nth(1) {
+        let digits: String = model
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
+            .collect();
+        match digits.as_bytes() {
+            [b'5', _, _] => return 128 * KIB,
+            [b'7', _, _] => return 448 * KIB,
+            _ => {}
+        }
+    }
+    512 * KIB
+}
 
 /// Submits each frame in slices of render passes instead of one command
 /// buffer holding every pass; see [`WGPURenderer::set_submission_slicing`].
@@ -304,6 +344,18 @@ impl UniformArray {
             self.0[crate::renderer::params::GRADIENT_PREMULTIPLIED_INDEX] = 1.0;
         }
     }
+
+    /// See [`DITHER_ORIGIN_INDICES`](crate::renderer::params::DITHER_ORIGIN_INDICES).
+    /// Out of line: only the draws in a cropped layer have an origin.
+    #[cold]
+    #[inline(never)]
+    pub fn set_dither_origin(&mut self, shader_type: ShaderType, origin: [f32; 2]) {
+        if shader_type.dithers() {
+            for (index, value) in crate::renderer::params::DITHER_ORIGIN_INDICES.into_iter().zip(origin) {
+                self.0[index] = value;
+            }
+        }
+    }
 }
 
 impl From<&Params> for UniformArray {
@@ -333,6 +385,9 @@ impl From<&Params> for UniformArray {
         arr.set_clip_mask(params.clip_mask.as_ref());
         arr.set_image_transfer(params.image_transfer);
         arr.set_gradient_premultiplied(params.gradient_premultiplied);
+        if params.dither_origin != [0.0; 2] {
+            arr.set_dither_origin(params.shader_type, params.dither_origin);
+        }
 
         arr
     }
@@ -360,6 +415,8 @@ impl<'a> From<&'a OwnedBindingResource> for wgpu::BindingResource<'a> {
 
 #[derive(Debug)]
 enum Texture {
+    /// A transient image nothing has been drawn into yet.
+    Unmade,
     Internal(wgpu::Texture),
     External(wgpu::ExternalTexture),
 }
@@ -384,6 +441,30 @@ const SAMPLER_FLAGS: crate::ImageFlags = crate::ImageFlags::REPEAT_X
     .union(crate::ImageFlags::GENERATE_MIPMAPS);
 
 type SamplerCache = Rc<RefCell<HashMap<crate::ImageFlags, wgpu::Sampler>>>;
+
+fn create_image_texture(device: &wgpu::Device, info: &ImageInfo) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: info.width() as u32,
+            height: info.height() as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: mip_level_count(info),
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: match info.format() {
+            crate::PixelFormat::Rgb8 => wgpu::TextureFormat::Rgba8Unorm,
+            crate::PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            crate::PixelFormat::Gray8 => wgpu::TextureFormat::R8Unorm,
+        },
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
 
 /// Pipelines kept between flushes. Above this, a flush evicts the least recently used. Large enough to keep the
 /// pipelines of views that are not being drawn.
@@ -814,10 +895,18 @@ pub struct WGPURenderer {
     viewport_bind_groups: ViewportBindGroups,
     slicing: Option<SubmissionSlicing>,
     last_frame_slices: Vec<u32>,
+    /// What the driver keeps for each render pass of a submission until it
+    /// completes, and how much of it a frame may queue (see `PassMemory`).
+    pass_memory: PassMemory,
+    last_frame_waits: u32,
     /// Built on the first upload of an image with `GENERATE_MIPMAPS`.
     mipmaps: Option<MipmapGenerator>,
     flush_count: u64,
     render_target_reader: RenderTargetReader,
+    /// The images the next frame is the last to read.
+    frame_local: Vec<ImageId>,
+    pages: PagePool,
+    page_budget: u64,
 }
 
 /// Rasterizes an image element into an offscreen canvas at the given size.
@@ -1019,6 +1108,7 @@ impl WGPURenderer {
         let memoryless_stencil = device.adapter_info().transient_saves_memory == Some(true);
         let staging_belt = wgpu::util::StagingBelt::new(device.clone(), STAGING_CHUNK_BYTES);
         let viewport_bind_groups = ViewportBindGroups::new(context.viewport.clone());
+        let pass_memory = PassMemory::for_adapter(&device.adapter_info());
 
         Self {
             context,
@@ -1041,10 +1131,27 @@ impl WGPURenderer {
             viewport_bind_groups,
             slicing: None,
             last_frame_slices: Vec::new(),
+            pass_memory,
+            last_frame_waits: 0,
             mipmaps: None,
             flush_count: 0,
             render_target_reader: RenderTargetReader::default(),
+            frame_local: Vec::new(),
+            pages: PagePool::default(),
+            page_budget: batches::PAGE_BUDGET,
         }
+    }
+
+    /// Sets how many bytes of the layers, filters and shadows of a frame may
+    /// draw side by side at once, 16 MiB unless set. The textures that hold
+    /// them take up to about half as much again.
+    ///
+    /// Those that do not depend on each other draw side by side into shared
+    /// textures, in one render pass where each would take one of its own. A
+    /// larger budget lets more of them share a pass; with none, every one
+    /// draws into an image of its own.
+    pub fn set_shared_layer_budget(&mut self, bytes: usize) {
+        self.page_budget = bytes as u64;
     }
 
     /// Returns an opaque handle to this renderer's device context, which can be
@@ -1325,6 +1432,17 @@ impl WGPURenderer {
     pub fn last_frame_slices(&self) -> &[u32] {
         &self.last_frame_slices
     }
+
+    /// How many times the last frame waited for the GPU because the render
+    /// passes it had queued passed the pass memory budget; see
+    /// [`Canvas::set_pass_memory_budget`](crate::Canvas::set_pass_memory_budget).
+    /// On Metal such a frame is submitted in slices, the budget's worth of
+    /// passes each, and [`Self::last_frame_slices`] lists them; it waits for
+    /// a slice before submitting the next, so a frame within twice the budget
+    /// does not wait. 0 for any frame within the budget, and on Vulkan.
+    pub fn last_frame_waits(&self) -> u32 {
+        self.last_frame_waits
+    }
 }
 
 /// What a blur's first draw reads the render target through, and
@@ -1442,8 +1560,9 @@ impl Renderer for WGPURenderer {
         output: impl Into<Self::RenderOutput>,
         images: &mut crate::image::ImageStore<Self::Image>,
         verts: &[super::Vertex],
-        commands: Vec<super::Command>,
+        mut commands: Vec<super::Command>,
     ) -> Self::CommandBuffer {
+        let frame_local = std::mem::take(&mut self.frame_local);
         if commands.is_empty() {
             return None;
         }
@@ -1467,9 +1586,29 @@ impl Renderer for WGPURenderer {
 
         let texture_view = output.view.clone();
 
+        let plan = batches::plan(
+            &commands,
+            verts,
+            &frame_local,
+            &|image| {
+                images
+                    .info(image)
+                    .map(|info| [info.width() as u32, info.height() as u32])
+            },
+            self.context.device.limits().max_texture_dimension_2d,
+            self.page_budget,
+        );
+        let page_views = plan.as_ref().map_or_else(Vec::new, |plan| {
+            self.pages.take(&self.context.device, &plan.pages, self.flush_count)
+        });
+        let page_quads = plan
+            .as_ref()
+            .map_or_else(Vec::new, |plan| page_quads(plan, &commands, verts, &page_views));
+
         let vertex_bytes: &[u8] = bytemuck::cast_slice(verts);
-        let vertex_needed =
-            (vertex_bytes.len() as u64).div_ceil(wgpu::COPY_BUFFER_ALIGNMENT) * wgpu::COPY_BUFFER_ALIGNMENT;
+        let quad_bytes: &[u8] = bytemuck::cast_slice(page_quads.as_slice());
+        let vertex_needed = ((vertex_bytes.len() + quad_bytes.len()) as u64).div_ceil(wgpu::COPY_BUFFER_ALIGNMENT)
+            * wgpu::COPY_BUFFER_ALIGNMENT;
         grow_buffer(
             &self.context.device,
             &mut self.vertex_buffer,
@@ -1489,10 +1628,19 @@ impl Renderer for WGPURenderer {
             if !vertex_bytes.is_empty() {
                 self.context.queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
             }
-        } else if let Some(size) = wgpu::BufferSize::new(vertex_bytes.len() as u64) {
-            self.staging_belt
-                .write_buffer(&mut encoder, &self.vertex_buffer, 0, size)
-                .copy_from_slice(vertex_bytes);
+            if !quad_bytes.is_empty() {
+                self.context
+                    .queue
+                    .write_buffer(&self.vertex_buffer, vertex_bytes.len() as u64, quad_bytes);
+            }
+        } else if let Some(size) = wgpu::BufferSize::new((vertex_bytes.len() + quad_bytes.len()) as u64) {
+            let mut staged = self
+                .staging_belt
+                .write_buffer(&mut encoder, &self.vertex_buffer, 0, size);
+            staged.slice(..vertex_bytes.len()).copy_from_slice(vertex_bytes);
+            if !quad_bytes.is_empty() {
+                staged.slice(vertex_bytes.len()..).copy_from_slice(quad_bytes);
+            }
         }
         let vertex_buffer = self.vertex_buffer.clone();
         self.fan_indices.build(&commands);
@@ -1525,7 +1673,18 @@ impl Renderer for WGPURenderer {
         {
             self.screen_stencil = TargetStencil::default();
         }
-        let stencil_uses = commands.iter().map(StencilUse::of).collect();
+        let stencil_uses = match &plan {
+            None => commands.iter().map(StencilUse::of).collect(),
+            Some(plan) => plan
+                .steps
+                .iter()
+                .map(|step| match step {
+                    Step::Target(_) | Step::Page(_) => StencilUse::PassEnd,
+                    Step::Cell(_) | Step::Filter { .. } => StencilUse::Unused,
+                    Step::Command(index) => StencilUse::of(&commands[*index as usize]),
+                })
+                .collect(),
+        };
 
         // Unsliced, the frame's one command buffer copies the uniform slots first, written as the commands are
         // recorded; the slots past the last one used are copied too, and never read. Sliced, each slice's slots
@@ -1556,6 +1715,10 @@ impl Renderer for WGPURenderer {
             slicing: self.slicing,
             slices: Vec::new(),
             passes: 0,
+            pass_memory: self.pass_memory,
+            queued: 0,
+            in_flight: None,
+            waits: 0,
         };
         let mut render_pass_builder = RenderPassBuilder::new(
             self.context.device.clone(),
@@ -1587,9 +1750,93 @@ impl Renderer for WGPURenderer {
         let mut current_render_target = RenderTarget::Screen;
         // Whether the last `StartBlur` drew.
         let mut sampled = false;
-        for (index, (command, &fans)) in commands.into_iter().zip(&self.fan_indices.firsts).enumerate() {
-            render_pass_builder.command_index = index;
-            render_pass_builder.set_clip_bounds(&command);
+        let mut next_quad = verts.len() as u32;
+        let mut dither_offset = [0.0; 2];
+        for at in 0..plan.as_ref().map_or(commands.len(), |plan| plan.steps.len()) {
+            render_pass_builder.command_index = at;
+            // The page that holds the image the command reads.
+            let mut page = None;
+            let mut region = None;
+            let index = match &plan {
+                None => at,
+                Some(plan) => match plan.steps[at] {
+                    Step::Target(target) => {
+                        dither_offset = [0.0; 2];
+                        current_render_target = target;
+                        match target {
+                            RenderTarget::Screen => render_pass_builder.set_render_target_screen(),
+                            RenderTarget::Image(image_id) => {
+                                render_pass_builder.set_render_target_image(images, image_id, wgpu::LoadOp::Load);
+                            }
+                        }
+                        continue;
+                    }
+                    Step::Page(page) => {
+                        render_pass_builder
+                            .set_page(page_views[page as usize].texture(), plan.pages[page as usize].size);
+                        continue;
+                    }
+                    Step::Cell(cell) => {
+                        let cell = &plan.cells[cell as usize];
+                        dither_offset = [0, 1].map(|axis| cell.rect[axis] as f32 - cell.at[axis] as f32);
+                        render_pass_builder.set_cell(cell);
+                        continue;
+                    }
+                    Step::Filter {
+                        command,
+                        axis,
+                        source,
+                        target,
+                    } => {
+                        let command = &commands[command as usize];
+                        let source = plan.cells.get(source as usize);
+                        let size = plan.cells[target as usize].size.map(|side| side as f32);
+                        if let Some((params, image)) = filter_from_cell(command, axis, source, &page_views, size) {
+                            pipeline_and_bindgroup_mapper.update_renderpass_sampling(
+                                &mut render_pass_builder,
+                                blend_state(command).into(),
+                                wgpu::PrimitiveTopology::TriangleList,
+                                StencilTest::Disabled,
+                                Some(wgpu::Face::Back),
+                                &params,
+                                images,
+                                image,
+                                GlyphTexture::None,
+                            );
+                            render_pass_builder.draw(next_quad..next_quad + 6);
+                        }
+                        next_quad += 6;
+                        continue;
+                    }
+                    Step::Command(index) => {
+                        let index = index as usize;
+                        let command = &mut commands[index];
+                        if dither_offset != [0.0; 2] {
+                            command.move_dither_origin(dither_offset);
+                        }
+                        if let Some(cell) = plan.cells.get(plan.reads[index] as usize) {
+                            // Nothing was drawn into a version on no page.
+                            let Some(view) = page_views.get(cell.page as usize) else {
+                                continue;
+                            };
+                            if let super::CommandType::Triangles { .. } = command.cmd_type {
+                                command.triangles_verts = Some((next_quad as usize, 6));
+                                next_quad += 6;
+                            } else {
+                                region = Some(read_from_page(command, cell, view.texture()));
+                            }
+                            page = Some(MainTexture::View(view.clone()));
+                        }
+                        index
+                    }
+                },
+            };
+            let command = &mut commands[index];
+            let fans = self.fan_indices.firsts[index];
+            if !render_pass_builder.set_clip_bounds(command, region) {
+                continue;
+            }
+            let command = &*command;
             match command.cmd_type {
                 super::CommandType::SetRenderTarget(render_target) => {
                     current_render_target = render_target;
@@ -1606,7 +1853,7 @@ impl Renderer for WGPURenderer {
                     clear_rect(
                         images,
                         color,
-                        &command,
+                        command,
                         keep_clip,
                         verts,
                         &mut pipeline_and_bindgroup_mapper,
@@ -1615,7 +1862,8 @@ impl Renderer for WGPURenderer {
                 }
                 super::CommandType::ConvexFill { ref params } => {
                     convex_fill(
-                        &command,
+                        command,
+                        page.unwrap_or(MainTexture::Image(command.image)),
                         fans,
                         &mut pipeline_and_bindgroup_mapper,
                         &mut render_pass_builder,
@@ -1628,7 +1876,7 @@ impl Renderer for WGPURenderer {
                     ref fill_params,
                 } => {
                     concave_fill(
-                        &command,
+                        command,
                         fans,
                         &mut pipeline_and_bindgroup_mapper,
                         &mut render_pass_builder,
@@ -1639,7 +1887,7 @@ impl Renderer for WGPURenderer {
                 }
                 super::CommandType::Stroke { params } => {
                     stroke(
-                        &command,
+                        command,
                         &mut pipeline_and_bindgroup_mapper,
                         &mut render_pass_builder,
                         params,
@@ -1648,7 +1896,7 @@ impl Renderer for WGPURenderer {
                 }
                 super::CommandType::StencilStroke { params1, params2 } => {
                     stencil_stroke(
-                        &command,
+                        command,
                         &mut pipeline_and_bindgroup_mapper,
                         &mut render_pass_builder,
                         params2,
@@ -1658,7 +1906,8 @@ impl Renderer for WGPURenderer {
                 }
                 super::CommandType::Triangles { ref params } => {
                     triangles(
-                        &command,
+                        command,
+                        page.unwrap_or(MainTexture::Image(command.image)),
                         &mut pipeline_and_bindgroup_mapper,
                         &mut render_pass_builder,
                         params,
@@ -1667,7 +1916,7 @@ impl Renderer for WGPURenderer {
                 }
                 super::CommandType::ClipFill => {
                     clip_fill(
-                        &command,
+                        command,
                         &mut pipeline_and_bindgroup_mapper,
                         &mut render_pass_builder,
                         images,
@@ -1675,7 +1924,7 @@ impl Renderer for WGPURenderer {
                 }
                 super::CommandType::ClipReset { visible } => {
                     clip_reset(
-                        &command,
+                        command,
                         &mut pipeline_and_bindgroup_mapper,
                         &mut render_pass_builder,
                         images,
@@ -1683,40 +1932,23 @@ impl Renderer for WGPURenderer {
                     );
                 }
                 super::CommandType::RenderFilteredImage { target_image, filter } => match filter {
-                    crate::ImageFilter::GaussianBlur { sigma_x, sigma_y } => {
+                    two_pass if two_pass.two_pass() => {
                         let mut pass = FilterPass {
                             images,
                             current_render_target: &mut current_render_target,
                             render_pass_builder: &mut render_pass_builder,
                             pipeline_and_bindgroup_mapper: &mut pipeline_and_bindgroup_mapper,
                         };
-                        gaussian_blur_filter(&mut pass, command, [sigma_x, sigma_y], target_image);
-                    }
-                    crate::ImageFilter::Morphology {
-                        radius_x,
-                        radius_y,
-                        operator,
-                    } => {
-                        let mut pass = FilterPass {
-                            images,
-                            current_render_target: &mut current_render_target,
-                            render_pass_builder: &mut render_pass_builder,
-                            pipeline_and_bindgroup_mapper: &mut pipeline_and_bindgroup_mapper,
-                        };
-                        morphology_filter(&mut pass, command, [radius_x, radius_y], operator, target_image);
+                        separable_filter(&mut pass, command, &two_pass, target_image);
                     }
                     single_pass => {
-                        let target_info = images.get(target_image).unwrap().info;
-                        let (shader_type, slots) = single_pass
-                            .single_pass(target_info.width() as f32, target_info.height() as f32)
-                            .expect("every filter but the Gaussian blur and the morphology runs as one pass");
                         let mut pass = FilterPass {
                             images,
                             current_render_target: &mut current_render_target,
                             render_pass_builder: &mut render_pass_builder,
                             pipeline_and_bindgroup_mapper: &mut pipeline_and_bindgroup_mapper,
                         };
-                        single_pass_filter(&mut pass, command, shader_type, slots, target_image);
+                        single_pass_filter(&mut pass, command, &single_pass, target_image);
                     }
                 },
                 super::CommandType::StartBlur {
@@ -1733,7 +1965,7 @@ impl Renderer for WGPURenderer {
                     };
                     sampled = start_blur(
                         &mut pass,
-                        &command,
+                        command,
                         &mut self.render_target_reader,
                         target_image,
                         src,
@@ -1748,13 +1980,13 @@ impl Renderer for WGPURenderer {
                     if !sampled {
                         continue;
                     }
-                    // The fills take their blend from the command.
-                    let mut command = command;
                     for (composite_operation, params) in command.finish_blur_draws() {
-                        command.composite_operation = composite_operation;
+                        // The fills take their blend from the command.
+                        commands[index].composite_operation = composite_operation;
+                        let command = &commands[index];
                         match &stencil_params {
                             Some(stencil_params) => concave_fill(
-                                &command,
+                                command,
                                 fans,
                                 &mut pipeline_and_bindgroup_mapper,
                                 &mut render_pass_builder,
@@ -1763,7 +1995,8 @@ impl Renderer for WGPURenderer {
                                 &params,
                             ),
                             None => convex_fill(
-                                &command,
+                                command,
+                                MainTexture::Image(command.image),
                                 fans,
                                 &mut pipeline_and_bindgroup_mapper,
                                 &mut render_pass_builder,
@@ -1776,11 +2009,13 @@ impl Renderer for WGPURenderer {
             }
         }
 
-        let (command_buffer, slices) = render_pass_builder.finish();
+        let (command_buffer, slices, waits) = render_pass_builder.finish();
         self.last_frame_slices = slices;
+        self.last_frame_waits = waits;
 
         self.viewport_bind_groups.evict(self.flush_count);
         self.shared_stencils.evict(self.flush_count);
+        self.pages.evict(self.flush_count, self.page_budget);
         evict_cached_pipelines(&self.context.cache, epoch);
 
         Some(command_buffer)
@@ -1788,31 +2023,24 @@ impl Renderer for WGPURenderer {
 
     fn alloc_image(&mut self, info: crate::ImageInfo) -> Result<Self::Image, crate::ErrorKind> {
         Ok(Image {
-            texture: Texture::Internal(self.context.device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: info.width() as u32,
-                    height: info.height() as u32,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: mip_level_count(&info),
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: match info.format() {
-                    crate::PixelFormat::Rgb8 => wgpu::TextureFormat::Rgba8Unorm,
-                    crate::PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
-                    crate::PixelFormat::Gray8 => wgpu::TextureFormat::R8Unorm,
-                },
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })),
+            texture: Texture::Internal(create_image_texture(&self.context.device, &info)),
             info,
             owned: true,
             flushes_at_alloc: self.flush_count,
         })
+    }
+
+    fn alloc_transient_image(&mut self, info: crate::ImageInfo) -> Result<Self::Image, crate::ErrorKind> {
+        Ok(Image {
+            texture: Texture::Unmade,
+            info,
+            owned: true,
+            flushes_at_alloc: self.flush_count,
+        })
+    }
+
+    fn set_frame_local_images(&mut self, images: Vec<ImageId>) {
+        self.frame_local = images;
     }
 
     fn create_image_from_native_texture(
@@ -1991,6 +2219,18 @@ impl Renderer for WGPURenderer {
         wgpu_transient_image_cost(info, self.memoryless_stencil)
     }
 
+    fn set_pass_memory_budget(&mut self, bytes: usize) {
+        self.pass_memory.budget = bytes as u64;
+    }
+
+    fn retained_pass_cost(&self) -> usize {
+        self.pass_memory.retained
+    }
+
+    fn default_pass_memory_budget(&self) -> usize {
+        self.pass_memory.default_budget
+    }
+
     fn persistent_clip_cost(&self, info: crate::ImageInfo) -> usize {
         if self.memoryless_stencil {
             info.width().saturating_mul(info.height())
@@ -2037,6 +2277,79 @@ mod transient_cost_tests {
     }
 }
 
+/// The memory the driver keeps for each render pass of a submission until
+/// the GPU has finished it, and how much of it a frame may queue before the
+/// renderer submits and waits: the pass memory budget. On
+/// Metal wgpu opens a command buffer for every pass (gfx-rs/wgpu#5738), and
+/// without a wait a frame of many passes holds them all: measured in
+/// `per_pass` below.
+#[derive(Clone, Copy, Debug)]
+struct PassMemory {
+    /// Charged per pass by the renderer, which slices the frame past the budget.
+    per_pass: u64,
+    /// Charged per pass by the canvas, which leaves filters out past it.
+    retained: usize,
+    budget: u64,
+    default_budget: usize,
+}
+
+impl PassMemory {
+    fn for_adapter(info: &wgpu::AdapterInfo) -> Self {
+        let (per_pass, retained) = match info.backend {
+            wgpu::Backend::Vulkan => (0, vulkan_pass_bytes(info)),
+            _ => (METAL_PASS_BYTES, 0),
+        };
+        // A Mali under Vulkan (Redmi 9, 4 GB) held more than master at the
+        // larger budget on 800 blurred layers; it draws every portrait filter
+        // at 256 MiB.
+        let mali = info.backend == wgpu::Backend::Vulkan && info.name.to_ascii_lowercase().contains("mali");
+        let default_budget = if mali {
+            256 << 20
+        } else {
+            crate::budgets::DEFAULT_PASS_MEMORY_BUDGET
+        };
+        Self {
+            per_pass,
+            retained,
+            budget: default_budget as u64,
+            default_budget,
+        }
+    }
+}
+
+#[test]
+fn vulkan_pass_costs_follow_the_measured_gpus() {
+    let cost = |name: &str| {
+        vulkan_pass_bytes(&wgpu::AdapterInfo {
+            name: name.into(),
+            backend: wgpu::Backend::Vulkan,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Vulkan)
+        })
+    };
+    assert_eq!(cost("Mali-G52 MC2"), 160 << 10);
+    assert_eq!(cost("Adreno (TM) 540"), 128 << 10);
+    assert_eq!(cost("Adreno (TM) 740"), 448 << 10);
+    for other in [
+        "Adreno (TM) 650",
+        "Adreno (TM) 8 Gen 3",
+        "PowerVR B-Series",
+        "llvmpipe",
+        "",
+    ] {
+        assert_eq!(cost(other), 512 << 10, "{other}");
+    }
+    let budget = |name: &str, backend| {
+        PassMemory::for_adapter(&wgpu::AdapterInfo {
+            name: name.into(),
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, backend)
+        })
+        .default_budget
+    };
+    assert_eq!(budget("Mali-G52 MC2", wgpu::Backend::Vulkan), 256 << 20);
+    assert_eq!(budget("Adreno (TM) 740", wgpu::Backend::Vulkan), 384 << 20);
+    assert_eq!(budget("Apple A14 GPU", wgpu::Backend::Metal), 384 << 20);
+}
+
 /// The render-loop state an image-filter pass draws through: the images,
 /// the target it must restore when done, the open pass builder and the
 /// pipeline mapper.
@@ -2057,6 +2370,15 @@ struct FrameEncoder<'a> {
     slices: Vec<u32>,
     /// Render passes begun on the current encoder.
     passes: u32,
+    pass_memory: PassMemory,
+    /// The driver memory of the passes recorded on the current encoder, as
+    /// `pass_memory` charges it.
+    queued: u64,
+    /// The slice the budget made the frame submit last, which may still be
+    /// running: before the next one is submitted the GPU finishes it.
+    in_flight: Option<wgpu::SubmissionIndex>,
+    /// The waits for a slice the budget made the frame submit.
+    waits: u32,
 }
 
 /// Where a frame stages its uniform slots.
@@ -2074,15 +2396,50 @@ impl FrameEncoder<'_> {
     /// no open pass; with slicing on, an encoder that already holds the
     /// configured passes is submitted first.
     fn begin_pass(&mut self) {
-        if let Some(slicing) = self.slicing {
+        if self.queued > 0 && self.queued.saturating_add(self.pass_memory.per_pass) > self.pass_memory.budget {
+            self.submit_bounded();
+        } else if let Some(slicing) = self.slicing {
             if self.passes >= slicing.passes.max(1) {
                 self.submit_slice();
             }
         }
         self.passes += 1;
+        self.queued = self.queued.saturating_add(self.pass_memory.per_pass);
     }
 
-    fn submit_slice(&mut self) {
+    /// Submits what is recorded, the budget's worth of passes, once the GPU
+    /// has finished the slice submitted before: the driver lets go of a
+    /// slice's memory when it completes, so the frame holds at most two
+    /// slices' worth, and the GPU runs one while the next is recorded. The
+    /// frame goes on in slices, its uniform slots uploaded through the queue
+    /// from here on as a sliced frame's are. Only a frame whose passes pass
+    /// the budget comes here, as on OpenGL only such a frame calls
+    /// `glFinish`.
+    fn submit_bounded(&mut self) {
+        let mapped = match &self.uniforms {
+            FrameUniforms::Mapped { bytes, .. } => Some(*bytes),
+            FrameUniforms::Staged { .. } => None,
+        };
+        if let Some(bytes) = mapped {
+            // The view goes before the belt unmaps its chunk; the slots
+            // written so far reach the uniform buffer through the copy the
+            // encoder recorded first, the rest through the queue.
+            self.uniforms = FrameUniforms::Staged {
+                staging: vec![0; bytes],
+                written: bytes,
+            };
+        }
+        if let Some(index) = self.in_flight.take() {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            });
+            self.waits += 1;
+        }
+        self.in_flight = self.submit_slice();
+    }
+
+    fn submit_slice(&mut self) -> Option<wgpu::SubmissionIndex> {
         let encoder = std::mem::replace(
             &mut self.encoder,
             self.device
@@ -2092,9 +2449,11 @@ impl FrameEncoder<'_> {
         // The first slice copies the image uploads staged while slicing was
         // off from the belt; its chunks come back once the slice has run.
         self.staging_belt.finish_and_recall_on_submit(&encoder);
-        self.queue.submit(Some(encoder.finish()));
+        let index = self.queue.submit(Some(encoder.finish()));
         self.slices.push(self.passes);
         self.passes = 0;
+        self.queued = 0;
+        index
     }
 
     /// Stages one uniform slot.
@@ -2145,7 +2504,7 @@ impl FrameEncoder<'_> {
 
     /// Finishes the frame's last command buffer, and lists the passes of
     /// every command buffer, that one last.
-    fn finish(mut self) -> (wgpu::CommandBuffer, Vec<u32>) {
+    fn finish(mut self) -> (wgpu::CommandBuffer, Vec<u32>, u32) {
         self.write_uniforms();
         // The view goes before the belt unmaps its chunk, which comes back for
         // reuse once the command buffer has been submitted and run.
@@ -2155,7 +2514,7 @@ impl FrameEncoder<'_> {
         };
         self.staging_belt.finish_and_recall_on_submit(&self.encoder);
         self.slices.push(self.passes);
-        (self.encoder.finish(), self.slices)
+        (self.encoder.finish(), self.slices, self.waits)
     }
 }
 
@@ -2183,113 +2542,403 @@ impl FilterPass<'_, '_> {
     }
 }
 
-/// A filter of two draws along the axes: the horizontal one, with the
-/// parameters `axis_params(params, 0)` sets, into the command's reserved
-/// transient scratch, then the vertical one, with `axis_params(params, 1)`,
-/// from the scratch into `target_image`.
-fn separable_filter(
-    pass: &mut FilterPass<'_, '_>,
-    command: super::Command,
-    target_image: ImageId,
-    mut axis_params: impl FnMut(&mut Params, usize),
-) {
-    let FilterPass {
-        images,
-        current_render_target,
-        render_pass_builder,
-        pipeline_and_bindgroup_mapper,
-    } = pass;
-    let images: &mut ImageStore<Image> = images;
-    let current_render_target: &mut RenderTarget = current_render_target;
-    let render_pass_builder: &mut RenderPassBuilder<'_> = render_pass_builder;
-    let pipeline_and_bindgroup_mapper: &mut CommandToPipelineAndBindGroupMapper = pipeline_and_bindgroup_mapper;
-    let blend_state = blend_state(&command).into();
-
-    let previous_render_target = *current_render_target;
-
-    let source_image = images.get(command.image.unwrap()).unwrap();
-
-    let image_paint = crate::Paint::image(
-        command.image.unwrap(),
-        0.,
-        0.,
-        source_image.info.width() as _,
-        source_image.info.height() as _,
-        0.,
-        1.,
-    );
-
-    let mut params = Params::new(
-        images,
-        &Default::default(),
-        &image_paint.flavor,
-        &Default::default(),
-        &Scissor::default(),
-        0.,
-        0.,
-        0.,
-    );
-    axis_params(&mut params, 0);
-    params.image_blur_filter_direction = [1.0, 0.0];
+/// The parameters of a two-pass filter's draw along `axis`, for a source
+/// sampled in its own pixels.
+///
+/// A Gaussian of a degenerate sigma makes its draw a copy. A morphology takes
+/// the per-channel maximum (dilate) or minimum (erode) over whole pixels
+/// either side: its radius rides the blur's sigma parameter and the operator
+/// its first coefficient.
+fn two_pass_params(filter: &crate::ImageFilter, fused: &super::Fused, tex_type: f32, axis: usize) -> Params {
+    let mut params = Params {
+        tex_type,
+        ..Params::default()
+    };
+    match *filter {
+        crate::ImageFilter::GaussianBlur { sigma_x, sigma_y } => {
+            params.shader_type = ShaderType::FilterImage;
+            let (coeff, sigma) = crate::renderer::gaussian_blur_coefficients([sigma_x, sigma_y][axis]);
+            params.image_blur_filter_coeff[..3].copy_from_slice(&coeff);
+            params.image_blur_filter_sigma = sigma;
+        }
+        crate::ImageFilter::Morphology {
+            radius_x,
+            radius_y,
+            operator,
+        } => {
+            params.shader_type = ShaderType::FilterImageMorphology;
+            params.image_blur_filter_sigma = [radius_x, radius_y][axis];
+            params.image_blur_filter_coeff[0] = f32::from(u8::from(operator == crate::MorphologyOperator::Dilate));
+        }
+        _ => unreachable!("only a two-pass filter draws along an axis"),
+    }
+    params.image_blur_filter_direction[axis] = 1.0;
     // The fused matrices ride parameters a filter draw leaves unused: an
     // alpha-only matrix before the filter is the `radius` flag on the first
     // draw, a matrix after it the `feather` flag and the matrix slots on
     // the second.
-    params.radius = f32::from(u8::from(command.fused.source_alpha));
+    if axis == 0 {
+        params.radius = f32::from(u8::from(fused.source_alpha));
+    } else {
+        // The horizontal draw stored premultiplied RGBA regardless of the source
+        // image's format or premultiplication flag.
+        params.tex_type = 0.0;
+        if let Some(matrix) = fused.post_matrix {
+            params.scissor_mat.copy_from_slice(&matrix[..12]);
+            params.paint_mat[..8].copy_from_slice(&matrix[12..20]);
+            params.feather = 1.0;
+        }
+    }
+    params
+}
+/// The parameters of a one-pass filter's draw into an image of `size`.
+fn single_pass_params(command: &super::Command, filter: &crate::ImageFilter, tex_type: f32, size: [f32; 2]) -> Params {
+    let (shader_type, mut slots) = filter
+        .single_pass(size[0], size[1])
+        .expect("every filter but the Gaussian blur and the morphology runs as one pass");
+    if shader_type == ShaderType::FilterImageBlend {
+        let pass = command.blend_pass;
+        slots[1] = f32::from(u8::from(pass.backdrop_flipped));
+        slots[2] = pass.source_alpha;
+        slots[3] = f32::from(u8::from(pass.contribution));
+    }
+    let mut params = Params {
+        tex_type,
+        shader_type,
+        ..Params::default()
+    };
+    // The filter's parameters ride the dead scissor/paint-mat slots during the
+    // pass (see `ImageFilter::single_pass`) — no uniform-array growth.
+    params.scissor_mat.copy_from_slice(&slots[..12]);
+    params.paint_mat[..8].copy_from_slice(&slots[12..20]);
+    params
+}
 
-    let horizontal_buffer = command
+/// Has a filter's draw sample an image of `size`, or the part of it between
+/// the left, top, right and bottom edge `within`: a kernel's taps outside
+/// read transparent.
+fn sample_within(params: &mut Params, size: [f32; 2], within: [f32; 4]) {
+    params.extent = size;
+    params.inner_col = within;
+}
+
+/// What a filter's shader is told of the format of the image it samples.
+fn filter_tex_type(images: &ImageStore<Image>, image: Option<ImageId>) -> f32 {
+    match image.and_then(|image| images.info(image)) {
+        Some(info) if info.format() == crate::PixelFormat::Gray8 => 2.0,
+        Some(info)
+            if info.format() == crate::PixelFormat::Rgba8
+                && !info.flags().contains(crate::ImageFlags::PREMULTIPLIED) =>
+        {
+            1.0
+        }
+        _ => 0.0,
+    }
+}
+
+/// A filter of two draws along the axes: the horizontal one into the command's
+/// reserved transient scratch, then the vertical one from the scratch into
+/// `target_image`.
+fn separable_filter(
+    pass: &mut FilterPass<'_, '_>,
+    command: &super::Command,
+    filter: &crate::ImageFilter,
+    target_image: ImageId,
+) {
+    let previous_render_target = *pass.current_render_target;
+    let source = command.image.unwrap();
+    let size = image_size(pass.images, source);
+    let scratch = command
         .filter_scratch
         .expect("a two-pass filter has a reserved scratch image");
-    render_pass_builder.set_filter_target_image(images, horizontal_buffer, wgpu::LoadOp::Clear(wgpu::Color::default()));
-
-    if let Some((start, count)) = command.triangles_verts {
-        pipeline_and_bindgroup_mapper.update_renderpass(
-            render_pass_builder,
-            blend_state,
-            wgpu::PrimitiveTopology::TriangleList,
-            StencilTest::Disabled,
-            Some(wgpu::Face::Back),
-            &params,
-            images,
-            command.image,
-            command.glyph_texture,
-        );
-        render_pass_builder.draw(start as u32..(start + count) as u32);
+    let tex_type = filter_tex_type(pass.images, command.image);
+    for (axis, (source, target)) in [(source, scratch), (scratch, target_image)].into_iter().enumerate() {
+        let mut params = two_pass_params(filter, &command.fused, tex_type, axis);
+        sample_within(&mut params, size, [0.0, 0.0, size[0], size[1]]);
+        let crop = command.crop.filter(|_| axis == 1);
+        filter_draw(pass, command, &params, source, target, crop);
     }
-
-    render_pass_builder.set_filter_target_image(images, target_image, wgpu::LoadOp::Clear(wgpu::Color::default()));
-
-    axis_params(&mut params, 1);
-    params.image_blur_filter_direction = [0.0, 1.0];
-    // The horizontal draw stored premultiplied RGBA regardless of the source
-    // image's format or premultiplication flag.
-    params.tex_type = 0.0;
-    params.radius = 0.0;
-    if let Some(matrix) = command.fused.post_matrix {
-        params.scissor_mat.copy_from_slice(&matrix[..12]);
-        params.paint_mat[..8].copy_from_slice(&matrix[12..20]);
-        params.feather = 1.0;
-    }
-
-    if let Some((start, count)) = command
-        .triangles_verts
-        .filter(|_| render_pass_builder.crop(command.crop))
-    {
-        pipeline_and_bindgroup_mapper.update_renderpass(
-            render_pass_builder,
-            blend_state,
-            wgpu::PrimitiveTopology::TriangleList,
-            StencilTest::Disabled,
-            Some(wgpu::Face::Back),
-            &params,
-            images,
-            Some(horizontal_buffer),
-            command.glyph_texture,
-        );
-        render_pass_builder.draw(start as u32..(start + count) as u32);
-    }
-
     pass.restore_target(previous_render_target);
+}
+
+fn image_size(images: &ImageStore<Image>, image: ImageId) -> [f32; 2] {
+    let info = images.info(image).unwrap();
+    [info.width() as f32, info.height() as f32]
+}
+
+/// Draws the command's quad from `source` into all of `target`, or into
+/// `crop` of it.
+fn filter_draw(
+    pass: &mut FilterPass<'_, '_>,
+    command: &super::Command,
+    params: &Params,
+    source: ImageId,
+    target: ImageId,
+    crop: Option<[u32; 4]>,
+) {
+    let builder = &mut *pass.render_pass_builder;
+    builder.set_filter_target_image(pass.images, target, wgpu::LoadOp::Clear(wgpu::Color::default()));
+    let Some((start, count)) = command.triangles_verts.filter(|_| builder.crop(crop)) else {
+        return;
+    };
+    pass.pipeline_and_bindgroup_mapper.update_renderpass(
+        builder,
+        blend_state(command).into(),
+        wgpu::PrimitiveTopology::TriangleList,
+        StencilTest::Disabled,
+        Some(wgpu::Face::Back),
+        params,
+        pass.images,
+        Some(source),
+        command.glyph_texture,
+    );
+    builder.draw(start as u32..(start + count) as u32);
+}
+
+/// The quads that draw a plan's filter steps and its copies from a page, six
+/// vertices each in the order of the steps. A filter's positions count up
+/// from the bottom of the target's page, as on any image, and its texture
+/// coordinates in the texel rows of the source's. A step with nothing to draw
+/// has an empty one.
+fn page_quads(
+    plan: &Plan,
+    commands: &[super::Command],
+    verts: &[super::Vertex],
+    page_views: &[wgpu::TextureView],
+) -> Vec<super::Vertex> {
+    let mut quads = Vec::new();
+    for step in &plan.steps {
+        if let &Step::Command(index) = step {
+            let command = &commands[index as usize];
+            let cell = plan.cells.get(plan.reads[index as usize] as usize);
+            if let (super::CommandType::Triangles { .. }, Some(cell)) = (&command.cmd_type, cell) {
+                if let Some(view) = page_views.get(cell.page as usize) {
+                    quads.extend(copy_quad(command, verts, cell, view.texture()));
+                }
+            }
+            continue;
+        }
+        let &Step::Filter {
+            command,
+            axis,
+            source,
+            target,
+        } = step
+        else {
+            continue;
+        };
+        let command = &commands[command as usize];
+        let super::CommandType::RenderFilteredImage { filter, .. } = &command.cmd_type else {
+            unreachable!("a filter step draws a filter command");
+        };
+        let target = &plan.cells[target as usize];
+        let height = target.size[1];
+        let mut drawn = Some(target.rect);
+        let last = axis == 1 || !filter.two_pass();
+        if let Some([x, y, w, h]) = command.crop.filter(|_| last) {
+            drawn = batches::meet(target.rect, [x, y, x + w, y + h]);
+        }
+        // A pass writes the row it reads counted from the other end.
+        let (mut scale, mut origin) = ([1.0; 2], [0.0; 2]);
+        if let Some(source) = plan.cells.get(source as usize) {
+            let [left, top, right, bottom] = source.rect;
+            let kernel = filter.two_pass() || matches!(filter, crate::ImageFilter::Offset { .. });
+            if source.page == batches::NONE {
+                drawn = None;
+            } else if !kernel && source.size == target.size {
+                drawn = drawn.and_then(|drawn| batches::meet(drawn, [left, height - bottom, right, height - top]));
+            }
+            scale = [0, 1].map(|axis| source.size[axis] as f32 / target.size[axis] as f32);
+            origin = [0, 1].map(|axis| source.at[axis] as f32 - source.rect[axis] as f32);
+        }
+        let Some([left, top, right, bottom]) = drawn else {
+            quads.extend([super::Vertex::default(); 6]);
+            continue;
+        };
+        let page_height = plan.pages[target.page as usize].size[1] as f32;
+        let corner = |column: u32, row: u32| {
+            super::Vertex::new(
+                (column - target.rect[0] + target.at[0]) as f32,
+                page_height - (row - target.rect[1] + target.at[1]) as f32,
+                column as f32 * scale[0] + origin[0],
+                (height - row) as f32 * scale[1] + origin[1],
+            )
+        };
+        let (low, high) = (bottom, top);
+        quads.extend([
+            corner(left, low),
+            corner(right, high),
+            corner(right, low),
+            corner(left, low),
+            corner(left, high),
+            corner(right, high),
+        ]);
+    }
+    quads
+}
+
+/// The quad of a plain copy, over the part of it that `cell` holds of the
+/// image it copies, sampling the cell on `page`.
+fn copy_quad(
+    command: &super::Command,
+    verts: &[super::Vertex],
+    cell: &Cell,
+    page: &wgpu::Texture,
+) -> [super::Vertex; 6] {
+    let placed = batches::placed_read(command, cell.size).expect("the plan checked the draw");
+    let (start, count) = command.triangles_verts.expect("a copy has a quad");
+    let mut drawn = placed.on_target(cell.rect);
+    for axis in 0..2 {
+        let ends = || {
+            verts[start..start + count]
+                .iter()
+                .map(|vertex| [vertex.x, vertex.y][axis])
+        };
+        drawn[axis] = drawn[axis].max(ends().fold(f32::INFINITY, f32::min));
+        drawn[axis + 2] = drawn[axis + 2].min(ends().fold(f32::NEG_INFINITY, f32::max));
+    }
+    let [left, top, right, bottom] = drawn;
+    if left >= right || top >= bottom {
+        return [super::Vertex::default(); 6];
+    }
+    let corner = |x: f32, y: f32| {
+        let at = placed.pixel([x, y]);
+        let [s, t] = [0, 1].map(|axis| at[axis] - cell.rect[axis] as f32 + cell.at[axis] as f32);
+        super::Vertex::new(x, y, s / page.width() as f32, t / page.height() as f32)
+    };
+    [
+        corner(left, top),
+        corner(right, bottom),
+        corner(right, top),
+        corner(left, top),
+        corner(left, bottom),
+        corner(right, bottom),
+    ]
+}
+
+/// The parameters and the image of pass `axis` of a filter command that reads
+/// a cell on a page, or `None` if the cell is on none. `size` is that of the
+/// image the pass draws a part of.
+fn filter_from_cell(
+    command: &super::Command,
+    axis: usize,
+    source: Option<&Cell>,
+    page_views: &[wgpu::TextureView],
+    size: [f32; 2],
+) -> Option<(Params, MainTexture)> {
+    let super::CommandType::RenderFilteredImage { filter, .. } = &command.cmd_type else {
+        unreachable!("a filter step draws a filter command");
+    };
+    let mut params = if filter.two_pass() {
+        two_pass_params(filter, &command.fused, 0.0, axis)
+    } else {
+        single_pass_params(command, filter, 0.0, size)
+    };
+    let image = match source {
+        // A generated image reads its table, and has no place on a page.
+        None => {
+            sample_within(&mut params, size, [0.0, 0.0, size[0], size[1]]);
+            MainTexture::Image(command.image)
+        }
+        Some(cell) => {
+            let view = page_views.get(cell.page as usize)?;
+            let page = view.texture().size();
+            let [left, top] = cell.at.map(|at| at as f32);
+            let [x0, y0, x1, y1] = cell.rect;
+            sample_within(
+                &mut params,
+                [page.width as f32, page.height as f32],
+                [left, top, left + (x1 - x0) as f32, top + (y1 - y0) as f32],
+            );
+            MainTexture::View(view.clone())
+        }
+    };
+    Some((params, image))
+}
+
+/// Points a draw that reads an image pixel for pixel at the part of it that
+/// `cell` holds on `page`, and returns where on the target that part lands.
+fn read_from_page(command: &mut super::Command, cell: &Cell, page: &wgpu::Texture) -> [f32; 4] {
+    let placed = batches::placed_read(command, cell.size).expect("the plan checked the draw");
+    let super::CommandType::ConvexFill { params } = &mut command.cmd_type else {
+        unreachable!("the plan checked the draw");
+    };
+    for axis in 0..2 {
+        params.paint_mat[8 + axis] += cell.at[axis] as f32 - cell.rect[axis] as f32;
+    }
+    params.extent = [page.width() as f32, page.height() as f32];
+    placed.on_target(cell.rect)
+}
+
+/// The textures that frames' pages are drawn in, kept for the flushes that
+/// use them and a few more.
+#[derive(Debug, Default)]
+struct PagePool {
+    textures: Vec<(wgpu::TextureView, u64)>,
+}
+
+impl PagePool {
+    /// Flushes a texture is kept for after its last use.
+    const RETAINED_FLUSHES: u64 = 3;
+
+    /// A texture for each page: the pages of a group get different ones.
+    fn take(&mut self, device: &wgpu::Device, pages: &[batches::Page], flush: u64) -> Vec<wgpu::TextureView> {
+        let mut groups = vec![batches::NONE; self.textures.len()];
+        pages
+            .iter()
+            .map(|page| {
+                let area =
+                    |view: &wgpu::TextureView| u64::from(view.texture().width()) * u64::from(view.texture().height());
+                let [width, height] = page.size;
+                let needed = u64::from(width) * u64::from(height);
+                let best = (0..self.textures.len())
+                    .filter(|&at| {
+                        let view = &self.textures[at].0;
+                        groups[at] != page.group
+                            && view.texture().width() >= width
+                            && view.texture().height() >= height
+                            // The whole of a page is cleared and stored.
+                            && area(view) <= needed + needed / 4
+                    })
+                    .min_by_key(|&at| area(&self.textures[at].0));
+                let at = best.unwrap_or_else(|| {
+                    let texture = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Layer page"),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    });
+                    self.textures.push((texture.create_view(&Default::default()), flush));
+                    groups.push(batches::NONE);
+                    self.textures.len() - 1
+                });
+                groups[at] = page.group;
+                self.textures[at].1 = flush;
+                self.textures[at].0.clone()
+            })
+            .collect()
+    }
+
+    /// Drops the textures unused for a while, and past twice `budget` bytes
+    /// all that this flush did not use.
+    fn evict(&mut self, flush: u64, budget: u64) {
+        let bytes: u64 = self
+            .textures
+            .iter()
+            .map(|(view, _)| 4 * u64::from(view.texture().width()) * u64::from(view.texture().height()))
+            .sum();
+        let retained = if bytes > 2 * budget { 0 } else { Self::RETAINED_FLUSHES };
+        self.textures.retain(|(_, used)| used + retained >= flush);
+    }
 }
 
 /// Draws `src` of the render target the pass draws on over `target_image`:
@@ -2371,129 +3020,34 @@ fn start_blur(
     true
 }
 
-/// Two-pass Gaussian blur of `command.image` into `target_image`: horizontal
-/// by `sigma[0]`, then vertical by `sigma[1]`. A degenerate sigma makes that
-/// draw a copy.
-fn gaussian_blur_filter(
-    pass: &mut FilterPass<'_, '_>,
-    command: super::Command,
-    sigma: [f32; 2],
-    target_image: ImageId,
-) {
-    separable_filter(pass, command, target_image, |params, axis| {
-        params.shader_type = ShaderType::FilterImage;
-        let (coeff, sigma) = crate::renderer::gaussian_blur_coefficients(sigma[axis]);
-        params.image_blur_filter_coeff[..3].copy_from_slice(&coeff);
-        params.image_blur_filter_sigma = sigma;
-    });
-}
-
-/// Two-pass morphology of `command.image` into `target_image`: the
-/// per-channel maximum (dilate) or minimum (erode) over `radius[0]` whole
-/// pixels either side along x, then over `radius[1]` along y. The radius
-/// rides the blur's sigma parameter and the operator its first coefficient.
-fn morphology_filter(
-    pass: &mut FilterPass<'_, '_>,
-    command: super::Command,
-    radius: [f32; 2],
-    operator: crate::MorphologyOperator,
-    target_image: ImageId,
-) {
-    separable_filter(pass, command, target_image, |params, axis| {
-        params.shader_type = ShaderType::FilterImageMorphology;
-        params.image_blur_filter_sigma = radius[axis];
-        params.image_blur_filter_coeff[0] = f32::from(u8::from(operator == crate::MorphologyOperator::Dilate));
-    });
-}
-
-/// Single-pass color-matrix filter: sample the source once and apply the 4x5
-/// matrix. Mirrors `gaussian_blur_filter` but without the intermediate texture.
-/// Runs a one-pass filter (color matrix, turbulence, transfer) over the
-/// command's quad into `target_image`, sampling the command's image.
+/// Runs a one-pass filter (a color matrix, turbulence, a transfer, a blend)
+/// over the command's quad into `target_image`, sampling the command's image.
 fn single_pass_filter(
     pass: &mut FilterPass<'_, '_>,
-    command: super::Command,
-    shader_type: ShaderType,
-    slots: [f32; 20],
+    command: &super::Command,
+    filter: &crate::ImageFilter,
     target_image: ImageId,
 ) {
-    let FilterPass {
-        images,
-        current_render_target,
-        render_pass_builder,
-        pipeline_and_bindgroup_mapper,
-    } = pass;
-    let images: &mut ImageStore<Image> = images;
-    let current_render_target: &mut RenderTarget = current_render_target;
-    let render_pass_builder: &mut RenderPassBuilder<'_> = render_pass_builder;
-    let pipeline_and_bindgroup_mapper: &mut CommandToPipelineAndBindGroupMapper = pipeline_and_bindgroup_mapper;
-    let blend_state = blend_state(&command).into();
-    let previous_render_target = *current_render_target;
-
-    let source_image = images.get(command.image.unwrap()).unwrap();
-    let image_paint = crate::Paint::image(
-        command.image.unwrap(),
-        0.,
-        0.,
-        source_image.info.width() as _,
-        source_image.info.height() as _,
-        0.,
-        1.,
-    );
-    // A blend pass binds its backdrop in the glyph-texture slot; every other
-    // pass binds nothing there.
-    let mut params = Params::new(
-        images,
-        &Default::default(),
-        &image_paint.flavor,
-        &command.glyph_texture,
-        &Scissor::default(),
-        0.,
-        0.,
-        0.,
-    );
-    let target_info = images.get(target_image).unwrap().info;
-    params.shader_type = shader_type;
-    let mut slots = slots;
-    if shader_type == ShaderType::FilterImageBlend {
-        let pass = command.blend_pass;
-        slots[1] = f32::from(u8::from(pass.backdrop_flipped));
-        slots[2] = pass.source_alpha;
-        slots[3] = f32::from(u8::from(pass.contribution));
-    }
-    // The filter's parameters ride the dead scissor/paint-mat slots during the
-    // pass (see `ImageFilter::single_pass`) — no uniform-array growth.
-    params.scissor_mat.copy_from_slice(&slots[..12]);
-    params.paint_mat[..8].copy_from_slice(&slots[12..20]);
+    let previous_render_target = *pass.current_render_target;
     // A generating pass binds its lookup table as the image, so the output
     // extent comes from the target rather than from what is sampled.
-    params.extent = [target_info.width() as f32, target_info.height() as f32];
-
-    render_pass_builder.set_filter_target_image(images, target_image, wgpu::LoadOp::Clear(wgpu::Color::default()));
-
-    if let Some((start, count)) = command
-        .triangles_verts
-        .filter(|_| render_pass_builder.crop(command.crop))
-    {
-        pipeline_and_bindgroup_mapper.update_renderpass(
-            render_pass_builder,
-            blend_state,
-            wgpu::PrimitiveTopology::TriangleList,
-            StencilTest::Disabled,
-            Some(wgpu::Face::Back),
-            &params,
-            images,
-            command.image,
-            command.glyph_texture,
-        );
-        render_pass_builder.draw(start as u32..(start + count) as u32);
-    }
-
+    let size = image_size(pass.images, target_image);
+    let mut params = single_pass_params(command, filter, filter_tex_type(pass.images, command.image), size);
+    sample_within(&mut params, size, [0.0, 0.0, size[0], size[1]]);
+    filter_draw(
+        pass,
+        command,
+        &params,
+        command.image.unwrap(),
+        target_image,
+        command.crop,
+    );
     pass.restore_target(previous_render_target);
 }
 
 fn triangles(
     command: &super::Command,
+    image: MainTexture,
     pipeline_and_bindgroup_mapper: &mut CommandToPipelineAndBindGroupMapper,
     render_pass_builder: &mut RenderPassBuilder<'_>,
     params: &Params,
@@ -2502,7 +3056,7 @@ fn triangles(
     let Some((start, count)) = command.triangles_verts else {
         return;
     };
-    pipeline_and_bindgroup_mapper.update_renderpass(
+    pipeline_and_bindgroup_mapper.update_renderpass_sampling(
         render_pass_builder,
         blend_state(command).into(),
         wgpu::PrimitiveTopology::TriangleList,
@@ -2510,7 +3064,7 @@ fn triangles(
         Some(wgpu::Face::Back),
         params,
         images,
-        command.image,
+        image,
         command.glyph_texture,
     );
     render_pass_builder.draw(start as u32..(start + count) as u32);
@@ -3007,6 +3561,7 @@ fn clip_reset(
 
 fn convex_fill(
     command: &super::Command,
+    image: MainTexture,
     fans: u32,
     pipeline_and_bindgroup_mapper: &mut CommandToPipelineAndBindGroupMapper,
     render_pass_builder: &mut RenderPassBuilder<'_>,
@@ -3018,7 +3573,7 @@ fn convex_fill(
     let mut first = fans;
     for drawable in &command.drawables {
         if let Some((_, count)) = drawable.fill_verts {
-            pipeline_and_bindgroup_mapper.update_renderpass(
+            pipeline_and_bindgroup_mapper.update_renderpass_sampling(
                 render_pass_builder,
                 blend_state,
                 wgpu::PrimitiveTopology::TriangleList,
@@ -3026,14 +3581,14 @@ fn convex_fill(
                 Some(wgpu::Face::Back),
                 params,
                 images,
-                command.image,
+                image.clone(),
                 command.glyph_texture,
             );
             render_pass_builder.draw_fan(&mut first, count);
         }
 
         if let Some((start, count)) = drawable.stroke_verts {
-            pipeline_and_bindgroup_mapper.update_renderpass(
+            pipeline_and_bindgroup_mapper.update_renderpass_sampling(
                 render_pass_builder,
                 blend_state,
                 wgpu::PrimitiveTopology::TriangleStrip,
@@ -3041,7 +3596,7 @@ fn convex_fill(
                 Some(wgpu::Face::Back),
                 params,
                 images,
-                command.image,
+                image.clone(),
                 command.glyph_texture,
             );
             render_pass_builder.draw(start as u32..(start + count) as u32);
@@ -3606,6 +4161,8 @@ fn create_stencil(device: &wgpu::Device, width: u32, height: u32, memoryless: bo
 enum StencilTarget {
     Screen,
     Image(wgpu::Texture),
+    /// A page: no clip outlives its pass.
+    Page(wgpu::Texture),
     /// A filter's target: its passes draw no fills and take no clip.
     None,
 }
@@ -3794,7 +4351,9 @@ struct RenderPassBuilder<'a> {
     current_stencil_reference: Option<u32>,
     current_bound_offset: Option<u32>,
     // The scissor rect set on the open pass; none is the whole target.
-    current_clip_bounds: Option<[u32; 4]>,
+    current_scissor: Option<[u32; 4]>,
+    /// The cell of a page that is drawn in, of an image the size of the viewport.
+    cell: Option<Cell>,
     /// What the draws that follow are scissored to: what the current
     /// command's clip leaves of the target.
     clip_bounds: Option<[u32; 4]>,
@@ -3847,13 +4406,14 @@ impl<'a> RenderPassBuilder<'a> {
             current_pipeline_state: None,
             current_stencil_reference: None,
             current_bound_offset: None,
-            current_clip_bounds: None,
+            current_scissor: None,
+            cell: None,
             clip_bounds: None,
         }
     }
 
     /// Finishes the frame's last command buffer; see `FrameEncoder::finish`.
-    fn finish(mut self) -> (wgpu::CommandBuffer, Vec<u32>) {
+    fn finish(mut self) -> (wgpu::CommandBuffer, Vec<u32>, u32) {
         self.end_pass();
         self.frame.finish()
     }
@@ -3868,24 +4428,57 @@ impl<'a> RenderPassBuilder<'a> {
         drop(self.rpass.take());
     }
 
-    /// Scissors the target's draws to the pixels `command`'s clip leaves
-    /// them, or to the whole target again.
-    fn set_clip_bounds(&mut self, command: &super::Command) {
-        self.clip_bounds = command.clip_bounds([self.viewport[0] as u32, self.viewport[1] as u32]);
+    /// Scissors the target's draws to the pixels that `command`'s clip and
+    /// `region` - a left, top, right and bottom edge - leave them, or to the
+    /// whole target again. Returns whether `region` leaves any.
+    fn set_clip_bounds(&mut self, command: &super::Command, region: Option<[f32; 4]>) -> bool {
+        let size = [self.viewport[0] as u32, self.viewport[1] as u32];
+        self.clip_bounds = command.clip_bounds(size);
+        if let Some(region) = region {
+            let clip = self
+                .clip_bounds
+                .map_or([0, 0, size[0], size[1]], |[x, y, w, h]| [x, y, x + w, y + h]);
+            let Some([left, top, right, bottom]) =
+                batches::round_out(region, size).and_then(|region| batches::meet(region, clip))
+            else {
+                return false;
+            };
+            self.clip_bounds = Some([left, top, right - left, bottom - top]);
+        }
         if self.rpass.is_some() {
             self.apply_clip_bounds();
         }
+        true
     }
 
     fn apply_clip_bounds(&mut self) {
-        if self.current_clip_bounds == self.clip_bounds {
+        let (width, height) = (self.viewport[0] as u32, self.viewport[1] as u32);
+        // An image target stores its rows bottom up.
+        let bounds = self.clip_bounds.map(|[x, y, w, h]| {
+            let y = if self.rendering_to_texture { height - (y + h) } else { y };
+            [x, y, w, h]
+        });
+        let scissor = match &self.cell {
+            None => bounds,
+            Some(Cell { rect, at, .. }) => {
+                let [x, y, w, h] = bounds.unwrap_or([0, 0, width, height]);
+                // A clip with nothing in the cell covers none of it: any
+                // pixel stands for the empty scissor Metal does not take.
+                let [left, top, right, bottom] =
+                    batches::meet(*rect, [x, y, x + w, y + h]).unwrap_or([rect[0], rect[1], rect[0] + 1, rect[1] + 1]);
+                Some([
+                    left - rect[0] + at[0],
+                    top - rect[1] + at[1],
+                    right - left,
+                    bottom - top,
+                ])
+            }
+        };
+        if self.current_scissor == scissor {
             return;
         }
-        self.current_clip_bounds = self.clip_bounds;
-        let (width, height) = (self.viewport[0] as u32, self.viewport[1] as u32);
-        let [x, y, w, h] = self.clip_bounds.unwrap_or([0, 0, width, height]);
-        // An image target stores its rows bottom up.
-        let y = if self.rendering_to_texture { height - (y + h) } else { y };
+        self.current_scissor = scissor;
+        let [x, y, w, h] = scissor.unwrap_or([0, 0, width, height]);
         self.rpass.as_mut().unwrap().set_scissor_rect(x, y, w, h);
     }
 
@@ -3951,6 +4544,7 @@ impl<'a> RenderPassBuilder<'a> {
                         OwnedBindingResource::TextureView(texture.create_view(&Default::default()))
                     }
                     Texture::External(texture) => OwnedBindingResource::ExternalTexture(texture.clone()),
+                    Texture::Unmade => OwnedBindingResource::TextureView(empty_texture_view.clone()),
                 })
             })
             .unwrap_or_else(|| OwnedBindingResource::TextureView(empty_texture_view.clone()));
@@ -3965,6 +4559,7 @@ impl<'a> RenderPassBuilder<'a> {
         load: wgpu::LoadOp<wgpu::Color>,
     ) {
         self.end_pass();
+        self.cell = None;
         self.texture_view = texture.create_view(&base_level());
         self.set_viewport([texture.width() as f32, texture.height() as f32]);
         self.stencil_target = stencil_target;
@@ -3974,15 +4569,45 @@ impl<'a> RenderPassBuilder<'a> {
         self.defer_pass(load);
     }
 
+    /// Has what follows draw on a page of `size` in the corner of `texture`,
+    /// cleared, and not in any cell of it yet.
+    fn set_page(&mut self, texture: &wgpu::Texture, size: [u32; 2]) {
+        self.set_render_target_texture(
+            texture,
+            StencilTarget::Page(texture.clone()),
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
+        self.set_viewport(size.map(|side| side as f32));
+    }
+
+    /// Has the commands that follow draw as on the image `cell` is a part of.
+    fn set_cell(&mut self, cell: &Cell) {
+        self.set_viewport(cell.size.map(|side| side as f32));
+        self.cell = Some(*cell);
+        self.clip_bounds = None;
+        if self.rpass.is_some() {
+            self.apply_viewport();
+            self.apply_clip_bounds();
+        }
+    }
+
+    fn apply_viewport(&mut self) {
+        let offset = self.cell.as_ref().map_or([0.0; 2], |cell| {
+            [0, 1].map(|axis| cell.at[axis] as f32 - cell.rect[axis] as f32)
+        });
+        let rpass = self.rpass.as_mut().unwrap();
+        rpass.set_viewport(offset[0], offset[1], self.viewport[0], self.viewport[1], 0., 0.);
+        rpass.set_bind_group(0, &self.viewport_bind_group, &[]);
+    }
+
     fn set_render_target_image(
         &mut self,
         images: &mut ImageStore<Image>,
         image_id: ImageId,
         load: wgpu::LoadOp<wgpu::Color>,
     ) {
-        let image = images.get(image_id).unwrap();
-
-        if let Texture::Internal(texture) = &image.texture {
+        self.make_texture(images, image_id);
+        if let Texture::Internal(texture) = &images.get(image_id).unwrap().texture {
             let texture = texture.clone();
             self.set_render_target_texture(&texture, StencilTarget::Image(texture.clone()), load);
         }
@@ -3990,18 +4615,27 @@ impl<'a> RenderPassBuilder<'a> {
 
     fn set_filter_target_image(
         &mut self,
-        images: &ImageStore<Image>,
+        images: &mut ImageStore<Image>,
         image_id: ImageId,
         load: wgpu::LoadOp<wgpu::Color>,
     ) {
-        let image = images.get(image_id).unwrap();
-        if let Texture::Internal(texture) = &image.texture {
+        self.make_texture(images, image_id);
+        if let Texture::Internal(texture) = &images.get(image_id).unwrap().texture {
             self.set_render_target_texture(texture, StencilTarget::None, load);
+        }
+    }
+
+    /// Makes the texture of a transient image that is drawn into at last.
+    fn make_texture(&self, images: &mut ImageStore<Image>, image_id: ImageId) {
+        let image = images.get_mut(image_id).unwrap();
+        if matches!(image.texture, Texture::Unmade) {
+            image.texture = Texture::Internal(create_image_texture(&self.device, &image.info));
         }
     }
 
     fn set_render_target_screen(&mut self) {
         self.end_pass();
+        self.cell = None;
         self.texture_view = self.surface_view.clone();
         self.stencil_target = StencilTarget::Screen;
         self.set_viewport(self.screen_view);
@@ -4026,7 +4660,7 @@ impl<'a> RenderPassBuilder<'a> {
         self.current_pipeline_state = None;
         self.current_stencil_reference = None;
         self.current_bound_offset = None;
-        self.current_clip_bounds = None;
+        self.current_scissor = None;
         self.clip_bounds = None;
         self.pending_load = Some(load);
     }
@@ -4035,7 +4669,8 @@ impl<'a> RenderPassBuilder<'a> {
     /// writes) the load op of the current target's pass, if no draw has
     /// begun the pass and the rect covers the target; returns whether it did.
     fn clear_on_load(&mut self, verts: &[super::Vertex], [r, g, b, a]: [f32; 4]) -> bool {
-        if self.rpass.is_some() {
+        // A page's cells are cleared together, and not each to a color of its own.
+        if self.rpass.is_some() || self.cell.is_some() {
             return false;
         }
         let (mut min, mut max) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
@@ -4092,9 +4727,8 @@ impl<'a> RenderPassBuilder<'a> {
         });
         rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         self.fan_indices_bound = false;
-        rpass.set_viewport(0., 0., self.viewport[0], self.viewport[1], 0., 0.);
-        rpass.set_bind_group(0, &self.viewport_bind_group, &[]);
         self.rpass = Some(rpass.forget_lifetime());
+        self.apply_viewport();
         self.apply_clip_bounds();
     }
 
@@ -4108,6 +4742,22 @@ impl<'a> RenderPassBuilder<'a> {
     fn stencil_for_pass(&mut self) -> Option<(wgpu::Texture, wgpu::Operations<u32>)> {
         let (state, width, height, memoryless) = match &self.stencil_target {
             StencilTarget::None => return None,
+            StencilTarget::Page(texture) => {
+                let ahead = self.stencil_uses.get(self.command_index..).unwrap_or_default();
+                if !StencilUse::ahead(ahead, false).0 {
+                    return None;
+                }
+                let (width, height) = (texture.width(), texture.height());
+                let memoryless = self.memoryless_stencil;
+                let stencil = self
+                    .shared_stencils
+                    .get(&self.device, width, height, memoryless, self.flush_count);
+                let ops = wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                };
+                return Some((stencil, ops));
+            }
             StencilTarget::Screen => (
                 &mut *self.screen_stencil,
                 self.screen_view[0] as u32,

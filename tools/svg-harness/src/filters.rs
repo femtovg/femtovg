@@ -43,7 +43,7 @@ impl FilterSpace {
     }
 
     /// A Gaussian's deviations along the device axes: the marginals of the mapped distribution.
-    fn deviations(&self, sigma_x: f32, sigma_y: f32) -> (f32, f32) {
+    pub fn deviations(&self, sigma_x: f32, sigma_y: f32) -> (f32, f32) {
         (
             (self.sx * sigma_x).hypot(self.kx * sigma_y),
             (self.ky * sigma_x).hypot(self.sy * sigma_y),
@@ -51,7 +51,7 @@ impl FilterSpace {
     }
 
     /// A rectangular kernel's half-extents along the device axes.
-    fn radii(&self, radius_x: f32, radius_y: f32) -> (f32, f32) {
+    pub fn radii(&self, radius_x: f32, radius_y: f32) -> (f32, f32) {
         (
             (self.sx * radius_x).abs() + (self.kx * radius_y).abs(),
             (self.ky * radius_x).abs() + (self.sy * radius_y).abs(),
@@ -296,7 +296,7 @@ fn alpha_transfer_matrix(ct: &ft::ComponentTransfer) -> Option<ImageFilter> {
 }
 
 /// The device-space bounds of the corners of `r` under `t`.
-fn device_bounds(t: &Transform2D, r: usvg::Rect) -> (f32, f32, f32, f32) {
+pub fn device_bounds(t: &Transform2D, r: usvg::Rect) -> (f32, f32, f32, f32) {
     let corners = [
         (r.x(), r.y()),
         (r.right(), r.y()),

@@ -198,12 +198,12 @@ fn shade(vertex: VertexOutput, clip: f32) -> vec4<f32> {
             // below (like the other gradient cases); returning here would skip
             // the clip and antialiasing, so conic fills would ignore scissors.
             let d = conicAngleFraction(vertex, params);
-            let mixed = ditherGradient(mix(params.inner_col,params.outer_col,d), vertex.position.xy);
+            let mixed = ditherGradient(mix(params.inner_col,params.outer_col,d), ditherPosition(vertex, params));
             result = premultiplyGradient(mixed, params);
         }
         case SHADER_TYPE_FillImageGradientConic: {
             let d = conicAngleFraction(vertex, params);
-            result = ditherGradient(textureSample(image_texture, image_sampler, lutCoord(d)), vertex.position.xy);
+            result = ditherGradient(textureSample(image_texture, image_sampler, lutCoord(d)), ditherPosition(vertex, params));
         }
         case SHADER_TYPE_FilterImageColorMatrix: {
             return renderColorMatrix(vertex, params);
@@ -354,7 +354,7 @@ fn renderGradientTwoPointRadial(vertex: VertexOutput, params: Params) -> vec4<f3
     if (!r.covered) {
         return vec4<f32>(0.0);
     }
-    let color = ditherGradient(mix(params.inner_col, params.outer_col, r.t), vertex.position.xy);
+    let color = ditherGradient(mix(params.inner_col, params.outer_col, r.t), ditherPosition(vertex, params));
     return premultiplyGradient(color, params);
 }
 
@@ -367,7 +367,7 @@ fn renderImageGradientTwoPointRadial(vertex: VertexOutput, params: Params) -> ve
     if (!r.covered) {
         return vec4<f32>(0.0);
     }
-    return ditherGradient(color, vertex.position.xy);
+    return ditherGradient(color, ditherPosition(vertex, params));
 }
 
 fn sdroundrect(pt: vec2<f32>, ext: vec2<f32>, rad: f32) -> f32 {
@@ -442,6 +442,12 @@ fn strokeMask(vertex: VertexOutput, params: Params) -> f32 {
 fn ditherNoise(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
+// The dither's position: the fragment's, plus what DITHER_ORIGIN_INDICES
+// carries for a cropped layer store, so the crop dithers as the store it is
+// cropped from would, wherever it is placed.
+fn ditherPosition(vertex: VertexOutput, params: Params) -> vec2<f32> {
+    return vertex.position.xy + vec2<f32>(params.paint_mat[0].w, params.paint_mat[2].w);
+}
 fn ditherGradient(color: vec4<f32>, fragcoord: vec2<f32>) -> vec4<f32> {
     let d = (ditherNoise(fragcoord) - 0.5) / 255.0;
     return vec4<f32>(color.rgb + d, color.a);
@@ -461,7 +467,7 @@ fn renderGradient(vertex: VertexOutput, params: Params) -> vec4<f32> {
     let pt: vec2<f32> = (params.paint_mat * vec3<f32>(vertex.fpos, 1.0)).xy;
 
     let d: f32 = clamp((sdroundrect(pt, params.extent, params.radius) + params.feather*0.5) / params.feather, 0.0, 1.0);
-    let color: vec4<f32> = ditherGradient(mix(params.inner_col,params.outer_col,d), vertex.position.xy);
+    let color: vec4<f32> = ditherGradient(mix(params.inner_col,params.outer_col,d), ditherPosition(vertex, params));
     return premultiplyGradient(color, params);
 }
 
@@ -478,7 +484,7 @@ fn renderImageGradient(vertex: VertexOutput, params: Params) -> vec4<f32> {
     let pt: vec2<f32> = (params.paint_mat * vec3<f32>(vertex.fpos, 1.0)).xy;
 
     let d: f32 = clamp((sdroundrect(pt, params.extent, params.radius) + params.feather*0.5) / params.feather, 0.0, 1.0);
-    return ditherGradient(textureSample(image_texture, image_sampler, lutCoord(d)), vertex.position.xy);
+    return ditherGradient(textureSample(image_texture, image_sampler, lutCoord(d)), ditherPosition(vertex, params));
 }
 
 // The sRGB transfer curve (IEC 61966-2-1) on a premultiplied color, run on
@@ -535,7 +541,8 @@ fn renderPlainTextureCopy(vertex: VertexOutput, params: Params) -> vec4<f32> {
 // A blur tap, premultiplied: a straight-alpha source is converted per tap,
 // so the sum is a sum of premultiplied colors as the blur's definition
 // wants (converting the sum afterwards squared any alpha the taps lost). A
-// tap beyond the image reads transparent, as a filter's input is beyond its
+// tap beyond the source - the edges in inner_col, an image's or those of its
+// part of a page - reads transparent, as a filter's input is beyond its
 // edge in SVG and Canvas 2D, instead of the edge texel clamped outward; its
 // weight stays in the sum, so an edge fades. A blur's own draws clamp to the
 // edge instead: their reach and a fill's fringe pass the source's edges.
@@ -543,7 +550,7 @@ fn renderPlainTextureCopy(vertex: VertexOutput, params: Params) -> vec4<f32> {
 // an alpha-only color matrix fused into the filter's first draw.
 fn blurTap(pos: vec2<f32>, params: Params) -> vec4<f32> {
     let uv = pos / params.extent;
-    let inside = (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) || i32(params.shader_type) == SHADER_TYPE_FillBlur;
+    let inside = (all(pos >= params.inner_col.xy) && all(pos <= params.inner_col.zw)) || i32(params.shader_type) == SHADER_TYPE_FillBlur;
     var color: vec4<f32> = textureSample(image_texture, image_sampler, uv);
     if (params.tex_type == 1) { color = vec4<f32>(color.xyz * color.w, color.w); }
     if (params.radius > 0.5) { color = vec4<f32>(0.0, 0.0, 0.0, color.w); }
